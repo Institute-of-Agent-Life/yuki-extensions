@@ -1,0 +1,13 @@
+{
+ "status": "published-and-downloaded",
+ "tag": "plugin/participation/v0.1.0",
+ "source_commit": "7777777777777777777777777777777777777777",
+ "sdk": {
+  "version": "1.3.0",
+  "sha256": "dfcc5ef740af9d0eacebbeb852fcbc82fe1b719d08bd3b3639ce4413afd0f1c0"
+ },
+ "host": {
+  "tag": "plugin-base-v1.3.0",
+  "source_commit": "8888888888888888888888888888888888888888"
+ }
+}

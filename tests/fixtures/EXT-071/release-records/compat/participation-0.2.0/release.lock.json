@@ -1,0 +1,23 @@
+{
+ "status": "published-and-downloaded",
+ "published": true,
+ "tag": "plugin/participation/v0.2.0",
+ "source_commit": "9999999999999999999999999999999999999999",
+ "sdk": {
+  "version": "1.4.0",
+  "sha256": "033d633f75f8e70abc32ca6ce1d00e88dd2dc09663898a0343cf3c326cd35f42"
+ },
+ "host": {
+  "tag": "plugin-base-v1.4.0",
+  "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ },
+ "asset_sha256": {
+  "yuki-participation-0.2.0-linux-arm64.zip": "c9e86604bce0fc65a5014d661ca41b8bdb5582747a1fde6f16a2b5594351dbc5"
+ },
+ "platforms": {
+  "linux": {
+   "sha256": "c9e86604bce0fc65a5014d661ca41b8bdb5582747a1fde6f16a2b5594351dbc5",
+   "url": "https://[broken/a.zip"
+  }
+ }
+}
