@@ -822,15 +822,13 @@ def real_reconciliation(checks, tools, phase0, root):
 
 
 def real_release_map(checks, phase0, root, emit):
+    """Every Release row, written before it is checked: a gap is a decision to keep, never a failure."""
     release_map = phase0.release_map(root)
+    emit("release-retention-map.json", release_map)
     rows = {row["tag"]: row for row in release_map["releases"]}
     checks.check("every published release under releases/ has a row", set(phase0.own_releases(root)) <= set(rows))
-    checks.check("a Release vouches for its packages exactly when its record has no gap",
-                 all((row["decision"] == "recoverable") == (not row["problems"]) for row in rows.values()))
-    checks.equal("the only gap is Telegram v0.1.0's unstated Host, so its packages stay wherever they are",
-                 {tag: row["problems"] for tag, row in rows.items() if row["problems"]},
-                 {"plugin/telegram/v0.1.0": ["the record states no Host"]})
-    emit("release-retention-map.json", release_map)
+    checks.check("a Release vouches for its packages exactly when its record has no gap, and any gap keeps them",
+                 all(row["decision"] == ("keep" if row["problems"] else "recoverable") for row in rows.values()))
     return release_map
 
 
@@ -867,19 +865,23 @@ def host_plan(checks, tools, phase0, cfg, main, units, plan, packages):
     kept = kept_roots(cfg)
     checks.check(f"{name}: the host plan is a dry run", plan["dry_run"] is True and plan["deleted_bytes"] == 0)
     going = [a for a in plan["actions"] if a["action"] not in ("keep", "review")]
-    held = {inventory.norm(Path(u["path"])) for u in units if u["classification"] != "reclaimable"}
+
+    def raw(item):
+        """The path of a unit, action or reference at the bytes the executor acts on, not as it is shown."""
+        return inventory.norm(phase0.exact(item["path"], item.get("path_hex")))
+
+    held = {inventory.norm(p) for u in units if u["classification"] != "reclaimable" for p in phase0.named(u)}
     held |= {inventory.norm(Path(p)) for p in kept}
     covering = held | {parent for path in held for parent in path.parents}
-    targets = {inventory.norm(Path(a["path"]).parent / m) if a.get("members") else inventory.norm(Path(a["path"]))
-               for a in going for m in (a.get("members") or [None])}
+    targets = {inventory.norm(p) for a in going for p in phase0.named(a)}
     checks.check(f"{name}: the host plan reclaims no kept or unreviewed path, nor a directory holding one",
                  not targets & covering)
-    unique = {inventory.norm(Path(p["unit"])) for p in packages if p["decision"] == "keep"}
+    unique = {raw(p["unit"]) for p in packages if p["decision"] == "keep"}
     checks.check(f"{name}: no unit holding a package without a Release hash is planned to go",
-                 not unique & {inventory.norm(Path(a["path"])) for a in going})
+                 not unique & {raw(a) for a in going})
     trees = inventory.worktrees(repo)
     checks.check(f"{name}: git lists the registered worktrees", trees is not None)
-    planned = {inventory.norm(Path(a["path"])): a for a in plan["actions"] if a["kind"] == "worktree"}
+    planned = {raw(a): a for a in plan["actions"] if a["kind"] == "worktree"}
     checks.equal(f"{name}: every registered worktree has its own action", set(planned),
                  {inventory.norm(Path(w["worktree"])) for w in trees})
     checks.check(f"{name}: a dirty, unmerged or untracked worktree is never planned to go",
@@ -896,26 +898,37 @@ def host_plan(checks, tools, phase0, cfg, main, units, plan, packages):
 
 def host_section(checks, tools, phase0, cfg, policy, main, release_map, observe=None, probe=None, accepted=None):
     """This host's part of the card: the extensions checkout's dry-run plan and the K16 steady judgement,
-    both inside the host's build slot, so no other card moves files while they are measured. A host whose
-    roots.json registers no extensions checkout takes no slot and is not observed here."""
+    both inside the host's build slot, so no other card moves files while they are measured. The slot
+    is checked before the inventory, between it and the observation, and after; a slot lost at any of
+    those leaves no plan and no reading. A checkout git cannot read, before the inventory or in it, is
+    a missing root. A host whose roots.json registers no extensions checkout takes no slot and is not
+    observed here."""
     budget, inventory = tools.budget, tools.inventory
     result = {"before": {"registered": "extensions" in cfg["repos"]}, "plan": None, "packages": []}
     if not result["before"]["registered"]:
         result["before"]["reason"] = f"roots.json registers no extensions checkout on host {cfg['name']}"
         result["steady"] = phase0.unobserved(cfg)
         return result
+    repo, problems = cfg["repos"]["extensions"], {}
     with phase0.build_slot(budget, cfg, policy) as (slot, held):
         result["before"]["slot"] = slot
-        problem = None if "blocker" in slot else phase0.checkout_problem(inventory, cfg["repos"]["extensions"])
-        if problem:
-            result["before"]["checkout_problem"] = problem
-        elif "blocker" not in slot:
-            units, plan, packages = phase0.plan_repo(inventory, cfg["repos"]["extensions"], release_map,
-                                                     kept=kept_roots(cfg), accepted_gaps=accepted, probe=probe)
-            receipts = host_plan(checks, tools, phase0, cfg, main, units, plan, packages)
-            result.update(plan=plan, packages=packages)
-            result["before"].update(phase0.inventory_summary(units, plan, packages, receipts))
-        result["steady"] = phase0.steady(budget, inventory, cfg, policy, slot, held, observe)
+        if phase0.still_ours(slot, held, "before the inventory"):
+            problem = phase0.checkout_problem(inventory, repo)
+            if not problem:
+                units, plan, packages = phase0.plan_repo(inventory, repo, release_map, kept=kept_roots(cfg),
+                                                         accepted_gaps=accepted, probe=probe)
+                problem = phase0.unread_checkout(inventory, units, repo)
+            if problem:
+                problems["extensions"] = result["before"]["checkout_problem"] = problem
+            else:
+                receipts = host_plan(checks, tools, phase0, cfg, main, units, plan, packages)
+                result.update(plan=plan, packages=packages)
+                result["before"].update(phase0.inventory_summary(units, plan, packages, receipts))
+        result["steady"] = phase0.steady(budget, inventory, cfg, policy, slot, held, observe, problems)
+    if "lost" in slot:
+        result.update(plan=None, packages=[], before={
+            "registered": True, "slot": slot,
+            "discarded": f"the build slot stopped being this run's {slot['lost']}, so the plan made in it is dropped"})
     return result
 
 
@@ -981,6 +994,12 @@ def run(root, output):
             "status": "PASS", "card_status": steady["card_status"],
             "card": CARD, "host": cfg["name"], "measured_at": datetime.datetime.now(datetime.timezone.utc)
             .isoformat(timespec="seconds"), "dry_run": True, "deleted_bytes": 0,
+            "slot_recovery": {
+                "record": (steady.get("slot") or {}).get("recovery"),
+                "note": "deleted_bytes is what the cleanup plan removed: nothing. Taking the build slot runs "
+                        "yuki-core's lease protocol, which empties a dead earlier holder's temporaries and run "
+                        "directory on this side; record lists each such holder and what was cleared or left for "
+                        "it, null when this run found none, inherited the slot or never had it."},
             "core_tools": {"commit": lock["commit"], "source": tools.source},
             "diagnosis": phase0.DIAGNOSIS, "prior_rounds": phase0.prior_rounds(json.loads(tools.files[phase0.LEDGER])),
             "extensions": before, "committed_plan": committed, "steady": steady}
