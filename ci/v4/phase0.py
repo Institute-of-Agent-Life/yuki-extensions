@@ -269,7 +269,13 @@ def inventory_summary(units, plan, packages, receipts):
 def steady(budget, cfg, policy):
     """This host's K16 steady judgement: steady only when one complete observation of every root
     roots.json gives the host is at or under H and no root is missing. Otherwise the record names what
-    blocks it, and each missing root what to do before a cleanup here can be signed."""
+    blocks it, and each missing root what to do before a cleanup here can be signed. A host whose
+    roots.json entry registers no extensions checkout is not observed: walking its roots would judge
+    yuki-core's host, not this card's."""
+    if "extensions" not in cfg["repos"]:
+        return {"host": cfg["name"], "observed": False, "steady": False, "total_bytes": None, "missing_roots": [],
+                "blockers": [f"roots.json registers no extensions checkout on host {cfg['name']}; the Mac's run "
+                             "judges this card's K16 steady state"]}
     h = policy["hard_limit_bytes"]
     missing = [{"root": str(repo), "what": f"the registered {name} repository",
                 "to_do": f"restore the {name} checkout here, or take it out of roots.json, then rerun"}
@@ -277,7 +283,7 @@ def steady(budget, cfg, policy):
     missing += [{"root": top, "what": "a controlled or environment root",
                  "to_do": "make it a real directory reached without links, then rerun"}
                 for top in cfg["measured"] if not top.startswith(budget.WSL) and not Path(top).is_dir()]
-    record = {"host": cfg["name"], "h_bytes": h, "warning_bytes": policy["warning_bytes"],
+    record = {"host": cfg["name"], "observed": True, "h_bytes": h, "warning_bytes": policy["warning_bytes"],
               "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
               "method": policy["observation"]["method"], "total_bytes": None, "missing_roots": missing,
               "blockers": [], "note": "an observation proves the moment it was taken, not every instant around it"}

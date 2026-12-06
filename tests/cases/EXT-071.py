@@ -435,7 +435,8 @@ def run(root, output):
                                           and not steady["missing_roots"]))
         committed = committed_plan(checks, tools.clean, root)
         receipt = {
-            "status": "PASS", "card_status": "STEADY" if steady["steady"] else "NOT_STEADY",
+            "status": "PASS", "card_status": "STEADY" if steady["steady"] else "NOT_STEADY" if steady["observed"]
+            else "NOT_OBSERVED_HERE",
             "card": CARD, "host": cfg["name"], "measured_at": datetime.datetime.now(datetime.timezone.utc)
             .isoformat(timespec="seconds"), "dry_run": True, "deleted_bytes": 0,
             "core_tools": {"commit": lock["commit"], "source": tools.source},
