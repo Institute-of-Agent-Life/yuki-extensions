@@ -3,12 +3,15 @@ every package no Release vouches for and every file nothing recognizes, and coun
 by unique ID.
 
 The K00 fixtures run first on every platform: yuki-core's tools run from the locked bytes; the four
-kinds of worktree; Releases whose records cannot vouch for a package; an approved cleanup replayed over
-new data; a card accepted twice; and this host's part inside the build slot, while another card holds
-it, without the checkout, and on a host that registers none. Then the real sources: the unique-card
-reconciliation, the Release retention map, this host's dry-run plan and K16 steady judgement taken
-inside the host's build slot, and the committed plan. Nothing outside the fixtures is deleted."""
+kinds of worktree; Releases whose records cannot vouch for a package, in every shape the records take;
+an approved cleanup replayed over new data; names shown as other text than their bytes; a card accepted
+twice; this host's part inside the build slot, while another card holds it, when the slot is lost
+part way, without a readable checkout, and on a host that registers none; and the real entry over
+Release records with gaps it has not seen. Then the real sources: the unique-card reconciliation, the
+Release retention map, this host's dry-run plan and K16 steady judgement taken inside the host's build
+slot, and the committed plan. Nothing outside the fixtures is deleted."""
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -18,6 +21,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from unittest import mock
 
 CARD = "EXT-071"
 CORE_COMMIT = "1bccedd77c5d3f4eebe2da4fd97e537a03011bf9"
@@ -368,6 +372,116 @@ def cleanup_fixture(checks, tools, phase0, base):
     return replay, repo, release_map
 
 
+def packages(stem):
+    """{file name: SHA-256} of a fixture Release's two platform packages; each package's bytes are its name
+    without .zip."""
+    return {f"{stem}-{platform}.zip": sha(f"{stem}-{platform}".encode()) for platform in ("linux", "macos")}
+
+
+def release_shapes():
+    """({tag: record}, {tag: the packages it states}): a published Release record in each shape this
+    repository's records take, named by the record it copies. An asset list (feishu); per-platform
+    archives beside a name-to-digest map (memory-maintenance); an asset map whose platform entries name
+    their package only by its URL (participation 0.1.0); platform entries with names and URLs
+    (participation 0.2.0); GitHub digests beside a digest map, and no Host (telegram); and a
+    plugin-base Release, its own Host."""
+    source, host = "3" * 40, {"tag": "plugin-base-v9.0.0", "source_commit": "4" * 40, "archive_sha256": sha(b"host")}
+
+    def url(tag, name):
+        return f"https://example.invalid/releases/download/{tag}/{name}"
+
+    def platforms(found, **fields):
+        return {platform: {**{key: field(name) for key, field in fields.items()}, "sha256": digest}
+                for platform, (name, digest) in zip(("linux", "macos"), found.items())}
+
+    shapes, stated = {}, {}
+    tag = "plugin/list/v0.1.0"
+    stated[tag] = found = packages("yuki-list-0.1.0")
+    shapes[tag] = {"sdk": {"python": "1.1.0", "rust": "1.1.0"}, "host_source": host["source_commit"],
+                   "assets": [{"name": n, "sha256": d, "bytes": 1} for n, d in found.items()]}
+    tag = "plugin/archives/v0.1.0"
+    stated[tag] = found = packages("yuki-archives-0.1.0")
+    shapes[tag] = {"sdk": {"version": "1.2.0", "sha256": sha(b"sdk")}, "host": host, "asset_sha256": found,
+                   "platforms": platforms(found, archive=lambda name: name)}
+    tag = "plugin/urls/v0.1.0"
+    stated[tag] = found = packages("yuki-urls-0.1.0")
+    shapes[tag] = {"sdk": {"sha256": sha(b"sdk"), "version": "1.3.0"}, "host": dict(host, published=True),
+                   "assets": {n: {"sha256": d, "size": 1, "url": url(tag, n)} for n, d in found.items()},
+                   "platforms": platforms(found, url=lambda name, tag=tag: url(tag, name))}
+    tag = "plugin/named/v0.2.0"
+    stated[tag] = found = packages("yuki-named-0.2.0")
+    shapes[tag] = {"published": True, "sdk": {"version": "1.4.0"}, "host": host, "asset_sha256": found,
+                   "platforms": platforms(found, name=lambda name: name, url=lambda name, tag=tag: url(tag, name))}
+    tag = "plugin/digests/v0.1.0"
+    stated[tag] = found = packages("digests-0.1.0")
+    shapes[tag] = {"sdk": "1.0.0", "sha256": found,
+                   "assets": [{"name": n, "digest": "sha256:" + d, "browser_download_url": url(tag, n)}
+                              for n, d in found.items()]}
+    tag = "plugin-base-v9.0.0"
+    stated[tag] = found = packages("yuki-plugin-base-9.0.0")
+    shapes[tag] = {"published": True, "sdk": {"python": "9.0.0", "rust": "9.0.0"},
+                   "assets": {n: {"digest": "sha256:" + d, "size": 1} for n, d in found.items()},
+                   "platforms": platforms(found, archive=lambda name: name)}
+    for tag, record in shapes.items():
+        record.update(tag=tag, source_commit=host["source_commit"] if tag.startswith("plugin-base-") else source)
+        record.setdefault("status", "published-and-downloaded")
+    return shapes, stated
+
+
+def release_fixture(checks, tools, phase0, base):
+    """In the shapes this repository's Release records take, only the record without a Host has a gap.
+    A record still vouches for nothing when the digests it states for one asset, by name or by URL,
+    disagree, when one entry names two files, or when a value of its tuple is stated empty; a local
+    copy of such a package keeps its unit."""
+    inventory = tools.inventory
+    shapes, stated = release_shapes()
+
+    def mapped(records, where):
+        releases = {}
+        for tag, record in records.items():
+            releases[tag] = f"{where}/{tag.replace('/', '-')}.json"
+            write(base / releases[tag], json.dumps(record, indent=1).encode())
+        return phase0.release_map(base, releases)
+
+    found = {row["tag"]: row for row in mapped(shapes, "shapes")["releases"]}
+    checks.equal("in every shape this repository's Release records take, the only gap is the record without a Host",
+                 {tag: row["problems"] for tag, row in found.items() if row["problems"]},
+                 {"plugin/digests/v0.1.0": ["the record states no Host"]}, "release-hash")
+    checks.equal("each record without a gap vouches for exactly the packages it states, those named only by URL included",
+                 {tag: row["packages"] for tag, row in found.items() if not row["problems"]},
+                 {tag: stated[tag] for tag in found if tag != "plugin/digests/v0.1.0"}, "release-hash")
+    tag = "plugin/urls/v0.1.0"
+    linux = next(name for name in stated[tag] if "linux" in name)
+
+    def changed(edit):
+        record = json.loads(json.dumps(shapes[tag]))
+        edit(record)
+        return record
+
+    variants = {
+        "its platform entry, named only by URL, states other bytes than its asset entry":
+            changed(lambda r: r["platforms"]["linux"].update(sha256=sha(b"other bytes"))),
+        "one entry names two files, by its name and by its URL":
+            changed(lambda r: r["assets"][linux].update(url=f"https://example.invalid/{tag}/another.zip")),
+        "the SDK's version is stated null": changed(lambda r: r["sdk"].update(version=None)),
+        "the SDK's version is stated empty": changed(lambda r: r["sdk"].update(version="")),
+        "the Host's source commit is stated null": changed(lambda r: r["host"].update(source_commit=None)),
+    }
+    for number, (why, record) in enumerate(variants.items()):
+        row = mapped({tag: record}, f"variant-{number}")["releases"][0]
+        checks.check(f"a Release vouches for nothing when {why}", row["decision"] == "keep" and bool(row["problems"]),
+                     "release-hash", row["problems"])
+    local = base / "run" / linux
+    write(local, linux.removesuffix(".zip").encode())
+    for number, (why, record, expected) in enumerate((
+            ("whose entries agree", shapes[tag], "reclaimable"),
+            ("whose platform entry states other bytes", next(iter(variants.values())), "keep"))):
+        item = inventory.portable(inventory.unit(local.parent, "ci-run", "reclaimable"))
+        phase0.retain(inventory, [item], mapped({tag: record}, f"local-{number}"))
+        checks.equal(f"a local copy of a package under a record {why} leaves its unit {expected}",
+                     item["classification"], expected, "release-hash")
+
+
 def gate_fixture(checks, tools, phase0, repo, release_map, base):
     """Units inventory would reclaim that the gate still holds back: one whose name is not UTF-8,
     checkouts git cannot list or lists edits in, and a path nothing can be read at."""
@@ -394,10 +508,56 @@ def gate_fixture(checks, tools, phase0, repo, release_map, base):
                      "needs_review", "worktree-kinds")
 
 
+def disguise(item):
+    """A copy of a unit or reference as inventory writes one whose name is not UTF-8: the exact bytes in
+    path_hex and members_hex, the text beside them showing something else. APFS and NTFS refuse such
+    names, so a real name is shown as other text instead."""
+    item = json.loads(json.dumps(item))
+    if "path_hex" not in item:
+        item.update(path_hex=os.fsencode(item["path"]).hex(), path=item["path"] + "\\xff")
+    if item.get("members") and "members_hex" not in item:
+        item.update(members_hex=[os.fsencode(m).hex() for m in item["members"]],
+                    members=[m + "\\xff" for m in item["members"]])
+    return item
+
+
+def plan_keys_fixture(checks, tools, phase0, repo, release_map, base):
+    """The real entry's checks on a plan whose every name shows as other text than its bytes: they match
+    worktrees, kept units, the targets of removals and the units of kept packages by the bytes, so
+    a plan passes or fails them whatever its names show."""
+    inventory = tools.inventory
+    cfg = {"name": "fixture", "repos": {"extensions": repo}, "protected": [], "toolchains": [], "archive": base / "archive"}
+    units, _, found = phase0.plan_repo(inventory, repo, release_map, kept=kept_roots(cfg), probe=quiet)
+
+    def checked(units, found):
+        """What the host plan's checks raise over these units and packages, every name disguised, or None."""
+        def run():
+            shown = [disguise(u) for u in units]
+            return host_plan(Checks(), tools, phase0, cfg, repo, shown, inventory.plan(shown),
+                             [dict(p, unit=disguise(p["unit"])) for p in found])
+        return attempt(run)[1]
+
+    error = checked(units, found)
+    checks.check("a plan whose names show as other text than their bytes passes the host plan's checks", error is None,
+                 detail=error)
+    run = base / "raw-run"
+    write(run / "held/kept.txt", b"kept\n")
+    going = inventory.portable(inventory.unit(run, "ci-run", "reclaimable"))
+    held = inventory.portable(inventory.unit(run / "held", "ci-run", "keep", ["fixture"]))
+    error = checked(units + [going, held], found)
+    checks.check("a removal holding a kept unit is caught by the bytes of both names",
+                 "reclaims no kept or unreviewed path" in str(error), detail=error)
+    package = {"path": str(run / "only.zip"), "unit": {"path": going["path"]}, "decision": "keep"}
+    error = checked(units + [going], found + [package])
+    checks.check("a removal of a unit holding a kept package is caught by the bytes of the unit's name",
+                 "no unit holding a package without a Release hash" in str(error), detail=error)
+
+
 def host_fixture(checks, tools, phase0, repo, release_map, base):
-    """This host's part of the card on fixture hosts: inside the build slot, inherited from a holder,
-    while another card holds it, with the extensions checkout missing or unreadable, and on a host
-    that registers none. The fixture's own lock stands for the host's."""
+    """This host's part of the card on fixture hosts: inside the build slot, after a dead holder of it,
+    inherited from a holder, while another card holds it, with the slot lost right after joining it,
+    during the inventory or during the observation, with the extensions checkout missing or unreadable,
+    and on a host that registers none. The fixture's own lock stands for the host's."""
     budget = tools.budget
     policy = budget.load_policy()
     quick = dict(policy, lease=dict(policy["lease"], wait_seconds=1))
@@ -405,7 +565,7 @@ def host_fixture(checks, tools, phase0, repo, release_map, base):
     controlled.mkdir(parents=True)
     broken = base / "broken-checkout"
     write(broken / ".git", f"gitdir: {base / 'absent'}\n".encode())
-    seen = []
+    seen, during = [], {}
 
     def cfg(**repos):
         return {"name": "fixture", "repos": repos, "lock": lock, "controlled_root": controlled, "env_root": controlled,
@@ -413,45 +573,61 @@ def host_fixture(checks, tools, phase0, repo, release_map, base):
 
     def observe(_):
         seen.append(("observe", slot_event(lock)))
+        during.pop("observe", lambda: None)()
         return 1
 
     def probe(paths):
         seen.append(("inventory", slot_event(lock)))
+        during.pop("inventory", lambda: None)()
         return quiet(paths)
 
-    def host(config):
+    def host(config, main=repo):
+        """(what host_section returned, or {}; its judgement, or {}; the exception it raised, or None)"""
         seen.clear()
-        result, error = attempt(lambda: host_section(checks, tools, phase0, config, quick, repo, release_map,
+        result, error = attempt(lambda: host_section(checks, tools, phase0, config, quick, main, release_map,
                                                      observe=observe, probe=probe))
-        return (result or {}).get("steady") or {}, error
+        return result or {}, (result or {}).get("steady") or {}, error
 
     inherited = os.environ.pop("YUKI_V4_LEASE", None)  # this run's own slot is not the fixture's
     try:
-        steady, error = host(cfg(core=repo))
+        _, steady, error = host(cfg(core=repo))
         checks.check("a host that registers no extensions checkout takes no slot and is not observed",
                      error is None and steady.get("observed") is False and steady.get("total_bytes", 0) is None
                      and steady.get("card_status") == "NOT_OBSERVED_HERE" and seen == [] and slot_event(lock) is None,
                      detail=error)
-        steady, error = host(cfg(extensions=repo))
+        _, steady, error = host(cfg(extensions=repo))
         checks.check("the inventory and the observation run while this card holds the host's build slot",
                      error is None and steady.get("card_status") == "STEADY" and [k for k, _ in seen] == ["inventory", "observe"]
                      and {event for _, event in seen} == {(phase0.OWNER, "acquired")}
                      and slot_event(lock) == (phase0.OWNER, "released"), detail=error or seen)
+        # A holder of this machine and platform that died holding the slot, leaving a temporary behind.
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        ghost = budget.Lease(lock, "core:dead", policy, cfg(extensions=repo))
+        generation = ghost.current() + 1
+        write(lock / f"lease.{generation}", json.dumps(dict(ghost.state(generation), pid=dead.pid, start=None)).encode())
+        write(controlled / policy["controlled_env"]["TMPDIR"] / "left.txt", b"a dead holder's temporary\n")
+        _, steady, error = host(cfg(extensions=repo))
+        recovery = (steady.get("slot") or {}).get("recovery") or []
+        checks.check("after a dead holder the slot's record names what yuki-core's lease protocol cleared for it",
+                     error is None and [entry.get("generation") for entry in recovery] == [generation],
+                     detail=error or steady.get("slot"))
         other = budget.Lease(lock, "desktop:DESK-001", policy)
         other.acquire(timeout=0)
         try:
-            steady, error = host(cfg(extensions=repo))
+            _, steady, error = host(cfg(extensions=repo))
         finally:
             other.release()
         checks.check("while another card holds the build slot nothing is inventoried or observed and the card is not steady",
                      error is None and steady.get("card_status") == "NOT_STEADY" and steady.get("blockers") and seen == [],
                      detail=error or seen)
+
         def with_token(token):
             """The judgement of a run started with token in YUKI_V4_LEASE, what it measured, and the slot's
             last log entry after it."""
             os.environ["YUKI_V4_LEASE"] = token
             try:
-                steady, error = host(cfg(extensions=repo))
+                _, steady, error = host(cfg(extensions=repo))
             finally:
                 os.environ.pop("YUKI_V4_LEASE")
             return steady, error, list(seen), slot_event(lock)
@@ -477,12 +653,62 @@ def host_fixture(checks, tools, phase0, repo, release_map, base):
                          error is None and steady.get("card_status") == "NOT_STEADY"
                          and (steady.get("slot") or {}).get("slot") == "unavailable" and measured == [] and last == after,
                          detail=error or (steady.get("slot"), measured, last))
+
+        def lost(moment):
+            """A run joined to a core:suite holder's slot by its token, the holder letting the slot go at
+            moment: right after the run joined it, during the inventory or during the observation."""
+            suite = budget.Lease(lock, "core:suite", policy)
+            suite.acquire(timeout=0)
+            joins = budget.held_by
+
+            def then_lets_go(*args):
+                holder = joins(*args)
+                suite.release()
+                return holder
+
+            if moment != "join":
+                during[moment] = suite.release
+            os.environ["YUKI_V4_LEASE"] = suite.token
+            try:
+                with mock.patch.object(budget, "held_by", then_lets_go) if moment == "join" else contextlib.nullcontext():
+                    return host(cfg(extensions=repo))
+            finally:
+                os.environ.pop("YUKI_V4_LEASE")
+                during.clear()
+                suite.release()
+
+        for moment, why, measured in (("join", "right after the run joined it", []),
+                                      ("inventory", "during the inventory", ["inventory"]),
+                                      ("observe", "during the observation", ["inventory", "observe"])):
+            result, steady, error = lost(moment)
+            checks.check(f"a slot lost {why} leaves no plan and no reading, and the card is not steady",
+                         error is None and [k for k, _ in seen] == measured and result.get("plan") is None
+                         and result.get("packages") == [] and steady.get("observed") is False
+                         and steady.get("total_bytes", 0) is None and steady.get("card_status") == "NOT_STEADY"
+                         and bool(steady.get("blockers")) and bool((steady.get("slot") or {}).get("lost"))
+                         and judged(steady, result.get("plan"), policy["hard_limit_bytes"]),
+                         detail=error or (seen, steady))
         for why, place in (("missing", base / "absent-extensions"), ("one git cannot read", broken)):
-            steady, error = host(cfg(extensions=place))
+            _, steady, error = host(cfg(extensions=place))
             checks.check(f"a registered extensions checkout that is {why} is a missing root with a to-do, not a crash",
                          error is None and steady.get("card_status") == "NOT_STEADY" and seen == []
                          and [m["root"] for m in steady.get("missing_roots", []) if m.get("to_do")] == [str(place)],
                          detail=error or steady)
+        # git names this checkout and lists its worktree, but cannot read its index, so its status fails.
+        unreadable = base / "unreadable-index"
+        write(unreadable / "src.txt", b"source\n")
+        git(base, "init", "-q", "-b", "main", str(unreadable))
+        git(unreadable, "add", ".")
+        git(unreadable, "commit", "-q", "-m", "base")
+        git(unreadable, "worktree", "add", "-q", "--detach", str(base / "unreadable-index-linked"), "main")
+        (unreadable / ".git/index").write_bytes(b"not an index\n")
+        result, steady, error = host(cfg(extensions=unreadable), main=unreadable)
+        checks.check("a registered checkout whose status git cannot read, though it names it and lists its worktrees, "
+                     "is a missing root with a to-do, not a crash",
+                     error is None and "observe" not in [k for k, _ in seen] and result.get("plan") is None
+                     and steady.get("card_status") == "NOT_STEADY"
+                     and [m["root"] for m in steady.get("missing_roots", []) if m.get("to_do")] == [str(unreadable)],
+                     detail=error or steady)
     finally:
         if inherited is not None:
             os.environ["YUKI_V4_LEASE"] = inherited
@@ -515,6 +741,49 @@ def reconciliation_fixture(checks, inventory, phase0):
                                                                                (None, False)]
                  and bool(headless["slots"][2].get("reason")) and len(headless["problems"]) == 1, "ext028-once",
                  detail=error)
+
+
+def real_map_fixture(checks, phase0, root, base):
+    """The card's real entry over a copy of this repository's Release records, once with a gap it has not
+    seen and once with Telegram's Host stated: it writes every Release row and passes, each row's gaps
+    and decision agreeing."""
+    for number, (why, tag, edit) in enumerate((
+            ("Telegram's record without its package hashes", "plugin/telegram/v0.1.0",
+             lambda r: (r.pop("assets"), r.pop("sha256"))),
+            ("Telegram's Host stated", "plugin/telegram/v0.1.0",
+             lambda r: r.update(host={"tag": "plugin-base-v1.0.0", "source_commit": "4" * 40})))):
+        copy = base / f"copy-{number}"
+        for each, relative in phase0.RELEASES.items():
+            record = json.loads((root / relative).read_bytes())
+            if each == tag:
+                edit(record)
+            write(copy / relative, json.dumps(record, indent=1).encode())
+        for unit in (root / "releases").iterdir():
+            for version in (unit.iterdir() if unit.is_dir() else ()):
+                (copy / "releases" / unit.name / version.name).mkdir(parents=True, exist_ok=True)
+        written = {}
+        _, error = attempt(lambda: real_release_map(Checks(), phase0, copy, lambda name, value: written.update({name: value})))
+        rows = (written.get("release-retention-map.json") or {}).get("releases") or []
+        checks.check(f"the real entry writes every Release row and passes over {why}",
+                     error is None and sorted(row["tag"] for row in rows) == sorted(phase0.RELEASES)
+                     and all((row["decision"] == "keep") == bool(row["problems"]) for row in rows), detail=error)
+
+
+def judged(steady, plan, h):
+    """Whether the K16 judgement and the plan follow the build slot's final state: steady exactly when a
+    reading taken in a slot this run kept from before its inventory to after its observation is at or
+    under H with every root present; a slot lost at any point leaves no plan, no reading and a blocker."""
+    slot, total = steady.get("slot") or {}, steady.get("total_bytes")
+    if "lost" in slot and not (plan is None and steady.get("observed") is False and total is None
+                               and steady.get("card_status") == "NOT_STEADY" and steady.get("blockers")):
+        return False
+    kept = slot.get("slot") in ("taken", "inherited") and "lost" not in slot
+    return steady.get("steady") == (kept and total is not None and total <= h and not steady.get("missing_roots"))
+
+
+def kept_roots(cfg):
+    """The host's protected, toolchain and archive roots: nothing in or around them is planned to go."""
+    return [*cfg["protected"], *cfg["toolchains"], cfg["archive"]]
 
 
 # ---------------------------------------------------------------- real sources
@@ -552,7 +821,7 @@ def real_reconciliation(checks, tools, phase0, root):
     return result
 
 
-def real_release_map(checks, phase0, root):
+def real_release_map(checks, phase0, root, emit):
     release_map = phase0.release_map(root)
     rows = {row["tag"]: row for row in release_map["releases"]}
     checks.check("every published release under releases/ has a row", set(phase0.own_releases(root)) <= set(rows))
@@ -561,6 +830,7 @@ def real_release_map(checks, phase0, root):
     checks.equal("the only gap is Telegram v0.1.0's unstated Host, so its packages stay wherever they are",
                  {tag: row["problems"] for tag, row in rows.items() if row["problems"]},
                  {"plugin/telegram/v0.1.0": ["the record states no Host"]})
+    emit("release-retention-map.json", release_map)
     return release_map
 
 
@@ -586,16 +856,15 @@ def committed_plan(checks, clean, root):
     return {"sha256": sha(path.read_bytes()), "actions": len(plan["actions"]), "removals": len(going)}
 
 
-def host_plan(checks, tools, phase0, cfg, main, release_map, probe=None, accepted=None):
-    """This host's dry-run plan for the extensions checkout roots.json registers, with every receipt
-    the progress document names traced to where its bytes are now."""
+def host_plan(checks, tools, phase0, cfg, main, units, plan, packages):
+    """The checks on this host's dry-run plan for the extensions checkout roots.json registers; returns
+    every receipt the progress document names, traced to where its bytes are now."""
     budget, inventory = tools.budget, tools.inventory
     name = cfg["name"]
     repo = cfg["repos"]["extensions"]
     checks.equal(f"{name}: roots.json's extensions repository is this checkout's main checkout",
                  inventory.norm(repo), inventory.norm(main))
-    kept = [*cfg["protected"], *cfg["toolchains"], cfg["archive"]]
-    units, plan, packages = phase0.plan_repo(inventory, repo, release_map, kept=kept, accepted_gaps=accepted, probe=probe)
+    kept = kept_roots(cfg)
     checks.check(f"{name}: the host plan is a dry run", plan["dry_run"] is True and plan["deleted_bytes"] == 0)
     going = [a for a in plan["actions"] if a["action"] not in ("keep", "review")]
     held = {inventory.norm(Path(u["path"])) for u in units if u["classification"] != "reclaimable"}
@@ -622,7 +891,7 @@ def host_plan(checks, tools, phase0, cfg, main, release_map, probe=None, accepte
     named = {(r["repo"], r["path"]) for a in plan["actions"] for r in a["preserve"] if r["state"] == "missing"}
     checks.equal(f"{name}: every receipt missing from the checkout is traced to git, an archive round or nowhere",
                  {(r["repo"], r["path"]) for r in receipts}, named)
-    return units, plan, packages, receipts
+    return receipts
 
 
 def host_section(checks, tools, phase0, cfg, policy, main, release_map, observe=None, probe=None, accepted=None):
@@ -641,7 +910,9 @@ def host_section(checks, tools, phase0, cfg, policy, main, release_map, observe=
         if problem:
             result["before"]["checkout_problem"] = problem
         elif "blocker" not in slot:
-            units, plan, packages, receipts = host_plan(checks, tools, phase0, cfg, main, release_map, probe, accepted)
+            units, plan, packages = phase0.plan_repo(inventory, cfg["repos"]["extensions"], release_map,
+                                                     kept=kept_roots(cfg), accepted_gaps=accepted, probe=probe)
+            receipts = host_plan(checks, tools, phase0, cfg, main, units, plan, packages)
             result.update(plan=plan, packages=packages)
             result["before"].update(phase0.inventory_summary(units, plan, packages, receipts))
         result["steady"] = phase0.steady(budget, inventory, cfg, policy, slot, held, observe)
@@ -680,11 +951,14 @@ def run(root, output):
         emit("core-tools.json", {"lock": lock, "source": tools.source, "verified_files": sorted(lock["files"])})
         replay, fixture_repo, fixture_map = cleanup_fixture(checks, tools, phase0, work / "cleanup")
         emit("fixture-replay.json", replay)
+        release_fixture(checks, tools, phase0, work / "releases")
         gate_fixture(checks, tools, phase0, fixture_repo, fixture_map, work / "gate")
+        plan_keys_fixture(checks, tools, phase0, fixture_repo, fixture_map, work / "keys")
         host_fixture(checks, tools, phase0, fixture_repo, fixture_map, work / "host")
         reconciliation_fixture(checks, inventory, phase0)
+        real_map_fixture(checks, phase0, root, work / "real-map")
         emit("unique-card-reconciliation.json", real_reconciliation(checks, tools, phase0, root))
-        release_map = real_release_map(checks, phase0, root)
+        release_map = real_release_map(checks, phase0, root, emit)
 
         cfg = budget.host(budget.load_roots(), None, tools.workspace)
         accepted = os.environ.get("YUKI_V4_ACCEPTED_GAPS")
@@ -699,11 +973,9 @@ def run(root, output):
             before["native_plan"] = {"sha256": sha(native.read_bytes()), "where": "work/cleanup-plan.native.json"}
         emit("release-retention-map.json", dict(release_map, local_packages=host["packages"]))
         steady = emit("k16-observation.json", host["steady"])
-        checks.check("steady is signed only from a reading inside the build slot, at or under H, with every root present",
-                     steady["steady"] == (steady["total_bytes"] is not None
-                                          and steady["total_bytes"] <= policy["hard_limit_bytes"]
-                                          and not steady["missing_roots"]
-                                          and (steady.get("slot") or {}).get("slot") in ("taken", "inherited")))
+        checks.check("steady is signed only from a reading in a build slot this run kept throughout, at or under H, "
+                     "with every root present; a slot lost at any point leaves no plan and no reading",
+                     judged(steady, plan, policy["hard_limit_bytes"]))
         committed = committed_plan(checks, tools.clean, root)
         receipt = {
             "status": "PASS", "card_status": steady["card_status"],
@@ -713,6 +985,8 @@ def run(root, output):
             "diagnosis": phase0.DIAGNOSIS, "prior_rounds": phase0.prior_rounds(json.loads(tools.files[phase0.LEDGER])),
             "extensions": before, "committed_plan": committed, "steady": steady}
         checks.equal("the receipt claims no deletion this card did not make", receipt["deleted_bytes"], 0)
+        checks.equal("the receipt reports, beside the plan's deleted_bytes, what taking the build slot cleared",
+                     (receipt.get("slot_recovery") or {}).get("record", "absent"), (steady.get("slot") or {}).get("recovery"))
         receipt = inventory.published(receipt, places)
         checks.check("extensions-cleanup-before-after.json names no host path",
                      not any(p in s for s in strings(receipt) for p in private))
