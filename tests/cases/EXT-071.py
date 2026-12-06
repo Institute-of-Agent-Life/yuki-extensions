@@ -140,7 +140,7 @@ def extension_fixture(base):
     repo = base / "yuki-extensions"
     repo.mkdir(parents=True)
     git(repo, "init", "-q", "-b", "main")
-    write(repo / ".gitignore", b".ci-transfer/\nartifacts/**/work/\nartifacts/**/packages/\n")
+    write(repo / ".gitignore", b".ci-transfer/\nartifacts/**/work/\nartifacts/**/packages/\ndist/\n")
     write(repo / "src.txt", b"source\n")
     write(repo / "artifacts/EXT-900/run/manifest.json", b'{"tracked": "evidence"}\n')
     released = b"released macos package\n"
@@ -156,12 +156,14 @@ def extension_fixture(base):
     git(repo, "commit", "-q", "-m", "base")
     git(repo, "update-ref", "refs/remotes/origin/main", "main")
     transfer = repo / ".ci-transfer"
-    for name in ("merged", "dirty", "named-receipt", "unique-receipt"):
+    for name in ("merged", "merged-wheel", "dirty", "named-receipt", "unique-receipt"):
         git(repo, "worktree", "add", "-q", "--detach", str(transfer / name), "main")
     git(repo, "worktree", "add", "-q", "-b", "side", str(transfer / "unmerged"), "main")
     write(transfer / "unmerged/src.txt", b"side work\n")
     git(transfer / "unmerged", "commit", "-q", "-am", "side work")
     write(transfer / "dirty/src.txt", b"an edit nobody committed\n")
+    # A wheel is build output to inventory, so git would take it with an otherwise clean worktree.
+    write(transfer / "merged-wheel/dist/yuki_demo-1.1.0-py3-none-any.whl", b"an unpublished wheel\n")
     write(transfer / "named-receipt/.ci-transfer/receipt.json", receipt)
     write(transfer / "unique-receipt/.ci-transfer/receipt.json", b'{"only": "copy"}\n')
     for run, package, data in (("run-released", "yuki-demo-1.0.0-macos.zip", released),
@@ -201,7 +203,8 @@ def cleanup_fixture(checks, tools, phase0, base):
     checks.equal("a package whose exact bytes a Release states may go with its run",
                  actions["run-released"]["action"], "delete", "release-hash")
     for name, why in (("run-candidate", "an unpublished candidate"),
-                      ("packages", "a package its Release record states no hash for")):
+                      ("packages", "a package its Release record states no hash for"),
+                      ("merged-wheel", "a merged worktree whose ignored output holds an unpublished package")):
         checks.check(why + " keeps its unit", actions[name]["action"] == "keep"
                      and phase0.UNIQUE in actions[name]["reasons"], "release-hash")
     recoverable = [p for p in packages if p["decision"] == "recoverable"]
@@ -210,7 +213,8 @@ def cleanup_fixture(checks, tools, phase0, base):
                  and recoverable[0]["tuple"]["source_commit"] == "1" * 40, "release-hash")
     checks.equal("every other package is kept as the only copy",
                  sorted(Path(p["path"]).name for p in packages if p["decision"] == "keep"),
-                 ["yuki-demo-1.0.0-linux.zip", "yuki-demo-1.1.0-macos.zip"], "release-hash")
+                 ["yuki-demo-1.0.0-linux.zip", "yuki-demo-1.1.0-macos.zip", "yuki_demo-1.1.0-py3-none-any.whl"],
+                 "release-hash")
 
     host = {"name": "fixture", "repos": {"extensions": repo}, "controlled_root": base / "controlled",
             "env_root": base / "environment", "protected": [], "toolchains": [], "archive": base / "archive"}
@@ -228,7 +232,7 @@ def cleanup_fixture(checks, tools, phase0, base):
                  not (transfer / "named-receipt").exists() and archived.is_file()
                  and sha(archived.read_bytes()) == sha(receipt), "worktree-kinds")
     kept = [transfer / "unmerged/src.txt", transfer / "dirty/src.txt", transfer / "unique-receipt/.ci-transfer/receipt.json",
-            transfer / "run-candidate/yuki-demo-1.1.0-macos.zip",
+            transfer / "run-candidate/yuki-demo-1.1.0-macos.zip", transfer / "merged-wheel/dist/yuki_demo-1.1.0-py3-none-any.whl",
             repo / "artifacts/EXT-900/run/packages/yuki-demo-1.0.0-linux.zip"]
     checks.check("everything the plan kept is where it was", all(path.is_file() for path in kept))
 
@@ -380,7 +384,6 @@ def host_plan(checks, tools, phase0, cfg, main, release_map):
 def run(root, output):
     checks = Checks()
     work = output / "work"
-    evidence = {}
     try:
         sys.path.insert(0, str(root / "ci/v4"))
         checks.check("ci/v4/core-tools.lock.json exists", (root / "ci/v4/core-tools.lock.json").is_file())
@@ -391,38 +394,46 @@ def run(root, output):
         checks.equal("budget, inventory and clean load from the hash-checked copies",
                      {Path(m.__file__).resolve().parent for m in (tools.budget, tools.inventory, tools.clean)},
                      {(tools.dir / "ci/v4").resolve()})
-        policy = tools.budget.load_policy()
-        checks.equal("the shared policy's hard line is H", policy["hard_limit_bytes"], 3221225472)
-
-        contract_fixture(checks, core_tools, work / "contract")
-        replay = cleanup_fixture(checks, tools, phase0, work / "cleanup")
-        reconciliation_fixture(checks, tools.inventory, phase0)
-
-        reconciliation = real_reconciliation(checks, tools, phase0, root)
-        release_map = real_release_map(checks, phase0, root)
-        committed = committed_plan(checks, tools.clean, root)
-
         budget, inventory = tools.budget, tools.inventory
+        policy = budget.load_policy()
+        checks.equal("the shared policy's hard line is H", policy["hard_limit_bytes"], 3221225472)
+        places = [("{home}", Path.home())] + ([("{workspace}", tools.workspace)] if tools.workspace else [])
+        private = {form for place in [output, Path.home(), *([tools.workspace] if tools.workspace else [])]
+                   for form in (str(place), place.as_posix())}
+
+        def emit(name, value):
+            """Evidence as it is published: host paths through placeholders, checked to name none."""
+            value = inventory.published(value, places)
+            checks.check(name + " names no host path", not any(p in s for s in strings(value) for p in private))
+            (output / name).write_bytes((json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
+            return value
+
+        emit("core-tools.json", {"lock": lock, "source": tools.source, "verified_files": sorted(lock["files"])})
+        contract_fixture(checks, core_tools, work / "contract")
+        emit("fixture-replay.json", cleanup_fixture(checks, tools, phase0, work / "cleanup"))
+        reconciliation_fixture(checks, inventory, phase0)
+        emit("unique-card-reconciliation.json", real_reconciliation(checks, tools, phase0, root))
+        release_map = real_release_map(checks, phase0, root)
+
         cfg = budget.host(budget.load_roots(), None, tools.workspace)
-        places = [("{workspace}", tools.workspace), ("{home}", Path.home())] if tools.workspace else \
-            [("{home}", Path.home())]
         before = {"registered": "extensions" in cfg["repos"]}
-        packages, receipts = [], []
+        packages = []
         if before["registered"]:
             units, plan, packages, receipts = host_plan(checks, tools, phase0, cfg, core_tools.main_checkout(root),
                                                         release_map)
             native = work / "cleanup-plan.native.json"
             native.write_bytes((json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode())
-            evidence["cleanup-plan.json"] = inventory.evidence_plan(plan, places)
+            emit("cleanup-plan.json", inventory.evidence_plan(plan, places))
             before.update(phase0.inventory_summary(units, plan, packages, receipts),
                           native_plan={"sha256": sha(native.read_bytes()), "where": "work/cleanup-plan.native.json"})
         else:
             before["reason"] = f"roots.json registers no extensions checkout on host {cfg['name']}"
-        steady = phase0.steady(budget, cfg, policy)
+        emit("release-retention-map.json", dict(release_map, local_packages=packages))
+        steady = emit("k16-observation.json", phase0.steady(budget, cfg, policy))
         checks.check("steady is signed only at or under H with every root present",
                      steady["steady"] == (steady["total_bytes"] is not None and steady["total_bytes"] <= policy["hard_limit_bytes"]
                                           and not steady["missing_roots"]))
-        release_map["local_packages"] = packages
+        committed = committed_plan(checks, tools.clean, root)
         receipt = {
             "status": "PASS", "card_status": "STEADY" if steady["steady"] else "NOT_STEADY",
             "card": CARD, "host": cfg["name"], "measured_at": datetime.datetime.now(datetime.timezone.utc)
@@ -431,19 +442,9 @@ def run(root, output):
             "diagnosis": phase0.DIAGNOSIS, "prior_rounds": phase0.prior_rounds(tools.dir),
             "extensions": before, "committed_plan": committed, "steady": steady}
         checks.equal("the receipt claims no deletion this card did not make", receipt["deleted_bytes"], 0)
-        evidence.update({"unique-card-reconciliation.json": reconciliation,
-                         "release-retention-map.json": release_map, "k16-observation.json": steady,
-                         "fixture-replay.json": replay, "core-tools.json": {
-                             "lock": lock, "source": tools.source, "verified_files": sorted(lock["files"])}})
-        evidence = {name: inventory.published(value, places) for name, value in evidence.items()}
         receipt = inventory.published(receipt, places)
-        private = {str(output), output.as_posix(), str(Path.home()), Path.home().as_posix()}
-        if tools.workspace:
-            private |= {str(tools.workspace), tools.workspace.as_posix()}
-        for name, value in [*evidence.items(), ("extensions-cleanup-before-after.json", receipt)]:
-            checks.check(name + " names no host path", not any(p in s for s in strings(value) for p in private))
-        for name, value in evidence.items():
-            (output / name).write_bytes((json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
+        checks.check("extensions-cleanup-before-after.json names no host path",
+                     not any(p in s for s in strings(receipt) for p in private))
         return "extensions-cleanup-before-after.json", receipt
     finally:
         (output / "assertions.json").write_bytes((json.dumps(checks.rows, indent=2, ensure_ascii=False) + "\n").encode())
