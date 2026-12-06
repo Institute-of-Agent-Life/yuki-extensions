@@ -16,20 +16,20 @@
   "allocated_measured": true,
   "totals": {
     "reclaimable": 0,
-    "keep": 3061858304,
+    "keep": 3067502592,
     "needs_review": 0,
     "by_kind": {
-      "git-metadata": 2358116352,
+      "git-metadata": 2363359232,
       "source": 95944704,
-      "worktree": 592461824,
+      "worktree": 592863232,
       "appledouble": 14811136,
       "untracked": 524288,
       "receipt": 0
     },
     "units": 275,
-    "all": 3061858304
+    "all": 3067502592
   },
-  "projected_after_bytes": 3061858304,
+  "projected_after_bytes": 3067502592,
   "blockers": [
     {
       "path": "{workspace}/yuki-extensions/.ci-transfer/ext025-conditional-review-three-platforms-01.json",
@@ -3837,14 +3837,14 @@
       "path": "{workspace}/yuki-extensions/.git",
       "kind": "git-metadata",
       "action": "keep",
-      "bytes": 2358116352,
+      "bytes": 2363359232,
       "reasons": [],
       "preserve": [],
       "fingerprint": {
-        "files": 15655,
-        "logical_bytes": 376790217,
-        "newest_mtime_ns": 1796516519870000000,
-        "identity": "3e05cee9b7b28abd773b255de13f4b296dd618ad5a2195e74520bd7615e04107"
+        "files": 15695,
+        "logical_bytes": 376941438,
+        "newest_mtime_ns": 1796519385060000000,
+        "identity": "80a298166f0fca64b0704514988d28868308a7ba4ebff61071faf148b9899caf"
       }
     },
     {
@@ -4077,20 +4077,20 @@
       "path": "{home}/.yuki-v41/worktrees/ext-071",
       "kind": "worktree",
       "action": "keep",
-      "bytes": 361054208,
+      "bytes": 361455616,
       "reasons": [
         "unmerged"
       ],
       "preserve": [],
       "fingerprint": {
-        "files": 2788,
-        "logical_bytes": 353712270,
-        "newest_mtime_ns": 1796516505813492916,
-        "identity": "3f809702914a3b9307ae98e5f05b852ff2f44856d1ca3e0fd3e1357bc2079760"
+        "files": 2789,
+        "logical_bytes": 354108585,
+        "newest_mtime_ns": 1796519339113453749,
+        "identity": "b7358b20724b6fd841cb1be6b3828154421b0aff13fdbd61512618cd29a6cd02"
       },
       "git": {
         "repo": "{workspace}/yuki-extensions",
-        "head": "e6fd639549d03346e996b3987310f49871e5cb76",
+        "head": "b08c981dc5a137f1c59f02450acb49329ae493b7",
         "integration_refs": [
           "refs/remotes/origin/main"
         ]
