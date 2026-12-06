@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 CARD = "EXT-071"
@@ -445,18 +446,37 @@ def host_fixture(checks, tools, phase0, repo, release_map, base):
         checks.check("while another card holds the build slot nothing is inventoried or observed and the card is not steady",
                      error is None and steady.get("card_status") == "NOT_STEADY" and steady.get("blockers") and seen == [],
                      detail=error or seen)
+        def with_token(token):
+            """The judgement of a run started with token in YUKI_V4_LEASE, what it measured, and the slot's
+            last log entry after it."""
+            os.environ["YUKI_V4_LEASE"] = token
+            try:
+                steady, error = host(cfg(extensions=repo))
+            finally:
+                os.environ.pop("YUKI_V4_LEASE")
+            return steady, error, list(seen), slot_event(lock)
+
+        # A driver such as yuki-core's on hjw takes the slot, then starts the card with its token.
         suite = budget.Lease(lock, "core:suite", policy)
         suite.acquire(timeout=0)
-        os.environ["YUKI_V4_LEASE"] = suite.token
         try:
-            steady, error = host(cfg(extensions=repo))
+            joined = with_token(suite.token)
+            foreign = with_token(uuid.uuid4().hex)
         finally:
-            os.environ.pop("YUKI_V4_LEASE")
             suite.release()
-        checks.check("a run its slot's holder started measures inside that slot",
+        stale = with_token(suite.token)
+        steady, error, measured, last = joined
+        checks.check("a run started with the live slot's token joins that slot instead of waiting on it",
                      error is None and steady.get("card_status") == "STEADY"
-                     and seen == [("inventory", ("core:suite", "acquired")), ("observe", ("core:suite", "acquired"))],
-                     detail=error or seen)
+                     and steady.get("slot") == {"slot": "inherited", "holder": "core:suite"}
+                     and measured == [("inventory", ("core:suite", "acquired")), ("observe", ("core:suite", "acquired"))]
+                     and last == ("core:suite", "acquired"), detail=error or (steady.get("slot"), measured, last))
+        for why, (steady, error, measured, last), after in (("foreign", foreign, ("core:suite", "acquired")),
+                                                             ("stale", stale, ("core:suite", "released"))):
+            checks.check(f"a {why} token is refused: no slot is taken, nothing is measured and the card is not steady",
+                         error is None and steady.get("card_status") == "NOT_STEADY"
+                         and (steady.get("slot") or {}).get("slot") == "unavailable" and measured == [] and last == after,
+                         detail=error or (steady.get("slot"), measured, last))
         for why, place in (("missing", base / "absent-extensions"), ("one git cannot read", broken)):
             steady, error = host(cfg(extensions=place))
             checks.check(f"a registered extensions checkout that is {why} is a missing root with a to-do, not a crash",
