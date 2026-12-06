@@ -24,7 +24,8 @@ from pathlib import Path
 from unittest import mock
 
 CARD = "EXT-071"
-CORE_COMMIT = "1bccedd77c5d3f4eebe2da4fd97e537a03011bf9"
+# yuki-core main where PR #158 merged CORE-059 and CORE-060.
+CORE_COMMIT = "be3a47e11e6ee85f18cfa141be0c2f233e32955a"
 # What the card's K00 asks for, each answered by the checks tagged with it.
 K00 = {
     "worktree-kinds": "merged, unmerged, dirty and receipt-only worktrees are each handled on their own",
