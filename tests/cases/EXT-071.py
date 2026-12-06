@@ -7,7 +7,7 @@ kinds of worktree; Releases whose records cannot vouch for a package, in every s
 an approved cleanup replayed over new data; names shown as other text than their bytes; a card accepted
 twice; this host's part inside the build slot, while another card holds it, when the slot is lost
 part way, without a readable checkout, and on a host that registers none; and the real entry over
-Release records with gaps it has not seen. Then the real sources: the unique-card reconciliation, the
+fixed Release records with gaps it has not seen. Then the real sources: the unique-card reconciliation, the
 Release retention map, this host's dry-run plan and K16 steady judgement taken inside the host's build
 slot, and the committed plan. Nothing outside the fixtures is deleted."""
 
@@ -194,6 +194,11 @@ def contract_fixture(checks, core_tools, base):
             dict(lock, files=dict(lock["files"], **{"ci/v4/budget.py": "0" * 64})), linked))
         checks.check("a committed file whose SHA-256 differs from the lock is refused", isinstance(error, core_tools.Refused),
                      detail=error)
+        tree = subprocess.run(["git", "-C", str(core), "rev-parse", commit + "^{tree}"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        _, error = attempt(lambda: core_tools.locked_files(dict(lock, commit=tree), linked))
+        checks.check("a lock naming the commit's tree, not a commit, is refused though the tree holds every locked byte",
+                     isinstance(error, core_tools.Refused), detail=error)
     finally:
         sys.path.remove(str(shadow))
         for name, value in saved.items():
@@ -428,11 +433,33 @@ def release_shapes():
     return shapes, stated
 
 
+# Fields a known record format uses for one asset, each a path of keys into the record. Where a record
+# states both, they must agree. phase0.SAME_ASSET must list exactly these.
+SAME_ASSET = {
+    (("rust_crate_sha256",), ("assets", "rust-sdk", "sha256")),
+    (("signer_sha256",), ("assets", "signer.pub", "digest")),
+    (("signer", "pubkey_sha256"), ("asset_sha256", "signer.pub")),
+    (("release_receipt_sha256",), ("asset_sha256", "release-receipt.json")),
+    (("release_preparation_sha256",), ("asset_sha256", "release-preparation.json")),
+    (("release_preparation_sha256",), ("assets", "release-preparation.json", "sha256")),
+    (("sdk", "sha256"), ("host", "rust_sdk_sha256")),
+}
+
+
+def put(record, path, value):
+    """record with value at path, a path of keys, the maps on the way made where missing."""
+    for key in path[:-1]:
+        record = record.setdefault(key, {})
+    record[path[-1]] = value
+
+
 def release_fixture(checks, tools, phase0, base):
     """In the shapes this repository's Release records take, only the record without a Host has a gap.
     A record still vouches for nothing when the digests it states for one asset, by name or by URL,
-    disagree, when one entry names two files, or when a value of its tuple is stated empty; a local
-    copy of such a package keeps its unit."""
+    disagree, when it states a digest it ties to no asset, when two fields its format uses for one asset
+    disagree, when one entry names two files, when a URL cannot be parsed, when a part of its SDK or Host
+    is empty or not of the type its format uses, or when it is not a JSON object; a local copy of such a
+    package keeps its unit, and every other record still has its row."""
     inventory = tools.inventory
     shapes, stated = release_shapes()
 
@@ -453,11 +480,12 @@ def release_fixture(checks, tools, phase0, base):
     tag = "plugin/urls/v0.1.0"
     linux = next(name for name in stated[tag] if "linux" in name)
 
-    def changed(edit):
-        record = json.loads(json.dumps(shapes[tag]))
+    def changed(edit, shape=tag):
+        record = json.loads(json.dumps(shapes[shape]))
         edit(record)
         return record
 
+    unlisted = f"https://example.invalid/releases/download/{tag}/unlisted.zip"
     variants = {
         "its platform entry, named only by URL, states other bytes than its asset entry":
             changed(lambda r: r["platforms"]["linux"].update(sha256=sha(b"other bytes"))),
@@ -466,20 +494,77 @@ def release_fixture(checks, tools, phase0, base):
         "the SDK's version is stated null": changed(lambda r: r["sdk"].update(version=None)),
         "the SDK's version is stated empty": changed(lambda r: r["sdk"].update(version="")),
         "the Host's source commit is stated null": changed(lambda r: r["host"].update(source_commit=None)),
+        # a digest the record ties to no asset
+        "its platform entry states other bytes and its URL is null":
+            changed(lambda r: r["platforms"]["linux"].update(url=None, sha256=sha(b"other bytes"))),
+        "its platform entry states a digest and has no URL": changed(lambda r: r["platforms"]["linux"].pop("url")),
+        "its platform entry states a digest under a URL that names no asset of the record":
+            changed(lambda r: r["platforms"]["linux"].update(url=unlisted)),
+        "an entry of its asset list states a digest and names no file":
+            changed(lambda r: r["assets"].append({"sha256": sha(b"nameless")}), "plugin/list/v0.1.0"),
+        # an SDK or Host identity of another type than its format uses
+        "the SDK's version is stated false": changed(lambda r: r["sdk"].update(version=False)),
+        "the SDK's version is stated as a number": changed(lambda r: r["sdk"].update(version=1.3)),
+        "the SDK's digest is not 64 hex characters": changed(lambda r: r["sdk"].update(sha256="abc")),
+        "the SDK is stated as true": changed(lambda r: r.update(sdk=True)),
+        "the SDK names no version": changed(lambda r: r["sdk"].pop("version")),
+        "the Host's tag is stated false": changed(lambda r: r["host"].update(tag=False)),
+        "the Host's archive digest is not 64 hex characters": changed(lambda r: r["host"].update(archive_sha256="0" * 63)),
+        "the Host's source commit is stated as a number": changed(lambda r: r["host"].update(source_commit=4444)),
+        # a URL that cannot be parsed
+        "its platform entry's URL cannot be parsed": changed(lambda r: r["platforms"]["linux"].update(url="https://[broken/a.zip")),
     }
     for number, (why, record) in enumerate(variants.items()):
-        row = mapped({tag: record}, f"variant-{number}")["releases"][0]
-        checks.check(f"a Release vouches for nothing when {why}", row["decision"] == "keep" and bool(row["problems"]),
-                     "release-hash", row["problems"])
-    local = base / "run" / linux
-    write(local, linux.removesuffix(".zip").encode())
-    for number, (why, record, expected) in enumerate((
-            ("whose entries agree", shapes[tag], "reclaimable"),
-            ("whose platform entry states other bytes", next(iter(variants.values())), "keep"))):
+        row, error = attempt(lambda: mapped({record["tag"]: record}, f"variant-{number}")["releases"][0])
+        checks.check(f"a Release vouches for nothing when {why}",
+                     error is None and row["decision"] == "keep" and bool(row["problems"]), "release-hash",
+                     error or row["problems"])
+
+    listed = {(one, other): label for label, one, other in getattr(phase0, "SAME_ASSET", ())}
+    checks.equal("phase0 lists in one table every pair of fields a known record format uses for one asset",
+                 set(listed), SAME_ASSET, "release-hash")
+    for number, (one, other) in enumerate(sorted(SAME_ASSET)):
+        pair = f"{'.'.join(one)} and {'.'.join(other)}"
+        rows = []
+        for digests in ((sha(b"one asset"), sha(b"one asset")), (sha(b"one asset"), sha(b"another asset"))):
+            record = changed(lambda r: (put(r, one, digests[0]), put(r, other, digests[1])), "plugin/archives/v0.1.0")
+            row, error = attempt(lambda: mapped({"plugin/archives/v0.1.0": record}, f"pair-{number}-{len(rows)}")["releases"][0])
+            rows.append(error or row)
+        agreeing, differing = rows
+        checks.check(f"a Release whose {pair} agree vouches for its packages; one whose {pair} differ vouches for "
+                     "nothing and names the pair",
+                     isinstance(agreeing, dict) and agreeing["decision"] == "recoverable"
+                     and isinstance(differing, dict) and differing["decision"] == "keep"
+                     and any(listed.get((one, other), "\0") in problem for problem in differing["problems"]),
+                     "release-hash", rows)
+
+    other = "plugin/list/v0.1.0"
+    for why, record in (("its platform entry's URL cannot be parsed", variants["its platform entry's URL cannot be parsed"]),
+                        ("it is JSON null", None), ("it is a JSON list", []), ("it is a JSON string", "a record"),
+                        ("it is a JSON number", 7)):
+        rows, error = attempt(lambda: {row["tag"]: row for row in mapped({tag: record, other: shapes[other]},
+                                                                         "one-bad")["releases"]})
+        checks.check(f"a record that cannot be judged because {why} is a row kept with its problem, and the next "
+                     "record still has its row",
+                     error is None and rows[tag]["decision"] == "keep" and bool(rows[tag]["problems"])
+                     and rows[other]["decision"] == "recoverable", "release-hash", error or rows)
+
+    crates = changed(lambda r: (put(r, ("assets", "rust-sdk"), {"path": "assets/sdk.crate", "sha256": sha(b"crate")}),
+                                r.update(rust_crate_sha256=sha(b"another crate"))), "plugin-base-v9.0.0")
+    for number, (why, shape, record, expected) in enumerate((
+            ("whose entries agree", tag, shapes[tag], "reclaimable"),
+            ("whose platform entry states other bytes", tag, variants[next(iter(variants))], "keep"),
+            ("whose platform entry states other bytes and its URL is null", tag,
+             variants["its platform entry states other bytes and its URL is null"], "keep"),
+            ("whose SDK's version is stated false", tag, variants["the SDK's version is stated false"], "keep"),
+            ("whose crate digest and rust-sdk asset differ", "plugin-base-v9.0.0", crates, "keep"))):
+        package = next(name for name in stated[shape] if "linux" in name)
+        local = base / f"run-{number}" / package
+        write(local, package.removesuffix(".zip").encode())
         item = inventory.portable(inventory.unit(local.parent, "ci-run", "reclaimable"))
-        phase0.retain(inventory, [item], mapped({tag: record}, f"local-{number}"))
-        checks.equal(f"a local copy of a package under a record {why} leaves its unit {expected}",
-                     item["classification"], expected, "release-hash")
+        _, error = attempt(lambda: phase0.retain(inventory, [item], mapped({shape: record}, f"local-{number}")))
+        checks.check(f"a local copy of a package under a record {why} leaves its unit {expected}",
+                     error is None and item["classification"] == expected, "release-hash", error or item["classification"])
 
 
 def gate_fixture(checks, tools, phase0, repo, release_map, base):
@@ -526,7 +611,8 @@ def plan_keys_fixture(checks, tools, phase0, repo, release_map, base):
     worktrees, kept units, the targets of removals and the units of kept packages by the bytes, so
     a plan passes or fails them whatever its names show."""
     inventory = tools.inventory
-    cfg = {"name": "fixture", "repos": {"extensions": repo}, "protected": [], "toolchains": [], "archive": base / "archive"}
+    archive = base / "vault/archive"
+    cfg = {"name": "fixture", "repos": {"extensions": repo}, "protected": [], "toolchains": [], "archive": archive}
     units, _, found = phase0.plan_repo(inventory, repo, release_map, kept=kept_roots(cfg), probe=quiet)
 
     def checked(units, found):
@@ -551,13 +637,29 @@ def plan_keys_fixture(checks, tools, phase0, repo, release_map, base):
     error = checked(units + [going], found + [package])
     checks.check("a removal of a unit holding a kept package is caught by the bytes of the unit's name",
                  "no unit holding a package without a Release hash" in str(error), detail=error)
+    write(archive / "merged/output.o", b"output\n")
+    for why, place in (("the archive root itself", archive), ("inside the archive root", archive / "merged"),
+                       ("holding the archive root", archive.parent)):
+        error = checked(units + [inventory.portable(inventory.unit(place, "cache", "reclaimable"))], found)
+        checks.check(f"a removal of {why} is caught by the bytes of both names",
+                     "nothing equal to, inside or holding a protected root" in str(error), detail=error)
+    # The unit's bytes lie inside the archive root; its name shows another parent, as when a parent's name
+    # is not UTF-8 and inventory writes it escaped.
+    inner = inventory.portable(inventory.unit(archive / "merged", "cache", "reclaimable"))
+    inner.update(path_hex=os.fsencode(inner["path"]).hex(), path=str(base / "vault-\\xff/archive/merged"))
+    with mock.patch.object(inventory, "scan", return_value=[inner]):
+        _, plan, _ = phase0.plan_repo(inventory, repo, release_map, kept=kept_roots(cfg), probe=quiet)
+    checks.equal("a unit inside a protected root is kept by the bytes of its name, whatever parent the name shows",
+                 [action["action"] for action in plan["actions"]], ["keep"])
 
 
 def host_fixture(checks, tools, phase0, repo, release_map, base):
     """This host's part of the card on fixture hosts: inside the build slot, after a dead holder of it,
     inherited from a holder, while another card holds it, with the slot lost right after joining it,
-    during the inventory or during the observation, with the extensions checkout missing or unreadable,
-    and on a host that registers none. The fixture's own lock stands for the host's."""
+    during the inventory, while the plan is checked, while a missing root is found or during the
+    observation, with a new holder adding a worktree, with the extensions checkout missing or unreadable,
+    with another registered repository unreadable, and on a host that registers none. The fixture's own
+    lock stands for the host's."""
     budget = tools.budget
     policy = budget.load_policy()
     quick = dict(policy, lease=dict(policy["lease"], wait_seconds=1))
@@ -654,40 +756,81 @@ def host_fixture(checks, tools, phase0, repo, release_map, base):
                          and (steady.get("slot") or {}).get("slot") == "unavailable" and measured == [] and last == after,
                          detail=error or (steady.get("slot"), measured, last))
 
-        def lost(moment):
+        def lost(moment, config=None, then=lambda: None):
             """A run joined to a core:suite holder's slot by its token, the holder letting the slot go at
-            moment: right after the run joined it, during the inventory or during the observation."""
+            moment, then() running after: right after the run joined it ("join"), during the inventory or
+            the observation, or right after the run found the slot still its own at the check moment names."""
             suite = budget.Lease(lock, "core:suite", policy)
             suite.acquire(timeout=0)
-            joins = budget.held_by
+            joins, still_ours = budget.held_by, phase0.still_ours
 
-            def then_lets_go(*args):
+            def lets_go():
+                suite.release()
+                then()
+
+            def joined_then_lets_go(*args):
                 holder = joins(*args)
                 suite.release()
                 return holder
 
-            if moment != "join":
-                during[moment] = suite.release
+            def found_then_lets_go(slot, held, at):
+                ours = still_ours(slot, held, at)
+                if at == moment and ours:
+                    lets_go()
+                return ours
+
+            if moment in ("inventory", "observe"):
+                during[moment] = lets_go
+            patch = (mock.patch.object(budget, "held_by", joined_then_lets_go) if moment == "join" else contextlib.nullcontext()
+                     if moment in ("inventory", "observe") else mock.patch.object(phase0, "still_ours", found_then_lets_go))
             os.environ["YUKI_V4_LEASE"] = suite.token
             try:
-                with mock.patch.object(budget, "held_by", then_lets_go) if moment == "join" else contextlib.nullcontext():
-                    return host(cfg(extensions=repo))
+                with patch:
+                    return host(config or cfg(extensions=repo))
             finally:
                 os.environ.pop("YUKI_V4_LEASE")
                 during.clear()
                 suite.release()
+
+        def discarded(result, steady):
+            """Whether a run that lost its slot kept no plan and no reading and is not steady."""
+            return (result.get("plan") is None and result.get("packages") == [] and steady.get("observed") is False
+                    and steady.get("total_bytes", 0) is None and steady.get("card_status") == "NOT_STEADY"
+                    and bool(steady.get("blockers")) and bool((steady.get("slot") or {}).get("lost"))
+                    and judged(steady, result.get("plan"), policy["hard_limit_bytes"]))
 
         for moment, why, measured in (("join", "right after the run joined it", []),
                                       ("inventory", "during the inventory", ["inventory"]),
                                       ("observe", "during the observation", ["inventory", "observe"])):
             result, steady, error = lost(moment)
             checks.check(f"a slot lost {why} leaves no plan and no reading, and the card is not steady",
-                         error is None and [k for k, _ in seen] == measured and result.get("plan") is None
-                         and result.get("packages") == [] and steady.get("observed") is False
-                         and steady.get("total_bytes", 0) is None and steady.get("card_status") == "NOT_STEADY"
-                         and bool(steady.get("blockers")) and bool((steady.get("slot") or {}).get("lost"))
-                         and judged(steady, result.get("plan"), policy["hard_limit_bytes"]),
+                         error is None and [k for k, _ in seen] == measured and discarded(result, steady),
                          detail=error or (seen, steady))
+
+        late = base / "late-worktree"
+
+        def adds_worktree():
+            """What a new holder of the slot may do: register another worktree of the checkout."""
+            git(repo, "worktree", "add", "-q", "--detach", str(late), "main")
+
+        for moment, why, found_at in (
+                ("inventory", "during the inventory, a new holder then adding a worktree before the plan is checked",
+                 "right after the inventory"),
+                ("right after the inventory", "while the plan is checked, a new holder adding a worktree",
+                 "while the plan was checked")):
+            result, steady, error = lost(moment, then=adds_worktree)
+            if late.exists():
+                git(repo, "worktree", "remove", str(late))
+            checks.check(f"a slot lost {why} leaves no plan, no reading and no crash, and the card is not steady",
+                         error is None and "observe" not in [k for k, _ in seen] and discarded(result, steady)
+                         and steady["slot"]["lost"] == found_at, detail=error or (seen, steady))
+        desktop = base / "absent-desktop"
+        result, steady, error = lost("between the inventory and the observation", cfg(extensions=repo, desktop=desktop))
+        checks.check("a slot lost while a missing root is found leaves no plan and no reading, and the card is not steady",
+                     error is None and "observe" not in [k for k, _ in seen] and discarded(result, steady)
+                     and steady["slot"]["lost"] == "on leaving the slot"
+                     and [m["root"] for m in steady.get("missing_roots", [])] == [str(desktop)],
+                     detail=error or (seen, steady))
         for why, place in (("missing", base / "absent-extensions"), ("one git cannot read", broken)):
             _, steady, error = host(cfg(extensions=place))
             checks.check(f"a registered extensions checkout that is {why} is a missing root with a to-do, not a crash",
@@ -707,6 +850,12 @@ def host_fixture(checks, tools, phase0, repo, release_map, base):
                      "is a missing root with a to-do, not a crash",
                      error is None and "observe" not in [k for k, _ in seen] and result.get("plan") is None
                      and steady.get("card_status") == "NOT_STEADY"
+                     and [m["root"] for m in steady.get("missing_roots", []) if m.get("to_do")] == [str(unreadable)],
+                     detail=error or steady)
+        result, steady, error = host(cfg(extensions=repo, core=unreadable))
+        checks.check("another registered repository whose status git cannot read is a missing root with a to-do, "
+                     "and nothing is observed",
+                     error is None and "observe" not in [k for k, _ in seen] and steady.get("card_status") == "NOT_STEADY"
                      and [m["root"] for m in steady.get("missing_roots", []) if m.get("to_do")] == [str(unreadable)],
                      detail=error or steady)
     finally:
@@ -743,30 +892,41 @@ def reconciliation_fixture(checks, inventory, phase0):
                  detail=error)
 
 
+# Fixed Release records, laid out as this repository lays out its own, for the real entry's fixture.
+RECORDS = "tests/fixtures/EXT-071/release-records"
+# What each fixed record holds, and the words its row's problem must use; None: the record vouches.
+FIXED = {
+    "plugin/telegram/v0.1.0": ("is complete, its Host stated", None),
+    "plugin/participation/v0.1.0": ("states no package", "no original package hash"),
+    "plugin/participation/v0.2.0": ("gives a URL that cannot be parsed", "cannot be parsed"),
+    "plugin-base-v1.2.0": ("states its crate with two digests", "rust_crate_sha256"),
+    "plugin/memory-maintenance/v0.1.0": ("is JSON null", "not a JSON object"),
+    "plugin/web-fetch/v0.1.0": ("is not JSON", "cannot be read"),
+    "plugin/feishu/v0.1.0": ("is missing", "cannot be read"),
+}
+
+
 def real_map_fixture(checks, phase0, root, base):
-    """The card's real entry over a copy of this repository's Release records, once with a gap it has not
-    seen and once with Telegram's Host stated: it writes every Release row and passes, each row's gaps
-    and decision agreeing."""
-    for number, (why, tag, edit) in enumerate((
-            ("Telegram's record without its package hashes", "plugin/telegram/v0.1.0",
-             lambda r: (r.pop("assets"), r.pop("sha256"))),
-            ("Telegram's Host stated", "plugin/telegram/v0.1.0",
-             lambda r: r.update(host={"tag": "plugin-base-v1.0.0", "source_commit": "4" * 40})))):
-        copy = base / f"copy-{number}"
-        for each, relative in phase0.RELEASES.items():
-            record = json.loads((root / relative).read_bytes())
-            if each == tag:
-                edit(record)
-            write(copy / relative, json.dumps(record, indent=1).encode())
-        for unit in (root / "releases").iterdir():
-            for version in (unit.iterdir() if unit.is_dir() else ()):
-                (copy / "releases" / unit.name / version.name).mkdir(parents=True, exist_ok=True)
-        written = {}
-        _, error = attempt(lambda: real_release_map(Checks(), phase0, copy, lambda name, value: written.update({name: value})))
-        rows = (written.get("release-retention-map.json") or {}).get("releases") or []
-        checks.check(f"the real entry writes every Release row and passes over {why}",
-                     error is None and sorted(row["tag"] for row in rows) == sorted(phase0.RELEASES)
-                     and all((row["decision"] == "keep") == bool(row["problems"]) for row in rows), detail=error)
+    """The card's real entry over the fixed records committed in RECORDS, never this repository's own: it
+    writes a row for every Release, a record that is missing, not JSON, not an object or gives a URL that
+    cannot be parsed included, and passes, each row's gaps and decision agreeing. The map it writes is
+    kept in base."""
+    written = {}
+
+    def emit(name, value):
+        written[name] = value
+        write(base / name, json.dumps(value, indent=2).encode())
+
+    _, error = attempt(lambda: real_release_map(Checks(), phase0, root / RECORDS, emit))
+    rows = {row["tag"]: row for row in (written.get("release-retention-map.json") or {}).get("releases") or []}
+    checks.check("the real entry writes every Release row and passes over fixed records with gaps it has not seen",
+                 error is None and sorted(rows) == sorted(phase0.RELEASES)
+                 and all((row["decision"] == "keep") == bool(row["problems"]) for row in rows.values()), detail=error)
+    for tag, (holds, words) in FIXED.items():
+        row = rows.get(tag) or {}
+        checks.check(f"{tag}, whose fixed record {holds}, is " + ("recoverable" if words is None else "a row kept"),
+                     row.get("decision") == "recoverable" if words is None else
+                     row.get("decision") == "keep" and any(words in problem for problem in row["problems"]), detail=row)
 
 
 def judged(steady, plan, h):

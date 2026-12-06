@@ -1,0 +1,19 @@
+{
+ "published": true,
+ "tag": "plugin-base-v1.2.0",
+ "source_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+ "sdk": {
+  "python": "1.2.0",
+  "rust": "1.2.0"
+ },
+ "asset_sha256": {
+  "yuki-plugin-base-1.2.0.zip": "3571d1eb08e9cf9c0b69da80270e2ff7b265bbee4b928e6f47acac1a58a13823"
+ },
+ "assets": {
+  "rust-sdk": {
+   "path": "assets/yuki-plugin-sdk-1.2.0.crate",
+   "sha256": "b26a78ed35dd7f6427752e3febb02ffea578a737b304d5a9e06247634ea5702e"
+  }
+ },
+ "rust_crate_sha256": "f4da38baafe41d92cee50492ad0671df6168019b457041b6af195b125ff5cbe9"
+}

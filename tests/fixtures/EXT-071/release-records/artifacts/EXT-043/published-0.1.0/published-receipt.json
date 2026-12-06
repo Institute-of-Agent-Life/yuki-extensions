@@ -1,0 +1,20 @@
+{
+ "status": "published-and-downloaded-verified",
+ "tag": "plugin/telegram/v0.1.0",
+ "source_commit": "5555555555555555555555555555555555555555",
+ "sdk": "1.0.0",
+ "host": {
+  "tag": "plugin-base-v1.0.0",
+  "source_commit": "6666666666666666666666666666666666666666"
+ },
+ "assets": [
+  {
+   "name": "telegram-0.1.0-linux-arm64.zip",
+   "digest": "sha256:038c39908417f0b9bf7bb33d4a30ed92faf4b905ab03c73f6d0d941ff730f80e",
+   "browser_download_url": "https://example.invalid/releases/download/plugin/telegram/v0.1.0/telegram-0.1.0-linux-arm64.zip"
+  }
+ ],
+ "sha256": {
+  "telegram-0.1.0-linux-arm64.zip": "038c39908417f0b9bf7bb33d4a30ed92faf4b905ab03c73f6d0d941ff730f80e"
+ }
+}
