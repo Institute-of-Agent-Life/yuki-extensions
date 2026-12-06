@@ -1,31 +1,37 @@
 """yuki-core's K16 tools, policy and roots at the commit ci/v4/core-tools.lock.json pins.
 
-yuki-core is their only source; this repository keeps no copy. load() writes every locked file, as
-that commit holds it and never as yuki-core's working tree does, into a fresh directory, refuses any
-file whose SHA-256 is not the lock's, points YUKI_V4_POLICY_PATH and YUKI_V4_ROOTS_PATH at the
-copies and imports budget, inventory and clean from there.
+yuki-core is their only source; this repository keeps no copy. load() reads every locked file as that
+commit holds it, never as yuki-core's working tree does, refuses any file whose SHA-256 is not the
+lock's, and runs inventory, budget and clean from the bytes it checked, in memory: no module is
+imported from a directory. The policy and roots go into a fresh directory load() makes for itself,
+where YUKI_V4_POLICY_PATH and YUKI_V4_ROOTS_PATH point.
 
 yuki-core is YUKI_CORE_ROOT when set, else the yuki-core beside this repository's main checkout, so a
 linked worktree finds it too. A snapshot without a yuki-core checkout carries the files instead:
 
     python ci/v4/core_tools.py materialize --out DIR   # beside the checkout, before the snapshot
 
-and the far side names DIR in YUKI_CORE_TOOLS_DIR, where every file is checked against the lock again.
+and the far side names DIR in YUKI_CORE_TOOLS_DIR, whose files are read and checked against the lock
+again before any of them runs.
 """
 
 import argparse
+import atexit
 import hashlib
-import importlib
 import json
+import linecache
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = Path(__file__).with_name("core-tools.lock.json")
-MODULES = ("budget", "inventory", "clean")
+MODULES = ("inventory", "budget", "clean")  # in import order: budget imports inventory, clean both
 
 
 class Refused(Exception):
@@ -33,9 +39,12 @@ class Refused(Exception):
 
 
 class Tools:
-    def __init__(self, directory, source, lock, modules, workspace):
-        self.dir, self.source, self.lock, self.workspace = directory, source, lock, workspace
-        self.budget, self.inventory, self.clean = (modules[name] for name in MODULES)
+    """The modules load() ran, the verified bytes of every locked file by its path in yuki-core, and
+    the directory holding the policy and roots."""
+
+    def __init__(self, directory, source, lock, files, modules, workspace):
+        self.dir, self.source, self.lock, self.files, self.workspace = directory, source, lock, files, workspace
+        self.inventory, self.budget, self.clean = (modules[name] for name in MODULES)
 
 
 def read_lock(path=LOCK):
@@ -111,19 +120,40 @@ def materialize(destination, lock=None, repo=ROOT):
     return source
 
 
-def load(destination, repo=ROOT):
-    """Tools for this process: the locked modules imported from their checked copies under destination."""
+def load(repo=ROOT, lock=None):
+    """Tools for this process: each locked module run from its verified bytes and registered under its
+    own name before the modules that import it, so their imports find it and nothing on sys.path."""
     if any(name in sys.modules for name in MODULES):
         raise Refused("a module named " + " or ".join(MODULES) + " is already loaded from elsewhere")
-    lock = read_lock()
-    destination = Path(destination).resolve()
-    source = materialize(destination, lock, repo)
-    os.environ["YUKI_V4_POLICY_PATH"] = str(destination / "ci/v4/budget-policy.json")
-    os.environ["YUKI_V4_ROOTS_PATH"] = str(destination / "ci/v4/roots.json")
-    sys.dont_write_bytecode = True  # the copies stay the bytes the lock states
-    sys.path.insert(0, str(destination / "ci/v4"))
-    modules = {name: importlib.import_module(name) for name in MODULES}
-    return Tools(destination, source, lock, modules, workspace(repo))
+    lock = lock or read_lock()
+    files, source = locked_files(lock, repo)
+    needed = [f"ci/v4/{name}.py" for name in MODULES] + ["ci/v4/budget-policy.json", "ci/v4/roots.json"]
+    if any(path not in files for path in needed):
+        raise Refused("the lock leaves out one of " + ", ".join(needed))
+    directory = Path(tempfile.mkdtemp(prefix="yuki-core-tools-")).resolve()
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    for name in ("budget-policy.json", "roots.json"):
+        (directory / name).write_bytes(files["ci/v4/" + name])
+    os.environ["YUKI_V4_POLICY_PATH"] = str(directory / "budget-policy.json")
+    os.environ["YUKI_V4_ROOTS_PATH"] = str(directory / "roots.json")
+    modules = {}
+    try:
+        for name in MODULES:
+            data = files[f"ci/v4/{name}.py"]
+            # Never written: the name the module's code, its tracebacks and inspect go by. budget reads
+            # its own source while it loads, which linecache serves from the verified bytes.
+            filename = str(directory / f"{name}.py")
+            text = data.decode("utf-8")
+            linecache.cache[filename] = (len(text), None, text.splitlines(True), filename)
+            module = types.ModuleType(name)
+            module.__file__ = filename
+            sys.modules[name] = modules[name] = module
+            exec(compile(data, filename, "exec"), module.__dict__)
+    except BaseException:
+        for name in modules:
+            sys.modules.pop(name, None)
+        raise
+    return Tools(directory, source, lock, files, modules, workspace(repo))
 
 
 def main():
