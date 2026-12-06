@@ -1031,11 +1031,14 @@ def host_plan(checks, tools, phase0, cfg, main, units, plan, packages):
         return inventory.norm(phase0.exact(item["path"], item.get("path_hex")))
 
     held = {inventory.norm(p) for u in units if u["classification"] != "reclaimable" for p in phase0.named(u)}
-    held |= {inventory.norm(Path(p)) for p in kept}
     covering = held | {parent for path in held for parent in path.parents}
     targets = {inventory.norm(p) for a in going for p in phase0.named(a)}
     checks.check(f"{name}: the host plan reclaims no kept or unreviewed path, nor a directory holding one",
                  not targets & covering)
+    roots = {form for p in kept for form in (inventory.norm(Path(p)), Path(p).resolve())}
+    checks.check(f"{name}: nothing equal to, inside or holding a protected root is planned to go: the host's "
+                 "protected, toolchain and archive roots",
+                 not any(t == r or r in t.parents or t in r.parents for t in targets for r in roots))
     unique = {raw(p["unit"]) for p in packages if p["decision"] == "keep"}
     checks.check(f"{name}: no unit holding a package without a Release hash is planned to go",
                  not unique & {raw(a) for a in going})
@@ -1059,10 +1062,11 @@ def host_plan(checks, tools, phase0, cfg, main, units, plan, packages):
 def host_section(checks, tools, phase0, cfg, policy, main, release_map, observe=None, probe=None, accepted=None):
     """This host's part of the card: the extensions checkout's dry-run plan and the K16 steady judgement,
     both inside the host's build slot, so no other card moves files while they are measured. The slot
-    is checked before the inventory, between it and the observation, and after; a slot lost at any of
-    those leaves no plan and no reading. A checkout git cannot read, before the inventory or in it, is
-    a missing root. A host whose roots.json registers no extensions checkout takes no slot and is not
-    observed here."""
+    is checked before the inventory, right after it, before the observation and on every way out; a
+    slot lost at any point leaves no plan and no reading, and a plan check that failed after the slot
+    was lost is the loss's, not the card's. A checkout git cannot read, before the inventory or in it,
+    is a missing root. A host whose roots.json registers no extensions checkout takes no slot and is
+    not observed here."""
     budget, inventory = tools.budget, tools.inventory
     result = {"before": {"registered": "extensions" in cfg["repos"]}, "plan": None, "packages": []}
     if not result["before"]["registered"]:
@@ -1080,10 +1084,15 @@ def host_section(checks, tools, phase0, cfg, policy, main, release_map, observe=
                 problem = phase0.unread_checkout(inventory, units, repo)
             if problem:
                 problems["extensions"] = result["before"]["checkout_problem"] = problem
-            else:
-                receipts = host_plan(checks, tools, phase0, cfg, main, units, plan, packages)
-                result.update(plan=plan, packages=packages)
-                result["before"].update(phase0.inventory_summary(units, plan, packages, receipts))
+            elif phase0.still_ours(slot, held, "right after the inventory"):
+                planned = Checks()
+                receipts, failed = attempt(lambda: host_plan(planned, tools, phase0, cfg, main, units, plan, packages))
+                if failed is None or phase0.still_ours(slot, held, "while the plan was checked"):
+                    checks.rows += planned.rows
+                    if failed:
+                        raise failed
+                    result.update(plan=plan, packages=packages)
+                    result["before"].update(phase0.inventory_summary(units, plan, packages, receipts))
         result["steady"] = phase0.steady(budget, inventory, cfg, policy, slot, held, observe, problems)
     if "lost" in slot:
         result.update(plan=None, packages=[], before={

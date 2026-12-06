@@ -92,6 +92,10 @@ def locked_files(lock, repo=ROOT):
         core = core_root(repo)
         if core is None or not (core / ".git").exists():
             raise Refused("no yuki-core checkout: set YUKI_CORE_ROOT, or YUKI_CORE_TOOLS_DIR to a carried copy")
+        # A tree holds the same file bytes as its commit; only a commit is the history the lock pins.
+        kind = subprocess.run(["git", "-C", str(core), "cat-file", "-t", lock["commit"]], capture_output=True, text=True)
+        if kind.returncode or kind.stdout.strip() != "commit":
+            raise Refused(f"yuki-core holds {lock['commit']} as {kind.stdout.strip() or 'nothing'}, not as a commit")
         source = f"git cat-file at yuki-core {lock['commit']}"
 
         def read(path):

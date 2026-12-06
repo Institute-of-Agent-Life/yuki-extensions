@@ -39,10 +39,12 @@ PACKAGE = re.compile(r"\.(zip|whl|crate|tgz|tar|tar\.gz|tar\.xz|tar\.zst)$", re.
 HEX64 = re.compile(r"[0-9a-f]{64}")
 UNIQUE = "unique_package_without_release_hash"
 RULE = ("A package anywhere in a unit the plan would reclaim goes only when a Release record that shows it "
-        "published and no draft states its exact SHA-256, agrees with itself on every digest it gives for each "
-        "asset, whether it names the asset or its URL, and states the source, SDK and Host it was built from "
-        "with no value of them empty; that Release and tuple are the package's thin receipt. A record with any "
-        "gap vouches for nothing: every other package is the only copy and keeps its unit.")
+        "published and no draft states its exact SHA-256, ties every digest it states to an asset, agrees with "
+        "itself on every digest it gives for each asset, whether by the asset's name, its URL or another field "
+        "its format uses for it, and states the source, SDK and Host it was built from, each identity of the type "
+        "its format uses and no value of them empty; that Release and tuple are the package's thin receipt. A "
+        "record with any gap, or one that cannot be read as a JSON object, vouches for nothing: every other "
+        "package is the only copy and keeps its unit.")
 # Kinds inventory recognizes whole as build output, by directory name, cache tag or header. Their files
 # are not judged one by one; a package among them still is.
 BUILD_KINDS = {"target", "build-output", "cache", "appledouble"}
@@ -65,50 +67,135 @@ DIAGNOSIS = {
 
 # ---------------------------------------------------------------- Releases
 
+# Name-to-digest maps a record states its assets in.
+DIGEST_MAPS = ("asset_sha256", "sha256", "digest")
+# Fields a known record format uses for one asset beside its asset entry, each a path of keys into the
+# record: where a record states both, they must give the same digest.
+SAME_ASSET = (
+    ("plugin-base: the Rust SDK crate", ("rust_crate_sha256",), ("assets", "rust-sdk", "sha256")),
+    ("plugin-base 1.0: the signer's key", ("signer_sha256",), ("assets", "signer.pub", "digest")),
+    ("plugin-base 1.2 on: the signer's key", ("signer", "pubkey_sha256"), ("asset_sha256", "signer.pub")),
+    ("a lock's release receipt", ("release_receipt_sha256",), ("asset_sha256", "release-receipt.json")),
+    ("a lock's release preparation, in a digest map", ("release_preparation_sha256",),
+     ("asset_sha256", "release-preparation.json")),
+    ("a lock's release preparation, in an asset map", ("release_preparation_sha256",),
+     ("assets", "release-preparation.json", "sha256")),
+    ("a lock's Rust SDK crate, as its SDK and as its Host's", ("sdk", "sha256"), ("host", "rust_sdk_sha256")),
+)
+
+
+def nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def hexes(width):
+    return lambda value: isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{width}}}", value) is not None
+
+
+# The type each field that identifies an SDK or a Host takes in the record formats that state one: a
+# version or tag is non-empty text, a commit 40 hex digits; a field whose key ends in sha256 is a digest,
+# 64 hex digits. An SDK is a version, or a map naming at least one.
+IDENTITY = {"version": nonblank, "python": nonblank, "rust": nonblank, "tag": nonblank, "source_commit": hexes(40)}
+SDK_VERSIONS = ("version", "python", "rust")
+
+
+ABSENT = object()
+
+
+def at_path(record, path):
+    """The value at path, a path of keys, in record, or ABSENT."""
+    for key in path:
+        if not isinstance(record, dict) or key not in record:
+            return ABSENT
+        record = record[key]
+    return record
+
+
+def digest_text(value):
+    """A stated digest as compared: lower case, without a sha256: prefix; "" for null or empty."""
+    return str(value or "").strip().lower().removeprefix("sha256:")
+
+
 def asset_names(key, entry):
-    """Every name a record gives one asset entry: its key in an asset map, its name or archive, and the
-    file its download URL fetches."""
-    names = [key, entry.get("name"), entry.get("archive")]
-    names += [urllib.parse.unquote(urllib.parse.urlsplit(entry[field]).path.rpartition("/")[2])
-              for field in ("url", "browser_download_url") if isinstance(entry.get(field), str)]
-    return {name for name in names if isinstance(name, str) and name}
+    """(every name a record gives one asset entry: its key in an asset map, its name or archive, and the
+    file its download URL fetches; each URL field that cannot be parsed)."""
+    names, broken = [key, entry.get("name"), entry.get("archive")], []
+    for field in ("url", "browser_download_url"):
+        if isinstance(entry.get(field), str):
+            try:
+                names.append(urllib.parse.unquote(urllib.parse.urlsplit(entry[field]).path.rpartition("/")[2]))
+            except ValueError:
+                broken.append(field)
+    return {name for name in names if isinstance(name, str) and name}, broken
 
 
 def stated_digests(record):
-    """({asset name: {digest, ...}}, {every name of an entry that names more than one file}) of every
-    asset a Release record states, in each shape records use: a name-to-digest map (asset_sha256, sha256,
-    digest), an asset map or list whose entries carry sha256 or digest, and per-platform entries, an
-    entry reached by its name or by its URL's file. A name stated with different bytes anywhere has two
-    digests; one stated null or empty has a digest that cannot be read."""
-    entries = [(name, {"sha256": digest}) for key in ("asset_sha256", "sha256", "digest")
-               if isinstance(record.get(key), dict) for name, digest in record[key].items()]
-    for key in ("assets", "platforms"):
+    """({asset name: {digest, ...}}, {every name of an entry that names more than one file}, [problem])
+    of every asset a Release record states, in each shape records use: a name-to-digest map (asset_sha256,
+    sha256, digest), an asset map or list whose entries carry sha256 or digest, and per-platform entries,
+    each stating a digest of one of those assets, reached by name, archive or the file its URL fetches. A
+    name stated with different bytes anywhere has two digests; one stated null or empty has a digest that
+    cannot be read. A problem names every digest tied to no asset, URL that cannot be parsed, entry that
+    is not a map, and pair of SAME_ASSET fields that disagree."""
+    stated, aliased, untied, broken, unread = {}, set(), [], [], []
+    for key in DIGEST_MAPS:
+        if isinstance(record.get(key), dict):
+            for name, digest in record[key].items():
+                stated.setdefault(name, set()).add(digest_text(digest))
+        elif key in record:
+            untied.append(key)
+    listed = set(stated)
+    for key in ("assets", "platforms"):  # assets first: a platform entry states one of them
         group = record.get(key)
-        # an asset map is keyed by asset name, a platform map by platform
-        entries += [(name if key == "assets" else None, entry) for name, entry in group.items()] \
-            if isinstance(group, dict) else [(None, entry) for entry in group] if isinstance(group, list) else []
-    stated, aliased = {}, set()
-    for key, entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        names = asset_names(key, entry)
-        digests = {str(entry[field] or "").strip().lower().removeprefix("sha256:")
-                   for field in ("sha256", "digest") if field in entry}
-        if len(names) > 1:
-            aliased |= names
-        for name in names if digests else ():
-            stated.setdefault(name, set()).update(digests)
-    return stated, aliased
+        if isinstance(group, dict):
+            # an asset map is keyed by asset name, a platform map by platform
+            entries = [(f"{key}.{label}", label if key == "assets" else None, entry) for label, entry in group.items()]
+        elif isinstance(group, list):
+            entries = [(f"{key}[{index}]", None, entry) for index, entry in enumerate(group)]
+        else:
+            entries = []
+            if group is not None:
+                unread.append(key)
+        for where, key_name, entry in entries:
+            if not isinstance(entry, dict):
+                unread.append(where)
+                continue
+            names, bad = asset_names(key_name, entry)
+            broken += [f"{where}.{field}" for field in bad]
+            digests = {digest_text(entry[field]) for field in ("sha256", "digest") if field in entry}
+            if len(names) > 1:
+                aliased |= names
+            if digests and not (names if key == "assets" else names & listed):
+                untied.append(where)
+            if key == "assets":
+                listed |= names
+            for name in names if digests else ():
+                stated.setdefault(name, set()).update(digests)
+    problems = []
+    for label, one, other in SAME_ASSET:
+        first, second = at_path(record, one), at_path(record, other)
+        if first is not ABSENT and second is not ABSENT and digest_text(first) != digest_text(second):
+            problems.append(f"{label}: {'.'.join(one)} and {'.'.join(other)} state different digests")
+    for found, why in ((sorted(aliased), "an entry names more than one file"), (untied, "a digest is tied to no asset"),
+                       (broken, "a URL cannot be parsed"), (unread, "an entry is not a map")):
+        if found:
+            problems.append(f"{why}: " + ", ".join(found))
+    return stated, aliased, problems
 
 
-def blanks(value, where):
-    """Where value, a stated part of a Release's tuple, holds null, or text, a map or a list that is empty."""
+def misfit(value, where):
+    """Where value, a stated part of a Release's SDK or Host, holds null or an empty value, or a field that
+    identifies the SDK or Host holds a value of another type than its format uses."""
     if value is None or isinstance(value, (str, dict, list)) and not (value.strip() if isinstance(value, str) else value):
         return [where]
     if isinstance(value, dict):
-        return [blank for key, item in value.items() for blank in blanks(item, f"{where}.{key}")]
+        found = []
+        for key, item in value.items():
+            fits = IDENTITY.get(key) or (hexes(64) if key.endswith("sha256") else None)
+            found += misfit(item, f"{where}.{key}") if fits is None else [] if fits(item) else [f"{where}.{key}"]
+        return found
     if isinstance(value, list):
-        return [blank for index, item in enumerate(value) for blank in blanks(item, f"{where}[{index}]")]
+        return [found for index, item in enumerate(value) for found in misfit(item, f"{where}[{index}]")]
     return []
 
 
@@ -128,10 +215,51 @@ def host_of(tag, record):
     return record.get("host") or ({"source_commit": record["host_source"]} if record.get("host_source") else None)
 
 
+def judge(row, tag, record):
+    """Fill row in with what record, a Release record that is a JSON object, states: its original package
+    hashes, its source, SDK and Host tuple, and every gap in that."""
+    stated, aliased, problems = stated_digests(record)
+    disagree = sorted(name for name, digests in stated.items()
+                      if len(digests) > 1 or not HEX64.fullmatch(next(iter(digests))))
+    built = {"source_commit": record.get("source_commit"), "sdk": record.get("sdk"), "host": host_of(tag, record)}
+    row.update(tuple=built, packages={name: next(iter(digests)) for name, digests in sorted(stated.items())
+                                      if PACKAGE.search(name) and name not in disagree and name not in aliased})
+    gaps = row["problems"]
+    if record.get("tag", record.get("release_tag")) != tag:
+        gaps.append("the record names another tag")
+    if why := unpublished(record):
+        gaps.append(why)
+    if not re.fullmatch(r"[0-9a-f]{40}", str(built["source_commit"])):
+        gaps.append("the record states no full source commit")
+    sdk, host = built["sdk"], built["host"]
+    if not sdk:
+        gaps.append("the record states no SDK")
+    if not host:
+        gaps.append("the record states no Host")
+    elif isinstance(host, dict) and "source_commit" not in host:
+        gaps.append("the record states no Host source commit")
+    wrong = []
+    if sdk:
+        versioned = isinstance(sdk, str) or isinstance(sdk, dict) and any(key in sdk for key in SDK_VERSIONS)
+        wrong += misfit(sdk, "sdk") if versioned else ["sdk"]
+    if host:
+        wrong += misfit(host, "host") if isinstance(host, dict) else ["host"]
+    if wrong:
+        gaps.append("the record states SDK or Host values that are empty or not of the type its format uses: "
+                    + ", ".join(wrong))
+    if not row["packages"]:
+        gaps.append("the record states no original package hash")
+    gaps += problems
+    if disagree:
+        gaps.append("digests that disagree or cannot be read: " + ", ".join(disagree))
+
+
 def release_map(root, releases=RELEASES):
     """Each Release with its record's digest, the original package hashes it states, its source, SDK and
     Host tuple, every gap in that, and its decision: recoverable when there is none, so its packages can
-    be fetched again, else keep, so every local copy of them stays."""
+    be fetched again, else keep, so every local copy of them stays. A record that is missing, cannot be
+    read, is not a JSON object or cannot be judged is a row kept with its problem; every other record
+    still has its row."""
     rows = []
     for tag, relative in sorted(releases.items()):
         row = {"tag": tag, "record": relative, "record_sha256": None, "packages": {}, "tuple": None,
@@ -140,38 +268,18 @@ def release_map(root, releases=RELEASES):
         try:
             data = (Path(root) / relative).read_bytes()
             record = json.loads(data)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             row["problems"].append("the record cannot be read: " + type(error).__name__)
             continue
-        stated, aliased = stated_digests(record)
-        disagree = sorted(name for name, digests in stated.items()
-                          if len(digests) > 1 or not HEX64.fullmatch(next(iter(digests))))
-        built = {"source_commit": record.get("source_commit"), "sdk": record.get("sdk"), "host": host_of(tag, record)}
-        row.update(record_sha256=hashlib.sha256(data).hexdigest(), tuple=built,
-                   packages={name: next(iter(digests)) for name, digests in sorted(stated.items())
-                             if PACKAGE.search(name) and name not in disagree and name not in aliased})
-        problems = row["problems"]
-        if record.get("tag", record.get("release_tag")) != tag:
-            problems.append("the record names another tag")
-        if why := unpublished(record):
-            problems.append(why)
-        if not re.fullmatch(r"[0-9a-f]{40}", str(built["source_commit"])):
-            problems.append("the record states no full source commit")
-        if not built["sdk"]:
-            problems.append("the record states no SDK")
-        if not built["host"]:
-            problems.append("the record states no Host")
-        elif not (isinstance(built["host"], dict) and re.fullmatch(r"[0-9a-f]{40}", str(built["host"].get("source_commit")))):
-            problems.append("the record states no full Host source commit")
-        if empty := [blank for part in ("sdk", "host") if built[part] for blank in blanks(built[part], part)]:
-            problems.append("the record states empty values: " + ", ".join(empty))
-        if not row["packages"]:
-            problems.append("the record states no original package hash")
-        if aliased:
-            problems.append("an entry names more than one file: " + ", ".join(sorted(aliased)))
-        if disagree:
-            problems.append("digests that disagree or cannot be read: " + ", ".join(disagree))
-        row["decision"] = "keep" if problems else "recoverable"
+        row["record_sha256"] = hashlib.sha256(data).hexdigest()
+        if not isinstance(record, dict):
+            row["problems"].append("the record is not a JSON object")
+            continue
+        try:
+            judge(row, tag, record)
+        except Exception as error:  # a record of a shape no check foresaw is still a row, kept
+            row["problems"].append("the record cannot be judged: " + type(error).__name__)
+        row["decision"] = "keep" if row["problems"] else "recoverable"
     return {"format": 2, "rule": RULE, "releases": rows}
 
 
@@ -288,8 +396,24 @@ def plan_repo(inventory, repo, release_map, kept=(), accepted_gaps=None, probe=N
     (units, plan, packages)"""
     units = inventory.scan(inventory.repo_root(repo), probe=probe, accepted_gaps=accepted_gaps)
     packages = retain(inventory, units, release_map)
-    inventory.protect(units, {inventory.norm(Path(path)) for path in kept})
+    protect(inventory, units, kept)
     return units, inventory.plan(units), packages
+
+
+def protect(inventory, units, kept):
+    """Keep every unit equal to, inside or holding one of kept, the host's protected, toolchain and
+    archive roots, judged at the bytes the executor acts on, each member of a group too. inventory's own
+    protect() reads a unit's shown name, which is not those bytes when they are not UTF-8."""
+    roots = {form for path in kept for form in (inventory.norm(Path(path)), Path(path).resolve())}
+    for item in units:
+        if item["kind"] in ("protected", "toolchain"):
+            continue
+        paths = [inventory.norm(path) for path in named(item)]
+        reason = ("inside_protected" if any(root == path or root in path.parents for path in paths for root in roots)
+                  else "holds_protected" if any(path in root.parents for path in paths for root in roots) else None)
+        if reason:
+            item["classification"] = "keep"
+            item["reasons"].append(reason)
 
 
 # ---------------------------------------------------------------- receipts and the host
@@ -424,16 +548,22 @@ def unread_checkout(inventory, units, repo):
 
 
 def checkout_problem(inventory, repo):
-    """Why git cannot read repo as a checkout of its own and list its worktrees, or None."""
+    """Why git cannot read repo as a checkout of its own, or list its worktrees and its status as
+    budget.observe_host() lists them, or None."""
     if not (Path(repo) / ".git").exists():
         return "its .git is missing"
     top = inventory.git(repo, "rev-parse", "--show-toplevel")
     try:
-        if top and os.path.samefile(top.strip(), repo) and inventory.worktrees(repo) is not None:
-            return None
+        own = bool(top) and os.path.samefile(top.strip(), repo)
     except OSError:
-        pass
-    return "git cannot read it as a checkout"
+        own = False
+    if not own:
+        return "git cannot read it as a checkout"
+    if inventory.worktrees(repo) is None:
+        return "git cannot list its worktrees"
+    if inventory.status_entries(repo, "--ignored=traditional", "--untracked-files=normal") is None:
+        return "git cannot list its status"
+    return None
 
 
 def unobserved(cfg):
@@ -450,9 +580,10 @@ def steady(budget, inventory, cfg, policy, slot, held, observe=None, problems=No
     complete observation of every root roots.json gives the host, taken while the slot stayed this
     run's from before the inventory to after the observation, is at or under H and no root is missing.
     Otherwise the record names what blocks it, and each missing root what to do before a cleanup here
-    can be signed. A slot lost at any point leaves no reading: nothing is observed, or what was is
-    dropped. problems: why the caller's inventory could not read a registered checkout, by its name in
-    roots.json; checkout_problem() finds the rest. observe stands in for budget.observe_host."""
+    can be signed. The slot is checked once more on every way out, a missing root's included; a slot
+    lost at any point leaves no reading: nothing is observed, or what was is dropped. problems: why the
+    caller's inventory could not read a registered checkout, by its name in roots.json;
+    checkout_problem() finds the rest. observe stands in for budget.observe_host."""
     h = policy["hard_limit_bytes"]
     record = {"host": cfg["name"], "observed": False, "h_bytes": h, "warning_bytes": policy["warning_bytes"],
               "observed_at": None, "method": policy["observation"]["method"], "slot": slot, "total_bytes": None,
@@ -477,7 +608,8 @@ def steady(budget, inventory, cfg, policy, slot, held, observe=None, problems=No
                 record.update(total_bytes=(observe or budget.observe_host)(cfg), observed=True)
             except OSError as error:
                 record["blockers"].append(f"the observation failed: {error}")
-            still_ours(slot, held, "after the observation")
+        # every way out of the slot confirms it once
+        still_ours(slot, held, "after the observation" if record["observed_at"] else "on leaving the slot")
     if "lost" in slot:
         record.update(observed=False, observed_at=None, total_bytes=None)
         record["blockers"].append(f"the build slot stopped being this run's {slot['lost']}: "
