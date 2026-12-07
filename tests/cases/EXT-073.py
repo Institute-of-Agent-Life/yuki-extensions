@@ -115,10 +115,11 @@ def locks_section(checks, ctx):
     npm_lock = json.loads(blob(root, FRONTEND + "/package-lock.json"))
     packages = {path: entry for path, entry in npm_lock["packages"].items() if path}
     desktop = json.loads(blob(root, "compat/desktop/source.lock"))["typescript"]
-    checks.equal("the language lock approves the Node it runs by this host's registered toolchain path or by its "
-                 "SHA-256, and npm by the npm-cli.js beside it", {name: found[name].get("approved") for name in
-                                                                 ("node", "npm")}, {"node": True, "npm": True},
-                 "node-server", detail={name: found[name] for name in ("node", "npm")})
+    checks.check("the language lock approves the Node it runs by this host's registered toolchain path or by its "
+                 "SHA-256, and npm by the npm-cli.js beside it",
+                 all(found[name].get("approved") is True for name in ("node", "npm")), "node-server",
+                 detail={name: found[name] for name in ("node", "npm")},
+                 observed={name: found[name].get("approved_by") for name in ("node", "npm")})
     checks.check("the static front end's npm lock holds TypeScript alone, at the version and registry integrity "
                  "Yuki-Desktop's lock pins", list(packages) == ["node_modules/typescript"] and
                  {k: packages["node_modules/typescript"].get(k) for k in ("version", "integrity")} ==
@@ -244,9 +245,10 @@ def stage_checks(checks, ctx, name, record, value):
 
 def python_checks(checks, ctx, value):
     held, closure = value["build_env_packages"], ctx.lr.build_closure(ctx.lock)
-    checks.equal("the Python build environment holds the hatchling closure ci/tooling.lock.json pins and nothing "
-                 "else, each package at its pinned version, as uv lists what is installed",
-                 closure_problems(held, closure), [], detail={"installed": held, "closure": closure})
+    problems = closure_problems(held, closure)
+    checks.check("the Python build environment holds the hatchling closure ci/tooling.lock.json pins and nothing "
+                 "else, each package at its pinned version, as uv lists what is installed", bool(held) and
+                 not problems, detail={"problems": problems, "installed": held}, observed=held)
     wire = value["wire"]
     checks.check("the template's worker is CPython 3.12 from the run environment, started by the unit's own console "
                  "script", wire["executable"]["implementation"] == "cpython" and
