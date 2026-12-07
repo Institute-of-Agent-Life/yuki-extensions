@@ -138,6 +138,7 @@ def python_stage(ctx):
         wheels = {unit: lr.python_wheel(root / unit, place.work / "dist" / unit, place.work, place.run, ctx.lock,
                                         build_python=build) for unit in (CONNECTOR, TEMPLATE)}
         worker = lr.worker(root / TEMPLATE, wheels[TEMPLATE]["wheel"], place.work / "run-env", place.run, ctx.lock)
+        place.observe("wheels built, worker installed")
         wire = lr.verify_stdio(worker, place.env, place.work)
         parity = lr.verify_stdio(worker, place.env, place.work, binding=FIXTURE_BINDING)
         packages = ctx.output / "packages"
@@ -159,8 +160,10 @@ def connector_stage(ctx, wheel):
     lr = ctx.lr
 
     def work(place):
-        return lr.install_check(ctx.root / CONNECTOR, wheel, place.work / "connector-env", place.run, ctx.lock,
+        done = lr.install_check(ctx.root / CONNECTOR, wheel, place.work / "connector-env", place.run, ctx.lock,
                                 ["-m", "yuki_agent_connector", "--version"])
+        place.observe("connector installed")
+        return done
     return lr.run_stage(ctx.budget, ctx.policy, ctx.place("python-connector", scope=(CONNECTOR,)), work, ctx.meter,
                         category="python_build", planned=ctx.lock["planned_bytes"]["python-connector"])
 
@@ -185,9 +188,10 @@ def stage_checks(checks, ctx, name, record, value):
     h = ctx.policy["hard_limit_bytes"]
     checks.check(f"the {name} stage passes K16: every observation within H, nothing missing, its record valid",
                  record["status"] == "pass" and not ctx.budget.validate(record, ctx.policy) and
-                 record["peak_observed"] is not None and record["peak_observed"] <= h,
-                 detail={k: record.get(k) for k in ("problems", "peak_observed", "status")},
-                 observed={k: record.get(k) for k in ("pre_stage", "peak_observed", "post_stage", "post_cleanup")})
+                 record["peak_observed"] is not None and record["peak_with_marks"] <= h,
+                 detail={k: record.get(k) for k in ("problems", "peak_observed", "peak_with_marks", "status")},
+                 observed={k: record.get(k) for k in ("pre_stage", "peak_observed", "peak_with_marks", "post_stage",
+                                                      "post_cleanup")})
     checks.check(f"the {name} stage's place is gone after it, and its build environments with it",
                  record["place"]["reclaimed"] and not Path(record["place"]["work"]).exists(),
                  detail=record["place"])
@@ -462,8 +466,8 @@ def escape_fixtures(checks, ctx, base):
                  "UV_PROJECT_ENVIRONMENT", "npm_config_prefix")
 
     def environments():
-        lr, outside = ctx.lr, base / "outside"
-        outside.mkdir(parents=True)
+        # Outside env_root, which holds the fixture's own folder; never made, since the place refuses first.
+        lr, outside = ctx.lr, ctx.root / f".ext073-outside-{os.getpid()}"
         found = {}
         for name in variables:
             env = dict(ctx.env, **{name: str(outside / name)})
@@ -491,6 +495,7 @@ def escape_fixtures(checks, ctx, base):
                 place.run(["uv", "venv", "--python", sys.executable, str(unit / folder)], unit)
             else:
                 (unit / folder / "x").mkdir(parents=True)
+                (unit / folder / "x/index.js").write_text("\n", encoding="utf-8")
             found[label] = place.residue()
             place.reclaim()
             shutil.rmtree(unit / folder)
@@ -777,7 +782,8 @@ def own_receipt(ctx):
         if name == "fixtures":
             continue
         rows = record.get("categories") or []
-        runs[name] = {**{k: record.get(k) for k in ("pre_stage", "peak_observed", "post_stage", "post_cleanup")},
+        stage_keys = ("pre_stage", "peak_observed", "peak_with_marks", "post_stage", "post_cleanup")
+        runs[name] = {**{k: record.get(k) for k in stage_keys},
                       "seconds": record.get("seconds"), "status": record["verdict"]["status"],
                       "category": record["verdict"]["category"],
                       "category_peak": record["verdict"]["soft"].get(record["verdict"]["category"], {}).get("peak"),
@@ -801,7 +807,7 @@ def calibration_section(checks, ctx):
                  (policy["hard_limit_bytes"], policy["warning_bytes"]) == (3221225472, 2684354560),
                  detail=policy["categories"])
     own = own_receipt(ctx)
-    merged = {"card": CARD, "status": "proposal",
+    merged = {"card": CARD, "status": "proposal", "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "rule": "soft_guidance stays guidance and only H is a hard line; a value no run measured stays pending",
               "context": {**ctx.context, "toolchains": getattr(ctx, "toolchains", None)}, "policy": receipts["policy"],
               "cards": {**receipts["cards"], CARD: {"repo": "yuki-extensions", "source_commit": ctx.context["source"],
@@ -899,7 +905,8 @@ def run(root, output):
         raise AssertionError(f"{len(failed)} of {len(checks.rows)} checks failed: " + "; ".join(failed))
     return "language-path-receipt.json", {
         "status": "PASS", "card": CARD, "checks": len(checks.rows), "build_slot": slot,
-        "k16": {name: {k: r.get(k) for k in ("pre_stage", "peak_observed", "post_stage", "post_cleanup", "seconds")}
+        "k16": {name: {k: r.get(k) for k in ("pre_stage", "peak_observed", "peak_with_marks", "post_stage",
+                                             "post_cleanup", "seconds")}
                 for name, r in ctx.stages.items()},
         "k00": {clause: len([r for r in checks.rows if r.get("k00") == clause]) for clause in K00}}
 
