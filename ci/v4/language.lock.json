@@ -76,7 +76,8 @@
     "PYTHONSTARTUP",
     "PYTHONUSERBASE",
     "VIRTUAL_ENV",
-    "CONDA_PREFIX"
+    "CONDA_PREFIX",
+    "YUKI_V4_LEASE"
   ],
   "contained_env": [
     "UV_PROJECT_ENVIRONMENT",

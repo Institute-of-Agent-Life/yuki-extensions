@@ -15,6 +15,21 @@ import sys
 import traceback
 
 
+def redact(text: str) -> str:
+    """text with the K16 lease token this process holds written as its public run ID: the token is the build slot's
+    credential, and on hjw it names the run's folder, so an output path carries it. ci/v4/case_kit.py names the run
+    the same way."""
+    token = os.environ.get("YUKI_V4_LEASE")
+    return text.replace(token, "lease-" + hashlib.sha256(token.encode()).hexdigest()[:12]) if token else text
+
+
+def holding_token(out: Path) -> list[str]:
+    """The files under out whose bytes still hold the lease token."""
+    token = os.environ.get("YUKI_V4_LEASE")
+    return sorted(p.relative_to(out).as_posix() for p in out.rglob("*")
+                  if token and p.is_file() and token.encode() in p.read_bytes())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task")
@@ -37,11 +52,16 @@ def main() -> int:
         runner = module.prepare if args.preparation else module.run
         report_name, report = runner(root, args.out.resolve())
         status = report.get("status", "PASS")
-        (args.out / report_name).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (args.out / report_name).write_text(redact(json.dumps(report, ensure_ascii=False, indent=2)) + "\n",
+                                            encoding="utf-8")
     except Exception:
         status = "FAIL"
-        (args.out / "failure.txt").write_text(traceback.format_exc(), encoding="utf-8")
-        traceback.print_exc()
+        (args.out / "failure.txt").write_text(redact(traceback.format_exc()), encoding="utf-8")
+        print(redact(traceback.format_exc()), end="", file=sys.stderr)
+    if leaked := holding_token(args.out):
+        status = "FAIL"
+        with (args.out / "failure.txt").open("a", encoding="utf-8") as failure:
+            failure.write("the K16 lease token is in evidence files: " + ", ".join(leaked) + "\n")
     snapshot = os.environ.get("YUKI_SOURCE_SNAPSHOT_SHA256")
     git = shutil.which("git") if not snapshot else None
     commit = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, text=True, capture_output=True) if git else None
@@ -56,8 +76,9 @@ def main() -> int:
                           for p in sorted(args.out.rglob("*")) if p.is_file()
                           and not any(part.startswith("._") for part in p.relative_to(args.out).parts)
                           and not {"work", "packages"}.intersection(p.relative_to(args.out).parts)}}
-    (args.out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"task": args.task, "status": status, "out": str(args.out)}))
+    (args.out / "manifest.json").write_text(redact(json.dumps(manifest, ensure_ascii=False, indent=2)) + "\n",
+                                            encoding="utf-8")
+    print(redact(json.dumps({"task": args.task, "status": status, "out": str(args.out)})))
     return 0 if status == "PASS" else 1
 
 

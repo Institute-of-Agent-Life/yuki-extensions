@@ -2,6 +2,7 @@
 sparse checkout, and evidence written without host paths."""
 
 import contextlib
+import hashlib
 import json
 import os
 import subprocess
@@ -80,6 +81,19 @@ def blob(root, path):
     return found.stdout
 
 
+def public_run_id(token):
+    """The name evidence gives a run in place of its K16 lease token, the slot's credential: one-way, and the same
+    for every file of the run."""
+    return "lease-" + hashlib.sha256(token.encode()).hexdigest()[:12]
+
+
+def lease_places(env=None):
+    """(token, public run ID) for the lease this process holds, first in any replacement: hjw names a run's folder
+    by its token, so a path can carry it."""
+    token = (os.environ if env is None else env).get("YUKI_V4_LEASE")
+    return [(token, public_run_id(token))] if token else []
+
+
 def public(value, places):
     """value with every host path this run knows written as its placeholder: evidence names no host path."""
     if isinstance(value, str):
@@ -94,5 +108,7 @@ def public(value, places):
 
 
 def write(output, name, value, places):
-    text = json.dumps(public(value, places), indent=2, ensure_ascii=False)
+    """value as evidence: the lease token first written as the run's public ID, then every host path as its
+    placeholder."""
+    text = json.dumps(public(value, [*lease_places(), *places]), indent=2, ensure_ascii=False)
     (Path(output) / name).write_bytes((text + "\n").encode())
