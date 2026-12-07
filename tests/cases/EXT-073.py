@@ -355,6 +355,28 @@ NODE = ("import os\nimport sys\n\nREQUEST = {request!r}\n\n\ndef main():\n"
         "    os.execvp('node', ['node', '-e', program, *sys.argv[1:]])\n")
 
 
+# What a stage's child is given for its home, its XDG roots and its npm and pip configuration.
+SEEN_KEYS = ('["HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", '
+             '"npm_config_userconfig", "npm_config_globalconfig", "PIP_CONFIG_FILE"]')
+SEEN = f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {SEEN_KEYS}}}))"
+# Where each tool puts its download when its cache variable is not honoured, as the tool computes it from HOME and
+# XDG_CACHE_HOME: written here apart from language_runner.default_places(), so the audit is not checked against
+# its own list. The child writes there and prints the folder.
+TOOLS_LANDING = ("Playwright", "Electron", "electron-builder", "the legacy electron-download cache")
+LANDING = """import os, pathlib, sys
+home = pathlib.Path(os.environ["HOME"])
+cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache")
+mac = sys.platform == "darwin"
+landing = {"Playwright": home / "Library/Caches/ms-playwright" if mac else cache / "ms-playwright",
+           "Electron": home / "Library/Caches/electron" if mac else cache / "electron",
+           "electron-builder": home / "Library/Caches/electron-builder" if mac else cache / "electron-builder",
+           "the legacy electron-download cache": home / ".electron"}[sys.argv[1]] / "fixture-download"
+landing.mkdir(parents=True)
+(landing / "payload").write_bytes(b"0" * 4096)
+print(landing)
+"""
+
+
 def worker_fixtures(checks, ctx, place, base):
     def compute():
         lr = ctx.lr
@@ -461,24 +483,60 @@ def dist_fixtures(checks, ctx, base):
 
 def escape_fixtures(checks, ctx, base):
     """Environments that send a cache, a venv or a temporary outside the controlled roots, a stage that leaves a
-    venv or node_modules in its unit, and downloads into the default Electron and Playwright places."""
+    venv or node_modules in its unit, and downloads into the places Electron and Playwright choose when their
+    cache variables are not honoured.
+
+    What the audit sees, and what it cannot: every stage's children get a HOME and XDG roots of the stage's own,
+    under its place in the controlled TMPDIR, so the default cache places of the tools they run are the stage's,
+    inside a root K16 measures; the audit reads that private HOME and the controlled caches. A child that ignores
+    HOME and writes to an absolute path elsewhere on the host is not observed: no snapshot of these places can see
+    it."""
     variables = ("npm_config_cache", "UV_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH", "ELECTRON_CACHE", "TMPDIR",
                  "UV_PROJECT_ENVIRONMENT", "npm_config_prefix")
 
     def environments():
-        # Outside env_root, which holds the fixture's own folder; never made, since the place refuses first.
-        lr, outside = ctx.lr, ctx.root / f".ext073-outside-{os.getpid()}"
+        # A host's roots made in one test folder, beside the place that stands for outside them: so the outside
+        # is outside under any host's real roots, also hjw Linux's, whose checkout lies inside its controlled root.
+        lr, budget = ctx.lr, ctx.budget
+        top = base / "roots"
+        outside = top / "outside"
+        shapes = {
+            "hjw Linux: one controlled root, no env root of its own, the checkout under runs/<id>": {
+                "controlled_root": top / "linux", "env_root": top / "linux", "checkout": top / "linux/runs/run-id"},
+            "the Mac: an env root apart from the controlled root, the checkout in neither": {
+                "controlled_root": top / "mac/controlled", "env_root": top / "mac/env", "checkout": top / "checkout"}}
         found = {}
-        for name in variables:
-            env = dict(ctx.env, **{name: str(outside / name)})
-            found[name] = list(refusal(lr, lambda: ctx.place("escape", env=env).reclaim()))
+        for shape, spec in shapes.items():
+            for folder in (*spec.values(), outside):
+                folder.mkdir(parents=True, exist_ok=True)
+            linux = spec["env_root"] == spec["controlled_root"]
+            contained = {
+                "outside is in neither root, and neither root in it":
+                    not any(lr.within(outside, spec[k]) or lr.within(spec[k], outside)
+                            for k in ("controlled_root", "env_root")),
+                "both are in the fixture's own test folder": all(lr.within(p, top) for p in (outside, *spec.values())),
+                "the checkout lies where that host keeps it": lr.within(spec["checkout"], spec["controlled_root"])
+                if linux else not lr.within(spec["checkout"], spec["env_root"])}
+            cfg = dict(ctx.cfg, controlled_root=spec["controlled_root"], env_root=spec["env_root"])
+            inside = dict(ctx.env, **budget.controlled_env(ctx.policy, spec["controlled_root"], spec["env_root"]))
+
+            def place(env):
+                return lr.Place(budget, cfg, ctx.policy, ctx.lock, "escape", env, root=spec["checkout"]).reclaim()
+            outcomes = {name: list(refusal(lr, lambda: place(dict(inside, **{name: str(outside / name)}))))
+                        for name in variables}
+            found[shape] = {"contained": contained, "refused": outcomes,
+                            "nothing outside": list(refusal(lr, lambda: place(inside)))}
         return found
-    refused_envs, error = attempt(environments)
+    shapes, error = attempt(environments)
+    checks.check("the escape fixture's outside place is outside both roots, and inside its own test folder, under the "
+                 "roots of hjw Linux and of the Mac alike", bool(shapes) and all(
+                     all(s["contained"].values()) for s in shapes.values()), "escape", detail=shapes or error)
     checks.check("a stage whose npm, uv, Electron or Playwright cache, temporary folder, project venv or npm prefix "
-                 "points outside the controlled roots is refused before it starts, naming the variable",
-                 bool(refused_envs) and all(state == "refused" and name in why
-                                            for name, (state, why) in refused_envs.items()) and
-                 set(refused_envs) == set(variables), "escape", detail=refused_envs or error)
+                 "points outside the controlled roots is refused before it starts, naming the variable, under either "
+                 "host's roots; the same environment with nothing outside is accepted", bool(shapes) and all(
+                     all(state == "refused" and name in why for name, (state, why) in s["refused"].items()) and
+                     set(s["refused"]) == set(variables) and s["nothing outside"][0] == "accepted"
+                     for s in shapes.values()), "escape", detail=shapes or error)
 
     def residue():
         # A unit in a repository of its own, so its residue is this fixture's alone.
@@ -505,37 +563,60 @@ def escape_fixtures(checks, ctx, base):
                  bool(left) and all(left.values()), "escape", detail=left or error)
 
     def downloads():
-        # As a tool that ignores the controlled variables would make them, under a home of the fixture's own.
-        lr, home = ctx.lr, base / "home"
-        home.mkdir(parents=True)
+        # The places stand in for the user's real home a home of the fixture's own, which the case writes in itself
+        # as another program of the user's would: the case never writes in the real one.
+        lr, user = ctx.lr, base / "user-home"
+        user.mkdir(parents=True)
+        env = dict(ctx.env, HOME=str(user), XDG_CACHE_HOME=str(user / ".cache"))
         found = {}
-        for label, where in {"Playwright": "playwright", "Electron": "electron",
-                             "electron-builder": "electron-builder"}.items():
-            place = ctx.place("download", home=home)
-            default = lr.default_places(home)[where]
-            place.run([sys.executable, "-I", "-c", f"import pathlib; p = pathlib.Path({str(default)!r}) / "
-                       "'fixture-download'; p.mkdir(parents=True); (p / 'payload').write_bytes(b'0' * 4096)"],
-                      place.work)
-            found[label] = place.escapes()
+        place = ctx.place("download", env=env)
+        seen = json.loads(place.run([sys.executable, "-I", "-c", SEEN], place.work)["stdout"])
+        found["what a stage's child is given"] = {"seen": seen, "inside the place": {
+            k: v is not None and (v == os.devnull or lr.within(v, place.work)) for k, v in seen.items()}}
+        place.reclaim()
+        for label in TOOLS_LANDING:
+            place = ctx.place("download", env=env)
+            landed = place.run([sys.executable, "-I", "-c", LANDING, label], place.work)["stdout"].strip()
+            found[label] = {"landed": landed, "inside the place": lr.within(landed, place.work),
+                            "escapes": place.escapes()}
             place.reclaim()
-        accounted = ctx.place("download", home=home)
+        place = ctx.place("download", env=env)
+        place.run([sys.executable, "-I", "-c", "import time; time.sleep(0.1)"], place.work)
+        (user / ".cache/uv/archive-v0/concurrent").mkdir(parents=True)
+        (user / ".cache/uv/archive-v0/concurrent/payload").write_bytes(b"0" * 4096)
+        found["another program writing in the user's home meanwhile"] = {"escapes": place.escapes()}
+        place.reclaim()
+        accounted = ctx.place("download", env=env)
         controlled = Path(accounted.env["PLAYWRIGHT_BROWSERS_PATH"]) / f"ext073-fixture-{os.getpid()}"
         try:
             accounted.run([sys.executable, "-I", "-c", f"import pathlib; p = pathlib.Path({str(controlled)!r}); "
                            "p.mkdir(); (p / 'payload').write_bytes(b'0' * 4096)"], accounted.work)
-            found["Playwright into the controlled cache"] = accounted.escapes()
+            name = "PLAYWRIGHT_BROWSERS_PATH"
+            found["Playwright into the controlled cache"] = {
+                "escapes": accounted.escapes(),
+                "added_bytes": accounted.cache_bytes()[name] - accounted.cache_before[name]}
         finally:
             shutil.rmtree(controlled, ignore_errors=True)
             accounted.reclaim()
         return found
     got, error = attempt(downloads)
     got = got or {}
-    checks.check("a Playwright, Electron or electron-builder download into its default place outside the controlled "
-                 "roots is found", all(got.get(k) for k in ("Playwright", "Electron", "electron-builder")),
-                 "download", detail=got or error)
-    checks.check("the same download into the controlled Playwright cache is accounted, not an escape",
-                 got.get("Playwright into the controlled cache", ["not run"]) == [], "download", detail=got or error)
-    return {"refused_environments": refused_envs, "residue": left, "downloads": got or error}
+    given = got.get("what a stage's child is given", {}).get("inside the place", {})
+    checks.check("a stage's children get a HOME, XDG roots and npm and pip configuration of the stage's own, under its "
+                 "place in the controlled TMPDIR", bool(given) and set(given) == set(json.loads(SEEN_KEYS)) and
+                 all(given.values()), "download", detail=got or error)
+    checks.check("a Playwright, Electron, electron-builder or legacy electron-download download into the place the tool "
+                 "itself computes from HOME is found, by the path it wrote, inside the stage's accounted place",
+                 all(got.get(k, {}).get("inside the place") and any(got[k]["landed"] in e for e in got[k]["escapes"])
+                     for k in TOOLS_LANDING), "download", detail=got or error)
+    checks.check("another program writing in the user's own home while a stage runs is not the stage's escape",
+                 got.get("another program writing in the user's home meanwhile", {}).get("escapes", ["not run"]) == [],
+                 "escape", detail=got or error)
+    accounted = got.get("Playwright into the controlled cache", {})
+    checks.check("the same download into the controlled Playwright cache is no escape, and the cache grew by the bytes "
+                 "it wrote", accounted.get("escapes", ["not run"]) == [] and
+                 (accounted.get("added_bytes") or 0) >= 4096, "download", detail=got or error)
+    return {"refused_environments": shapes, "residue": left, "downloads": got or error}
 
 
 def git_commit(repo):
