@@ -93,10 +93,15 @@ def shown(outcomes):
 # ---------------------------------------------------------------- locks
 
 
+def probe_toolchains(ctx, env):
+    """The toolchains the run finds on env's PATH, probed as the run's first look at them probes them."""
+    return ctx.lr.toolchains(ctx.lock, env, cfg=ctx.cfg)
+
+
 def locks_section(checks, ctx):
     lr, root = ctx.lr, ctx.root
     lock = ctx.lock = lr.load_lock()
-    found = ctx.toolchains = lr.toolchains(lock, ctx.env, cfg=ctx.cfg)
+    found = ctx.toolchains = probe_toolchains(ctx, ctx.env)
     checks.check("the toolchains this run finds are the versions the language lock pins: CPython 3.12, uv, and "
                  "Node with its npm", all(t["version"] == t["locked"] for t in found.values()) and
                  set(found) == {"python", "uv", "node", "npm"},
@@ -401,6 +406,14 @@ LOG_AFTER = ("import os\nfrom yuki_plugin_template.__main__ import main as run\n
 DIAGNOSTIC = ("import os\nfrom yuki_plugin_template.__main__ import main as run\n\n\ndef main():\n"
               "    os.write(2, b'yuki-plugin-template: starting\\n')\n"
               "    os.write(2, b'{\"level\": \"info\", \"message\": \"starting\"}\\n')\n    run()\n")
+# Diagnostics on stderr longer than a pipe holds, 512 KiB of them before the first frame: the template's stderr is
+# for diagnostics, so a side that does not read it as it is written stalls the worker.
+LOUD_STDERR = ("import sys\nfrom yuki_plugin_template.__main__ import main as run\n\n\ndef main():\n"
+               "    sys.stderr.write('diagnostic ' * 47663 + '\\n')\n    sys.stderr.flush()\n    run()\n")
+# A worker that starts a helper in its own process group, which outlives the worker; the helper names MARKER.
+SPAWNER = ("import subprocess\nimport sys\nfrom yuki_plugin_template.__main__ import main as run\n\n"
+           "MARKER = {marker!r}\n\n\ndef main():\n"
+           "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', MARKER])\n    run()\n")
 # A worker whose third start, the fresh pair after the first restart, hands the process to Node.
 RESTART_NODE = ("import os\nimport pathlib\nimport sys\nfrom yuki_plugin_template.__main__ import main as run\n\n"
                 "PROGRAM = {program!r}\n\n\ndef main():\n"
@@ -464,14 +477,22 @@ def worker_fixtures(checks, ctx, place, base):
             "Node behind the console script once the worker restarts": module("restarts", RESTART_NODE.format(
                 program="process.stdout.write(" + request + " + '\\n'); process.stdin.on('data', () => {}); "
                         "process.stdin.on('end', () => process.exit(0));")),
+            "512 KiB of diagnostics on stderr before the first frame": module("loudstderr", LOUD_STDERR),
+            "a helper of the worker's own left running in its group": module("spawner", SPAWNER.format(
+                marker=marker)),
         }
         found = {name: variant(ctx, place, build, base / "workers", f"case-{index}", edit)
                  for index, (name, edit) in enumerate(cases.items())}
         rezipped = list(cases).index("the SDK wheel's zip comment changed, uv.lock relocked to it")
         installs["rezipped"] = (base / "workers" / f"case-{rezipped}" / TEMPLATE).parent.joinpath("run-env").exists()
+        installs["helpers left running"] = [line for line in ps() if marker in line]
         return found
     installs = {}
-    outcomes, error = attempt(compute)
+    marker = f"ext073-helper-{uuid.uuid4().hex[:8]}"
+    try:
+        outcomes, error = attempt(compute)
+    finally:
+        kill_marked(marker)
     outcomes = outcomes or {}
     seen = shown(outcomes) or error
 
@@ -507,6 +528,15 @@ def worker_fixtures(checks, ctx, place, base):
                  "receipt is accepted: stderr is for diagnostics, the receipt is read as its own line",
                  outcomes.get("diagnostics on stderr, a plain line and a JSON log line", ("not run",))[0] == "accepted",
                  "stdio-log", detail=seen)
+    checks.check("a worker writing 512 KiB of diagnostics on stderr before its first frame is accepted, restarts in "
+                 "both directions included: each side's stderr is read from the moment it starts",
+                 outcomes.get("512 KiB of diagnostics on stderr before the first frame", ("not run",))[0] == "accepted",
+                 "stdio-log", detail=seen)
+    checks.check("a worker that leaves a helper of its own running in its process group is refused, and the helper "
+                 "is ended with the group: the stage owns every process group it starts",
+                 refused("a helper of the worker's own left running in its group", "group") and
+                 installs.get("helpers left running") == [], "node-server",
+                 detail={"outcomes": seen, "helpers left running": installs.get("helpers left running")})
     return seen
 
 
@@ -587,8 +617,11 @@ def escape_fixtures(checks, ctx, base):
     inside a root K16 measures; the audit reads that private HOME and the controlled caches. A child that ignores
     HOME and writes to an absolute path elsewhere on the host is not observed: no snapshot of these places can see
     it."""
+    # npm reads its configuration in any case of the npm_config_ prefix, and NPM_CONFIG_CACHE beside a compliant
+    # npm_config_cache is the same key with another value, which npm might take.
     variables = ("npm_config_cache", "UV_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH", "ELECTRON_CACHE", "TMPDIR",
-                 "UV_PROJECT_ENVIRONMENT", "npm_config_prefix")
+                 "UV_PROJECT_ENVIRONMENT", "npm_config_prefix", "NPM_CONFIG_CACHE", "NPM_CONFIG_PREFIX",
+                 "npm_config_CACHE")
 
     def environments():
         # A host's roots made in one test folder, beside the place that stands for outside them: so the outside
@@ -630,9 +663,52 @@ def escape_fixtures(checks, ctx, base):
     checks.check("a stage whose npm, uv, Electron or Playwright cache, temporary folder, project venv or npm prefix "
                  "points outside the controlled roots is refused before it starts, naming the variable, under either "
                  "host's roots; the same environment with nothing outside is accepted", bool(shapes) and all(
-                     all(state == "refused" and name in why for name, (state, why) in s["refused"].items()) and
+                     all(state == "refused" and name.lower() in why.lower()
+                         for name, (state, why) in s["refused"].items()) and
                      set(s["refused"]) == set(variables) and s["nothing outside"][0] == "accepted"
                      for s in shapes.values()), "escape", detail=shapes or error)
+
+    def effective():
+        # What the installed npm will use, asked in the folder it builds in, before npm ci: the logs folder an
+        # environment variable moves outside the roots, in either spelling, is refused before npm installs anything.
+        lr, budget = ctx.lr, ctx.budget
+        top = base / "npm-roots"
+        controlled, env_root, outside = top / "controlled", top / "env", top / "outside"
+        for folder in (controlled, env_root, outside):
+            folder.mkdir(parents=True)
+        cfg = dict(ctx.cfg, controlled_root=controlled, env_root=env_root)
+        inside = dict(ctx.env, **budget.controlled_env(ctx.policy, controlled, env_root))
+        found = {}
+        for label, change in {"the controlled environment as it is": {},
+                              "npm_config_logs_dir outside the roots": {"npm_config_logs_dir": str(outside / "a")},
+                              "NPM_CONFIG_LOGS_DIR outside the roots": {"NPM_CONFIG_LOGS_DIR": str(outside / "b")}
+                              }.items():
+            seen, place = [], None
+            try:
+                with mock.patch.object(lr, "subprocess", recorder(subprocess, seen)):
+                    place = lr.Place(budget, cfg, ctx.policy, ctx.lock, "npm", dict(inside, **change), root=ctx.root)
+                    outcome = list(refusal(lr, lambda: lr.static_dist(ctx.root / FRONTEND, place.work / "dist",
+                                                                       place, ctx.lock)))
+            except Stop as stop:
+                outcome = ["stopped at its first build command", str(stop)]
+            finally:
+                if place is not None:
+                    place.reclaim()
+            found[label] = {"outcome": outcome[:1] if outcome[0] == "accepted" else outcome,
+                            "commands": [" ".join(c["command"][:2]) for c in seen],
+                            "outside written": sorted(p.name for p in outside.rglob("*"))}
+        return found
+    npm, error = attempt(effective)
+    npm = npm or {}
+    as_is = npm.get("the controlled environment as it is", {})
+    checks.check("npm's cache and logs folder, as the installed npm resolves them in the folder it builds in, are "
+                 "checked before npm installs anything: a logs folder outside the controlled roots, set as "
+                 "npm_config_logs_dir or as NPM_CONFIG_LOGS_DIR, is refused naming it, and npm writes nothing there",
+                 bool(npm) and as_is.get("commands") == ["npm ci"] and all(
+                     npm[k]["outcome"][0] == "refused" and "logs" in npm[k]["outcome"][1] and
+                     npm[k]["commands"] == [] and npm[k]["outside written"] == []
+                     for k in ("npm_config_logs_dir outside the roots", "NPM_CONFIG_LOGS_DIR outside the roots")),
+                 "escape", detail=npm or error)
 
     def residue():
         # A unit in a repository of its own, so its residue is this fixture's alone.
@@ -712,7 +788,7 @@ def escape_fixtures(checks, ctx, base):
     checks.check("the same download into the controlled Playwright cache is no escape, and the cache grew by the bytes "
                  "it wrote", accounted.get("escapes", ["not run"]) == [] and
                  (accounted.get("added_bytes") or 0) >= 4096, "download", detail=got or error)
-    return {"refused_environments": shapes, "residue": left, "downloads": got or error}
+    return {"refused_environments": shapes, "npm": npm or error, "residue": left, "downloads": got or error}
 
 
 def ps():
@@ -731,9 +807,11 @@ def kill_marked(marker):
 
 
 def process_fixture(checks, ctx, base):
-    """A stage interrupted while its command runs, a process of the stage's left running in a session of its own,
-    and a process listing that cannot be read: the stage's processes are ended and seen gone before its place is
-    removed, and an unreadable listing is an error, never an empty one."""
+    """A stage interrupted while its command runs; a process group the stage started, its leader gone and a child of
+    it still running; a process the stage did not start whose command line names the stage's place; and a process
+    listing that cannot be read. The stage ends and waits out exactly the groups it started, grandchildren
+    included, before its place is removed; a command line naming the place is a diagnosis, never a reason to end a
+    process; an unreadable listing is an error, never an empty one."""
     lr, found = ctx.lr, {}
     marker = f"ext073-process-{uuid.uuid4().hex[:8]}"
     sleeper = [sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', "
@@ -761,18 +839,34 @@ def process_fixture(checks, ctx, base):
         place.reclaim()
         return {"raised": raised, "left_running_once_run_returned": left}
 
-    def detached():
-        place = ctx.place("detached")
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(place.work), marker],
-                                 start_new_session=True)
+    def owned():
+        # The stage's own group: its leader has exited and been reaped, its child still runs in the group.
+        place = ctx.place("owned")
+        leader = subprocess.Popen([sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, "
+                                   "'-c', 'import time; time.sleep(120)', sys.argv[1]])", marker + "-owned"],
+                                  start_new_session=True)
+        leader.wait()
+        place.groups.append(leader.pid)
         outcome = refusal(lr, place.reclaim)
-        child.poll()
-        state = {"reclaim": list(outcome) if outcome[0] == "refused" else ["accepted"],
-                 "running_after_reclaim": child.returncode is None, "place_removed": not place.work.exists(),
-                 "left_running": place.left_running}
-        child.kill()
-        child.wait()
-        return state
+        return {"reclaim": list(outcome) if outcome[0] == "refused" else ["accepted"],
+                "left_after_reclaim": [line for line in ps() if marker + "-owned" in line],
+                "named_left_running": [str(item) for item in place.left_running],
+                "group": leader.pid, "place_removed": not place.work.exists()}
+
+    def bystander():
+        # Not the stage's: another program, as the operator's tail of a log, whose command line names the place.
+        place = ctx.place("bystander")
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(place.work / "log"),
+                                  marker + "-bystander"], start_new_session=True)
+        try:
+            outcome = refusal(lr, place.reclaim)
+            other.poll()
+            return {"reclaim": list(outcome) if outcome[0] == "refused" else ["accepted"],
+                    "running_after_reclaim": other.returncode is None, "place_removed": not place.work.exists(),
+                    "diagnosis": place.describe().get("processes_naming_the_place"), "pid": other.pid}
+        finally:
+            other.kill()
+            other.wait()
 
     def unreadable():
         place = ctx.place("unreadable")
@@ -782,7 +876,8 @@ def process_fixture(checks, ctx, base):
             outcome = refusal(lr, lambda: lr.processes_under(place.work))
         place.reclaim()
         return list(outcome) if outcome[0] == "refused" else ["accepted", outcome[1]]
-    for name, action in (("interrupted", interrupted), ("detached", detached), ("unreadable", unreadable)):
+    for name, action in (("interrupted", interrupted), ("owned", owned), ("bystander", bystander),
+                         ("unreadable", unreadable)):
         found[name], error = attempt(action)
         found[name] = found[name] or error
     kill_marked(marker)
@@ -790,11 +885,17 @@ def process_fixture(checks, ctx, base):
     checks.check("a stage interrupted while its command runs ends the command's whole process group and waits for it "
                  "before the interruption goes on", isinstance(got, dict) and got["raised"] == "KeyboardInterrupt" and
                  got["left_running_once_run_returned"] == [], "node-server", detail=found)
-    got = found["detached"]
-    checks.check("a process of the stage's still running when its place is reclaimed is ended, and seen gone, before "
-                 "the place is removed, and the stage names it", isinstance(got, dict) and
-                 not got["running_after_reclaim"] and got["left_running"] and
-                 (got["place_removed"] or got["reclaim"][0] == "refused"), "node-server", detail=found)
+    got = found["owned"]
+    checks.check("a process group the stage started is ended by its reclaim, with the child still running in it once "
+                 "its leader is gone, and seen gone before the place is removed; the stage names the group it left "
+                 "running", isinstance(got, dict) and got["reclaim"] == ["accepted"] and got["place_removed"] and
+                 got["left_after_reclaim"] == [] and any(str(got["group"]) in item for item in
+                                                        got["named_left_running"]), "node-server", detail=found)
+    got = found["bystander"]
+    checks.check("a process the stage did not start is never ended by its reclaim, though its command line names the "
+                 "stage's place: it is named for diagnosis, and the place is still removed",
+                 isinstance(got, dict) and got["running_after_reclaim"] and got["place_removed"] and
+                 any(str(got["pid"]) in line for line in got["diagnosis"] or []), "node-server", detail=found)
     checks.check("a process listing that cannot be read is an error, never an empty listing",
                  isinstance(found["unreadable"], list) and found["unreadable"][0] == "refused", "node-server",
                  detail=found)
@@ -1043,11 +1144,12 @@ class Stop(Exception):
 
 def recorder(real, seen):
     """subprocess as a module sees it, with every build command, uv's, npm's, Node's or Cargo's, recorded with its
-    environment and stopped before it runs; the reads the path makes for itself, version probes among them, run.
-    Nothing of a fixture's that should be refused ever builds."""
+    environment and stopped before it runs; the reads the path makes for itself, version probes and npm's reading of
+    its own configuration among them, run. Nothing of a fixture's that should be refused ever builds."""
     def probe(argv):
         argv = [str(a) for a in (argv if isinstance(argv, (list, tuple)) else [argv])]
-        return Path(argv[0]).name not in ("uv", "npm", "node", "cargo") or argv[-1:] == ["--version"]
+        return (Path(argv[0]).name not in ("uv", "npm", "node", "cargo") or argv[-1:] == ["--version"] or
+                (Path(argv[0]).name == "npm" and argv[1:3] == ["config", "list"]))
 
     def stopped(argv, **kwargs):
         env = kwargs.get("env") or os.environ
@@ -1106,36 +1208,86 @@ def formal_env_fixture(checks, ctx, base):
     return found
 
 
-FAKE = "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$(dirname \"$0\")/calls\"\necho {version}\n"
+# A stand-in that records each run, with whether it was given a K16 lease, and prints a version.
+FAKE = ("#!/bin/sh\necho \"$(basename \"$0\") $* lease=${{YUKI_V4_LEASE:+held}}\" >> \"$(dirname \"$0\")/calls\"\n"
+        "echo {version}\n")
 
 
 def toolchain_fixture(checks, ctx, base):
-    """A node and an npm first on PATH that print the pinned versions but are neither the registered toolchain nor
-    the approved digest: the static web path refuses them before npm installs anything."""
+    """A node, an npm and a uv first on PATH, stand-ins that print the pinned versions. node and npm are neither this
+    host's registered toolchain nor the approved digest: the run's own toolchain probe and the static web path refuse
+    them before either runs, even for --version. uv, which the lock pins by version, runs, and only with a stage's
+    private environment, never with the run's K16 lease. On Linux, Node is approved only under the Node prefix the
+    language lock names, never in another folder the host's roots register, as Cargo's."""
     lr = ctx.lr
     fake = base / "bin"
     fake.mkdir(parents=True)
-    for name, version in (("node", "v" + ctx.lock["node"]["version"]), ("npm", ctx.lock["node"]["npm"])):
+    for name, version in (("node", "v" + ctx.lock["node"]["version"]), ("npm", ctx.lock["node"]["npm"]),
+                          ("uv", "uv " + ctx.lock["python"]["uv"])):
         (fake / name).write_text(FAKE.format(version=version), encoding="utf-8")
         (fake / name).chmod(0o755)
+    env = dict(ctx.env, PATH=f"{fake}{os.pathsep}{ctx.env.get('PATH', '')}")
 
-    def compute():
-        place = ctx.place("fake-node", env=dict(ctx.env, PATH=f"{fake}{os.pathsep}{ctx.env.get('PATH', '')}"))
+    def calls():
+        found = (fake / "calls").read_text(encoding="utf-8").splitlines() if (fake / "calls").exists() else []
+        (fake / "calls").unlink(missing_ok=True)
+        return found
+    found = {}
+    probe, error = attempt(lambda: probe_toolchains(ctx, env))
+    found["the run's probe"] = {"approved": {n: (probe or {}).get(n, {}).get("approved") for n in ("node", "npm")},
+                                "error": error, "calls": calls()}
+
+    def stage():
+        place = ctx.place("fake-node", env=env)
         try:
             return refusal(lr, lambda: lr.static_dist(ctx.root / FRONTEND, place.work / "dist", place, ctx.lock))
         except Exception as error:  # what the path did with the stand-ins, short of refusing them
             return "failed", f"{type(error).__name__}: {error}"
         finally:
             place.reclaim()
-    outcome, error = attempt(compute)
-    calls = (fake / "calls").read_text(encoding="utf-8").splitlines() if (fake / "calls").exists() else []
+    outcome, error = attempt(stage)
     state, why = outcome or ("not run", error)
+    found["the static web path"] = {"outcome": [state, str(why)[:600]], "calls": calls()}
+    linux, error = attempt(lambda: linux_prefix(ctx, base / "linux"))
+    found["Linux"] = linux or error
+    ran = [line for side in ("the run's probe", "the static web path") for line in found[side]["calls"]
+           if line.split()[0] in ("node", "npm")]
     checks.check("a node and an npm on PATH that print the pinned versions, but are neither this host's registered "
-                 "toolchain nor the approved digest, are refused before npm installs anything, naming node",
-                 state == "refused" and "node" in str(why) and "approved" in str(why) and
-                 not any(c.startswith("npm ci") for c in calls), "node-server",
-                 detail={"outcome": [state, str(why)[:600]], "calls": calls})
-    return {"outcome": [state, str(why)[:600]], "calls": calls}
+                 "toolchain nor the approved digest, are refused before either runs, even for --version: by the run's "
+                 "own toolchain probe and by the static web path, naming node", ran == [] and
+                 found["the run's probe"]["approved"] == {"node": False, "npm": False} and state == "refused" and
+                 "node" in str(why) and "approved" in str(why), "node-server", detail=found)
+    uv = [line for line in found["the run's probe"]["calls"] if line.split()[0] == "uv"]
+    checks.check("the run's toolchain probe runs uv, which the lock pins by its version, with a stage's private "
+                 "environment: the stand-in it runs is given no K16 lease", bool(uv) and
+                 all(line.endswith("lease=") for line in uv) and "YUKI_V4_LEASE" in ctx.env, "escape", detail=found)
+    checks.check("on Linux, a node and an npm in Cargo's folder, which the host's roots also put on PATH, are not "
+                 "approved; the same files under the Node prefix the language lock names are",
+                 isinstance(linux, dict) and linux["in Cargo's folder"] == {"node": False, "npm": False} and
+                 linux["under the Node prefix"] == {"node": True, "npm": True}, "node-server", detail=found)
+    return found
+
+
+def linux_prefix(ctx, top):
+    """Node and npm, as Linux finds them, under Cargo's folder and under the Node prefix of a host whose roots put
+    both on PATH, approved as approve() judges them on linux-x86_64."""
+    lr = ctx.lr
+    cargo, prefix = top / "opt/cargo", top / "opt/node"
+    files = {}
+    for side, home in (("in Cargo's folder", cargo), ("under the Node prefix", prefix)):
+        node, npm = home / "bin/node", home / "lib/node_modules/npm/bin/npm-cli.js"
+        for file, text in ((node, "#!/bin/sh\n"), (npm, "#!/usr/bin/env node\n")):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text, encoding="utf-8")
+        files[side] = {name: {"path": str(path), "real": str(path.resolve()), "sha256": sha(path.read_bytes())}
+                       for name, path in (("node", node), ("npm", npm))}
+    platforms = dict(ctx.cfg["platforms"], linux={"path_prepend": [str(cargo / "bin"), str(prefix / "bin")]})
+    cfg = dict(ctx.cfg, platform="linux", platforms=platforms)
+    lock = copy.deepcopy(ctx.lock)
+    lock["node"]["approved"]["linux-x86_64"] = dict(lock["node"]["approved"]["linux-x86_64"], prefix=str(prefix))
+    with mock.patch.object(lr, "platform_key", lambda: "linux-x86_64"):
+        return {side: {name: entry.get("approved") for name, entry in lr.approve(found, lock, cfg).items()}
+                for side, found in files.items()}
 
 
 # A case of the lease fixture's: its evidence and its failure name its output folder, and the lease itself.
@@ -1162,17 +1314,24 @@ def lease_fixture(checks, ctx, base):
     ci/check.py, with a synthetic token that also names its output folder as hjw's runs/<token> does, passing and
     failing, leaves the token in none of its files and none of its output lines."""
     def child():
-        place = ctx.place("lease")
+        # As on hjw, whose driver hands the run YUKI_CORE_TOOLS_DIR=runs/<token>/.yuki-core-tools.
+        token = ctx.env["YUKI_V4_LEASE"]
+        tools = base / "runs" / token / ".yuki-core-tools"
+        place = ctx.place("lease", env=dict(ctx.env, YUKI_CORE_TOOLS_DIR=str(tools)))
         try:
-            done = place.run([sys.executable, "-I", "-c", "import os; print('YUKI_V4_LEASE' in os.environ)"],
+            done = place.run([sys.executable, "-I", "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
                              place.work)
-            return done["stdout"].strip()
+            seen = json.loads(done["stdout"])
+            return {"lease_variable": "YUKI_V4_LEASE" in seen,
+                    "variables_holding_the_token": sorted(k for k, v in seen.items() if token in v)}
         finally:
             place.reclaim()
     seen, error = attempt(child)
     checks.check("a stage's children do not get the K16 lease: YUKI_V4_LEASE, which this run holds, is stripped from "
-                 "their environment", "YUKI_V4_LEASE" in ctx.env and seen == "False", "escape",
-                 detail={"run_holds_a_lease": "YUKI_V4_LEASE" in ctx.env, "child_sees_it": seen, "error": error})
+                 "their environment, and so is any variable whose value holds its token, as YUKI_CORE_TOOLS_DIR on hjw",
+                 "YUKI_V4_LEASE" in ctx.env and seen == {"lease_variable": False, "variables_holding_the_token": []},
+                 "escape", detail={"run_holds_a_lease": "YUKI_V4_LEASE" in ctx.env, "child_sees": seen,
+                                   "error": error})
 
     def nested():
         copy = base / "root"
