@@ -1,7 +1,8 @@
 """A workspace member still packages alone: the one path it may name outside its folder, its signed SDK
 crate, is judged once from the parsed manifest for validation and packaging both; its build copy is never
-inside the unit and is its own workspace in Cargo's view; and a plain unit fetches its locked crates before
-its offline test, so it packages from a cold cache. Cargo is a fake here: nothing compiles."""
+inside the unit and is its own workspace in Cargo's view; and a plain unit fetches its locked crates for the
+target it builds before its offline test, so it packages from a cold cache, and from an offline cache that holds
+only the host's crates. Cargo is a fake here: nothing compiles."""
 import hashlib
 import io
 import json
@@ -20,6 +21,7 @@ import package  # noqa: E402
 from units import BoundaryError, load_catalog, packaged, validate_unit  # noqa: E402
 
 VERSION = "1.0.0-alpha.17"
+HOST = "aarch64-apple-darwin"  # the host the fake rustc -vV names
 VENDOR = f"../../vendor/yuki-plugin-sdk-{VERSION}"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # The same dependency, in the forms TOML allows: key order, spacing, a comment, a table of its own.
@@ -81,18 +83,25 @@ def repository(root, dependency="", *, contract=True, member=True, registry=()):
 
 
 class Cargo:
-    """A fake cargo for package.build: it records each command with the build copy's manifest as cargo would
-    read it, reports a workspace root, and keeps a cold cache, empty until cargo fetch --locked fills it."""
+    """A fake cargo and rustc for package.build: it records each command with the build copy's manifest as cargo
+    would read it, reports a workspace root and the host, and keeps a cache. A cold one is empty until cargo fetch
+    --locked fills it. A host-only one holds the host's crates and no network reaches past it, as an offline
+    mirror of one platform: a fetch for every target fails there on the other platforms' crates."""
 
-    def __init__(self, workspace=None, cold=False):
-        self.calls, self.workspace, self.cold, self.fetched = [], workspace, cold, False
+    def __init__(self, workspace=None, cold=False, host_only=False):
+        self.calls, self.workspace, self.cold, self.host_only, self.fetched = [], workspace, cold, host_only, False
 
     def __call__(self, command, cwd=None, env=None, text=None, capture_output=None, **_):
         cwd = Path(cwd)
         manifest = tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8")) if (cwd / "Cargo.toml").is_file() else None
         self.calls.append({"command": command, "cwd": cwd, "manifest": manifest})
+        if command[:2] == ["rustc", "--version"]:
+            return subprocess.CompletedProcess(command, 0, f"rustc 1.96.0\nhost: {HOST}\nrelease: 1.96.0\n", "")
         if command[:2] == ["cargo", "locate-project"]:
             return subprocess.CompletedProcess(command, 0, f"{self.workspace or cwd / 'Cargo.toml'}\n", "")
+        target = command[command.index("--target") + 1] if "--target" in command else None
+        if command[:2] == ["cargo", "fetch"] and self.host_only and target != HOST:
+            return subprocess.CompletedProcess(command, 101, "", "error: windows-sys v0.61.2 is not in the offline cache")
         if command[:2] == ["cargo", "fetch"]:
             self.fetched = "--locked" in command
             return subprocess.CompletedProcess(command, 0 if self.fetched else 101, "", "")
@@ -203,6 +212,16 @@ class ColdCache(unittest.TestCase):
             verbs = [call["command"][1] for call in cargo.calls if call["command"][0] == "cargo"]
             self.assertLess(verbs.index("fetch"), verbs.index("test"))
             self.assertIn("--locked", cargo.ran("fetch")[0]["command"])
+            self.assertEqual((root / "out/demo").read_bytes(), b"fixture binary")
+
+    def test_a_plain_unit_packages_from_an_offline_cache_holding_only_the_hosts_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repository(root, 'itoa = "=1.0.18"\n', contract=False,
+                       registry=[("itoa", "1.0.18"), ("windows-sys", "0.61.2")])
+            cargo = Cargo(host_only=True)
+            with mock.patch.object(package.subprocess, "run", cargo):
+                package.build(root, "demo", root / "out")
             self.assertEqual((root / "out/demo").read_bytes(), b"fixture binary")
 
 
