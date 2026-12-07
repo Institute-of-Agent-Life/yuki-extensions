@@ -137,12 +137,13 @@ GATEWAYS = {
                              "grants": ["gateway.inbound", "gateway.media", "gateway.send", "gateway.recall",
                                         "media.open", "forget.owner"]},
 }
-# The card names three published gateway packages; this repository has published two.
-GATEWAYS_NAMED = 3
-THIRD_GATEWAY = {"package": "the third published gateway package the card names",
-                 "status": "pending",
-                 "reason": "no other Release this repository published states a gateway grant in its plugin.toml, "
-                           "so which package the card means, and where it is published, is not confirmed here"}
+# The card names three published gateway packages; this repository has published two. Its Releases are
+# telegram 0.1.0, feishu 0.1.0, participation 0.1.0 and 0.2.0, memory-maintenance 0.1.0 and web-fetch 0.1.0,
+# and only the first two grant gateway.*. The operator ruled on 2026-12-07 that the card means every
+# published gateway package: all are checked, and a new one turns the set check red.
+CARD_COUNT = {"named": 3, "published": 2,
+              "ruling": "the card's third package has no published Release behind it; every published gateway "
+                        "package is checked, and a new one turns the set check red"}
 # The member tests that hold each gateway's scope (the bot or app a route belongs to) and its native
 # message ID, by the name cargo test prints.
 GATEWAY_TESTS = {
@@ -474,7 +475,7 @@ def published_section(checks, root, phase0):
 
 def gateway_release_section(checks, root):
     """The published gateway packages: each published Release whose release profile grants a gateway
-    capability, with what it states about itself, and the third package the card names, pending."""
+    capability, with what it states about itself, beside the card's count."""
     found = {}
     for profile in sorted((root / "releases").glob("*/*/plugin.toml")):
         manifest = toml(profile)
@@ -489,7 +490,7 @@ def gateway_release_section(checks, root):
                      found.get(tag), {"tag_scope": f"plugin/{expected['id']}/v",
                                       **{k: expected[k] for k in ("id", "version", "platform", "program", "grants")}},
                      "gateway-identity")
-    return {"named": GATEWAYS_NAMED, "found": sorted(found), "packages": found, "pending": [THIRD_GATEWAY]}
+    return {"found": sorted(found), "packages": found, "card_count": CARD_COUNT}
 
 
 # ---------------------------------------------------------------- the workspace
@@ -992,10 +993,9 @@ def run(root, output):
         with checks.judged("the published gateway packages' identity", "gateway-identity"):
             parity["gateways"] = gateways = gateway_release_section(checks, root)
         with checks.judged("the gateway receipt", "gateway-identity"):
-            checks.equal("the gateway receipt lists the two published gateway packages found and, as pending with its "
-                         "reason, the third the card names", (len(gateways["found"]), gateways["named"],
-                                                             gateways["pending"]),
-                         (2, GATEWAYS_NAMED, [THIRD_GATEWAY]), "gateway-identity")
+            checks.equal("the gateway receipt lists every published gateway package, with the card's count and the "
+                         "ruling beside it", (len(gateways["found"]), gateways["card_count"]),
+                         (CARD_COUNT["published"], CARD_COUNT), "gateway-identity")
         # The root lock's provenance is settled before the first fetch.
         with checks.judged("the root lock", "members"):
             lock, baseline, unseen, differ = lock_section(checks, root)
@@ -1056,5 +1056,4 @@ def run(root, output):
         "excluded": outside,
         "tests": {"ran": summary.get("ran"), "ran_none": summary.get("ran_none"),
                   "note": "a member that ran no Rust test only shows its test harnesses build and start"},
-        "gateways": {"found": f"{len(gateways.get('found', []))}/{gateways.get('named')}",
-                     "packages": gateways.get("found"), "pending": gateways.get("pending")}}
+        "gateways": {"checked": gateways.get("found"), "card_count": gateways.get("card_count")}}
