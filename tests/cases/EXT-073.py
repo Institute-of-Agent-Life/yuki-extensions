@@ -59,6 +59,18 @@ K00 = {
 }
 EVIDENCE = ("polyglot-template-parity.json", "language-locks.json", "cache-root-audit.json",
             "phase0-calibration.json", "static-dist-cleanup.json", "server-runtime-allowlist.json")
+# What the stage boundary does not cover, stated in the cache root audit so no run reads as claiming it.
+RESIDUALS = (
+    "On hjw, yuki-core's ci/windows.py names the run's folder runs/<lease token> and hands the run "
+    "YUKI_CORE_TOOLS_DIR=runs/<token>/.yuki-core-tools. A place gives its children no variable that holds the token, "
+    "but the checkout and the output lie in that folder, so a child's working folder and the paths it is handed "
+    "still name it. yuki-core owns the fix: a run folder named apart from the token.",
+    "A process that a stage's child moves out of its process group, by setsid or a daemon's double fork, is not the "
+    "stage's to end: the place names it, as a process whose command line names the place, and ends nothing for it.",
+    "npm makes its cache folder as it loads its configuration: an npmrc that moves the cache outside the controlled "
+    "roots leaves an empty folder there before npm_dirs() refuses it.",
+    "A child that ignores HOME and its cache variables and writes to an absolute path elsewhere is not observed.",
+)
 
 
 def sha(data):
@@ -2005,7 +2017,7 @@ def run(root, output):
             "stages": {name: {"audit": r["place"].get("audit"), "escapes": r["escapes"], "residue": r["residue"],
                               "cache_growth_bytes": r["place"].get("cache_growth_bytes")}
                        for name, r in ctx.stages.items()},
-            "fixtures": (getattr(ctx, "fixtures", None) or {}).get("escape")}
+            "fixtures": (getattr(ctx, "fixtures", None) or {}).get("escape"), "known_residuals": list(RESIDUALS)}
     finally:
         env = os.environ
         places = sorted({(str(p), name) for name, p in [
