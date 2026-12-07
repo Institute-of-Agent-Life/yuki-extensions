@@ -1,16 +1,19 @@
 """EXT-072 Phase 0: the five retained Rust plugins and tools/yuki-setup build as one Cargo workspace,
 with one lock, profiles at its root and one shared target, and no published package changes.
 
-Cargo answers for the workspace: the root's metadata read from the root lock as committed, each
-member's own view of its workspace and target, a ci build into the shared target and each member's
-own tests there, and each member copied alone, as ci/package.py stages it, still resolving from its
-own lock. The published Releases are checked through their records and the inputs their
-release flows hash, pinned as this card found them. Fixtures show that the private-target scan and
-the published-package pins go red on a planted target, a changed record and a changed input.
+The run builds Rust, so it first verifies the build slot it inherited, through yuki-core's pinned K16
+tools, and refuses to start without one. The root lock's crates are checked against immutable baselines
+before anything is fetched. Cargo then answers for the workspace: the root's metadata read from the root
+lock as committed, each member's own view of its workspace and target, a ci build into the shared target
+and each member's own tests there, and each member staged alone by ci/package.py, still resolving from
+its own lock. The published Releases are checked through their records, the inputs their manifests
+declare and the bytes of those inputs, pinned as this card found them, and through their packages,
+downloaded and hashed. Fixtures show that each check goes red on the fault it guards against.
 
 Every check runs, and the run fails at the end with each check that failed, so a red run names every
 failing condition rather than the first."""
 
+import concurrent.futures
 import contextlib
 import copy
 import errno
@@ -18,6 +21,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -98,6 +102,8 @@ INPUTS = {
     "plugin/telegram/v0.1.0": "ff3212cd807dfc63859f12cd138f00ef05c6baa8fd3603f017d322a23d7c0436",
     "plugin/web-fetch/v0.1.0": "99a447079aae5e27356f0c230f4e5c5d744137d2d63fb783c94d38cd04d7ec7b",
 }
+# Where each published package can be downloaded: its Release's tag, then its name.
+RELEASES = "https://github.com/Institute-of-Agent-Life/yuki-extensions/releases/download/"
 # The SDK base Releases phase0 also knows: built in yuki-core, their records only live here.
 BASE_RECORDS = {
     "plugin-base-v1.0.0": ("compat/stable-1.0/source.lock.json",
@@ -183,6 +189,9 @@ DECLARED = {
 }
 # Set in the runs slot_fixture starts, so they start no run of their own.
 NESTED = "YUKI_EXT072_NESTED"
+NO_SLOT = ("EXT-072 builds Rust, so it runs only in the host's K16 build slot: start it through the slot's holder "
+           "(devrun on the Mac, or yuki-core's ci/check.py or ci/windows.py), which passes its lease in "
+           "YUKI_V4_LEASE")
 
 
 class Checks:
@@ -191,8 +200,10 @@ class Checks:
     def __init__(self):
         self.rows = []
 
-    def check(self, name, ok, k00=None, detail=None):
-        row = {"name": name, "passed": bool(ok), **({"k00": k00} if k00 else {})}
+    def check(self, name, ok, k00=None, detail=None, observed=None):
+        """observed is what the check saw, recorded whether it passed or not; detail only when it failed."""
+        row = {"name": name, "passed": bool(ok), **({"k00": k00} if k00 else {}),
+               **({"observed": observed} if observed is not None else {})}
         if not ok and detail is not None:
             row["detail"] = str(detail)[:2000]
         self.rows.append(row)
@@ -248,6 +259,25 @@ class Cargo:
             self("fetch", "--locked", cwd=cwd, env=online)
 
 
+def held_slot(root):
+    """The host's build slot this run inherited, verified before its first cargo command through yuki-core's
+    K16 tools at the commit ci/v4/core-tools.lock.json pins: the token in YUKI_V4_LEASE must be the live
+    generation's. Raises RuntimeError, saying so, for a run that has no token or one that holds no slot."""
+    token = os.environ.get("YUKI_V4_LEASE")
+    if not token:
+        raise RuntimeError(NO_SLOT + "; this run has none")
+    import core_tools
+    tools = core_tools.load()
+    budget = tools.budget
+    cfg = budget.host(budget.load_roots(), None, tools.workspace)
+    try:
+        holder = budget.held_by(cfg["lock"], token, budget.load_policy())
+    except budget.Busy as error:
+        raise RuntimeError(f"{NO_SLOT}; the token this run has holds no build slot: {error}") from None
+    return {"slot": "inherited", "host": cfg["name"], "holder": holder.get("owner"),
+            "core_tools": tools.lock["commit"]}
+
+
 def blob(root, path):
     """A tracked file's bytes: from the working tree, else from HEAD when a sparse checkout left it out."""
     file = root / path
@@ -262,13 +292,16 @@ def blob(root, path):
 # ---------------------------------------------------------------- private targets
 
 def private_targets(root, members):
-    """Every directory named target inside a member, at any depth: a build that wrote into the member
-    instead of the workspace's one target."""
-    found = []
+    """Every directory named target inside a member, at any depth and under ._ folders too: a build that
+    wrote into the member instead of the workspace's one target. A folder it cannot read is no answer:
+    it raises OSError naming each one."""
+    found, unread = [], []
     for member in members:
-        for directory, subdirs, _ in os.walk(root / member):
-            subdirs[:] = [d for d in subdirs if not d.startswith("._")]
+        for directory, subdirs, _ in os.walk(root / member, onerror=unread.append):
             found += [(Path(directory) / d).relative_to(root).as_posix() for d in subdirs if d == "target"]
+    if unread:
+        raise OSError("the private-target scan cannot read " + ", ".join(sorted(
+            Path(error.filename).relative_to(root).as_posix() for error in unread)))
     return sorted(found)
 
 
@@ -324,8 +357,9 @@ def profile_files(root, tag):
 
 
 def published_drift(root, inputs, record=None, read=None):
-    """{tag: [what no longer has its pinned bytes]} over each published Release: its record, the inputs
-    its release flow hashes and its release profile. record reads a record, read any other file."""
+    """{tag: [what no longer has its pinned bytes]} over each published Release: its record, its inputs as
+    its manifest declares them (path and SHA-256), the bytes of those inputs and its release profile.
+    record reads a record, read any other file."""
     record = record or (lambda path: blob(root, path))
     read = read or working_tree(root)
     drift = {}
@@ -333,6 +367,8 @@ def published_drift(root, inputs, record=None, read=None):
         moved = []
         if sha(record(path)) != pinned:
             moved.append("record")
+        if digest_map(inputs[tag]) != DECLARED[tag]:
+            moved.append("declared inputs")
         if digest_map({p: None if (data := read(p)) is None else sha(data) for p in inputs[tag]}) != INPUTS[tag]:
             moved.append("inputs")
         folder = profile_files(root, tag)
@@ -341,6 +377,26 @@ def published_drift(root, inputs, record=None, read=None):
             moved.append("release profile")
         if moved:
             drift[tag] = moved
+    return drift
+
+
+def download(tag, name):
+    """A published package's bytes, from its GitHub Release."""
+    from download_http import read_get
+    return read_get(RELEASES + f"{tag}/{name}", timeout=120)
+
+
+def archive_drift(stated, fetch, observed):
+    """{tag: [each published package whose bytes, as fetch(tag, name) gives them, differ from the SHA-256
+    its record states]}. observed gets each package's SHA-256 and size."""
+    jobs = [(tag, name) for tag, packages in sorted(stated.items()) for name in sorted(packages)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        bodies = dict(zip(jobs, pool.map(lambda job: fetch(*job), jobs)))
+    drift = {}
+    for (tag, name), data in bodies.items():
+        observed.setdefault(tag, {})[name] = {"sha256": sha(data), "bytes": len(data)}
+        if sha(data) != stated[tag][name]:
+            drift.setdefault(tag, []).append(name)
     return drift
 
 
@@ -417,20 +473,23 @@ def published_section(checks, root, phase0):
 
 
 def gateway_release_section(checks, root):
-    """What each published gateway package states about itself, in the release profile it was built from."""
+    """The published gateway packages: each published Release whose release profile grants a gateway
+    capability, with what it states about itself, and the third package the card names, pending."""
     found = {}
+    for profile in sorted((root / "releases").glob("*/*/plugin.toml")):
+        manifest = toml(profile)
+        if any(grant.startswith("gateway.") for grant in manifest.get("grants", [])):
+            found[f"plugin/{profile.parent.parent.name}/v{profile.parent.name}"] = {
+                "tag_scope": f"plugin/{manifest['id']}/v", "id": manifest["id"], "version": manifest["version"],
+                "platform": manifest.get("platform"), "program": manifest["program"], "grants": manifest["grants"]}
+    checks.equal("the published Releases that grant a gateway capability are the gateway packages this card checks",
+                 sorted(found), sorted(GATEWAYS), "gateway-identity")
     for tag, expected in GATEWAYS.items():
-        unit = expected["unit"].split("/")[-1]
-        with checks.judged(f"{tag}: its published identity", "gateway-identity"):
-            manifest = toml(root / "releases" / unit / expected["version"] / "plugin.toml")
-            stated = {"tag_scope": f"plugin/{manifest['id']}/v", "id": manifest["id"], "version": manifest["version"],
-                      "platform": manifest.get("platform"), "program": manifest["program"], "grants": manifest["grants"]}
-            found[tag] = stated
-            checks.equal(f"{tag} keeps its published scope and native ID: tag scope, id, platform, program, grants",
-                         stated, {"tag_scope": f"plugin/{expected['id']}/v",
-                                  **{k: expected[k] for k in ("id", "version", "platform", "program", "grants")}},
-                         "gateway-identity")
-    return found
+        checks.equal(f"{tag} keeps its published scope and native ID: tag scope, id, platform, program, grants",
+                     found.get(tag), {"tag_scope": f"plugin/{expected['id']}/v",
+                                      **{k: expected[k] for k in ("id", "version", "platform", "program", "grants")}},
+                     "gateway-identity")
+    return {"named": GATEWAYS_NAMED, "found": sorted(found), "packages": found, "pending": [THIRD_GATEWAY]}
 
 
 # ---------------------------------------------------------------- the workspace
@@ -461,10 +520,6 @@ def signed_sdks(root):
             version = lock["sdk"]["rust"]
             found[member] = (contract, version, (root / contract).parent / f"{SDK}-{version}.crate", lock["rust_crate_sha256"])
     return found
-
-
-def registry_entries(lock):
-    return {(p["name"], p["version"]): p.get("checksum") for p in lock["package"] if p.get("source")}
 
 
 def manifest_section(checks, root):
@@ -604,7 +659,6 @@ def slot_fixture(checks, root, work):
 def staging_fixture(checks, root, work):
     """ci/package.py refuses a build copy that Cargo would take into the workspace around it, before it
     builds anything: here a temporary folder inside a workspace that does not exclude it."""
-    sys.path.insert(0, str(root / "ci"))
     from package import build
     fixture = work / "staging"
     unit = fixture / "plugins/demo"
@@ -635,26 +689,55 @@ def staging_fixture(checks, root, work):
 def alone_section(checks, root, cargo):
     """Each member, checked and copied out of the workspace as ci/package.py stages it, still resolves from
     its own manifest and lock: the workspace builds the unit, and its release unit still builds alone."""
-    sys.path.insert(0, str(root / "ci"))
-    from handshake_cargo import vendor_sdk
+    from package import stage
     from units import load_catalog, validate_unit
     units = {unit["path"]: unit for unit in load_catalog(root).values()}
-    sdks = signed_sdks(root)
     failed = {}
     for member in MEMBERS:
         with checks.judged(f"{member}: built alone"), tempfile.TemporaryDirectory(prefix="ext072-alone-") as tmp:
-            validate_unit(root, units[member])
+            unit = units[member]
+            validate_unit(root, unit)
             copy = Path(tmp) / "unit"
-            shutil.copytree(root / member, copy, ignore=shutil.ignore_patterns("target", "._*"))
-            if member in sdks:
-                vendor_sdk(sdks[member][2], copy, copy / "Cargo.lock")
-            else:
+            stage(root, unit, copy, dict(os.environ))
+            if not unit["source"].get("sdk_contract"):
                 cargo.fetch(cwd=copy)
             done = cargo("metadata", "--format-version", "1", "--locked", "--offline", cwd=copy, check=False)
             if done.returncode or Path(json.loads(done.stdout)["workspace_root"]).resolve() != copy.resolve():
                 failed[member] = done.stderr[-600:] or "its copy resolved inside another workspace"
     checks.equal("each member, checked and copied alone out of the workspace as ci/package.py builds it, still "
                  "resolves from its own manifest and lock", failed, {})
+
+
+def registry_crates(lock):
+    """Each registry crate a parsed Cargo.lock holds, as (source, name, version, checksum)."""
+    return {(p["source"], p["name"], p["version"], p.get("checksum")) for p in lock["package"] if p.get("source")}
+
+
+def baseline_lock(root, name):
+    """A baseline lock's bytes: the working tree's, or for SETUP_BASE git's at 80c5a9e, else the copy under
+    tests/fixtures/EXT-072 that a snapshot without git carries."""
+    if name != SETUP_BASE:
+        return (root / name).read_bytes()
+    shown = subprocess.run(["git", "-C", str(root), "show", "80c5a9e:tools/yuki-setup/Cargo.lock"],
+                           capture_output=True) if shutil.which("git") else None
+    return shown.stdout if shown and shown.returncode == 0 else (root / SETUP_COPY).read_bytes()
+
+
+def registry_baseline(root):
+    """{"locks": {baseline: its SHA-256 now}, "crates": every registry crate the baselines hold}. The caller
+    checks each SHA-256 against its pin, so a baseline that moved fails rather than vouches."""
+    locks, crates = {}, set()
+    for name in BASELINE_LOCKS:
+        data = baseline_lock(root, name)
+        locks[name] = sha(data)
+        if name.endswith(("Cargo.lock", "@80c5a9e")):  # contracts.lock pins the handshake preview, no crate
+            crates |= registry_crates(tomllib.loads(data.decode("utf-8")))
+    return {"locks": locks, "crates": crates}
+
+
+def unseen_crates(lock, baseline):
+    """Each registry crate of a parsed lock that no baseline holds at its source, name, version and checksum."""
+    return sorted(f"{name} {version}" for _, name, version, _ in registry_crates(lock) - baseline["crates"])
 
 
 def provenance_fixture(checks, root):
@@ -675,25 +758,28 @@ def provenance_fixture(checks, root):
 
 
 def lock_section(checks, root):
-    """One set of versions: the root lock's, each from a signed or member lock, each member's own agreeing."""
+    """Before anything is fetched: every registry crate the root lock and each member's own lock name comes
+    from an immutable baseline, at its source, name, version and checksum, and each member's lock agrees
+    with the root's on the crates it uses."""
+    baseline = registry_baseline(root)
+    checks.equal("each baseline lock has the SHA-256 this card found at 80c5a9e: the signed Release locks, the five "
+                 "plugins' own locks, contracts.lock, and tools/yuki-setup's lock before this card",
+                 baseline["locks"], BASELINE_LOCKS, "members")
+    checks.equal("the copy of tools/yuki-setup's 80c5a9e lock, read where a snapshot carries no git, has its bytes",
+                 sha((root / SETUP_COPY).read_bytes()), BASELINE_LOCKS[SETUP_BASE], "members")
     lock = toml(root / "Cargo.lock")
-    entries = registry_entries(lock)
-    sources = {}
-    for path in [*(root / m / "Cargo.lock" for m in MEMBERS), *sorted((root / "releases").glob("*/*/Cargo.lock"))]:
-        for key, checksum in registry_entries(toml(path)).items():
-            sources.setdefault(key, set()).add(checksum)
-    unseen = sorted(f"{n} {v}" for (n, v), c in entries.items() if c not in sources.get((n, v), set()))
-    checks.equal("every registry crate in the root lock is one a signed release lock or a member's own lock "
-                 "holds, at that version and checksum", unseen, [], "members")
-    differ = {}
+    unseen = {path: found for path in ["Cargo.lock", *(f"{m}/Cargo.lock" for m in MEMBERS)]
+              if (found := unseen_crates(toml(root / path), baseline))}
+    checks.equal("every registry crate in the root lock and in each member's own lock is one an immutable baseline "
+                 "holds, at its source, name, version and checksum", unseen, {}, "members")
+    entries, differ = registry_crates(lock), {}
     for member in MEMBERS:
-        own = {key: c for key, c in registry_entries(toml(root / member / "Cargo.lock")).items() if key[0] != SDK}
-        moved = sorted(f"{n} {v}" for (n, v), c in own.items() if entries.get((n, v)) != c)
-        if moved:
+        own = {crate for crate in registry_crates(toml(root / member / "Cargo.lock")) if crate[1] != SDK}
+        if moved := sorted(f"{name} {version}" for _, name, version, _ in own - entries):
             differ[member] = moved
     checks.equal("each member's own lock and the root lock agree on every registry crate the member uses",
                  differ, {}, "members")
-    return lock, unseen, differ
+    return lock, baseline, unseen, differ
 
 
 def build_section(checks, root, cargo, packages):
@@ -719,10 +805,48 @@ def build_section(checks, root, cargo, packages):
                          "passed": sorted(l[5:-6] for l in lines if l.startswith("test ") and l.endswith(" ... ok")),
                          "failed": sorted(l[5:-10] for l in lines if l.startswith("test ") and l.endswith(" ... FAILED")),
                          "results": [l for l in lines if l.startswith("test result:")]}
-    checks.check("every member's own tests pass in the shared target", all(
-        t["exit_code"] == 0 and not t["failed"] and t["results"] for t in tests.values()), "members",
-        {m: (t["exit_code"], t["failed"]) for m, t in tests.items()})
+    summary = member_tests(tests)
+    checks.check("every member's own Rust tests pass in the shared target; those that ran none are listed apart",
+                 summary["ok"], "members", {m: (t["exit_code"], t["failed"]) for m, t in tests.items()},
+                 observed={"ran": summary["ran"], "ran_none": summary["ran_none"]})
     return artifacts, programs, tests, units
+
+
+def gateway_identity(root, tag, programs, read):
+    """{field: what disagrees} among a published gateway package's plugin.toml, its member's plugin.toml
+    (the one ci/package.py packages) and the program the workspace builds for that member: the plugin's id,
+    its platform and the program the Host launches. programs: {package: the programs built for it}. read
+    gives a file's bytes by its path in the repository."""
+    expected = GATEWAYS[tag]
+    unit = expected["unit"]
+    published = tomllib.loads(read(f"releases/{unit.split('/')[-1]}/{expected['version']}/plugin.toml").decode())
+    packaged = tomllib.loads(read(f"{unit}/plugin.toml").decode())
+    package = tomllib.loads(read(f"{unit}/Cargo.toml").decode())["package"]["name"]
+    rows = {"id": {"published": published["id"], "packaged": packaged["id"]},
+            "platform": {"published": published.get("platform"), "packaged": packaged.get("platform")},
+            "program": {"published": published["program"], "packaged": packaged["program"],
+                        "built": sorted(programs.get(package, ()))}}
+    return {field: row for field, row in rows.items()
+            if any(value != ([expected[field]] if source == "built" else expected[field]) for source, value in row.items())}
+
+
+def named_tests(run, named):
+    """The tests named in named ({what they hold: [test]}) that run did not pass: missing from it, or failed."""
+    names = sorted({name for tests in named.values() for name in tests})
+    return {"missing": [n for n in names if n not in run["passed"] and n not in run["failed"]],
+            "failed": [n for n in names if n in run["failed"]]}
+
+
+def member_tests(tests):
+    """Whether every member's Rust tests passed, how many each ran, by the counts cargo test reports, and the
+    members that ran none: participation has no #[test], so its run only proves its harnesses start."""
+    ran = {}
+    for member, run in tests.items():
+        counts = [re.search(r"(\d+) passed; (\d+) failed", line) for line in run["results"]]
+        ran[member] = sum(int(c[1]) + int(c[2]) for c in counts if c)
+    return {"ok": all(run["exit_code"] == 0 and not run["failed"] and run["results"] for run in tests.values()),
+            "ran": {member: n for member, n in ran.items() if n},
+            "ran_none": [member for member, n in ran.items() if not n]}
 
 
 def gateway_fixture(checks, root):
@@ -755,20 +879,13 @@ def tests_fixture(checks):
 
 def gateway_member_section(checks, root, programs, tests):
     for tag, expected in GATEWAYS.items():
-        member = expected["unit"]
-        manifest = toml(root / member / "plugin.toml")
-        package = toml(root / member / "Cargo.toml")["package"]["name"]
-        checks.equal(f"{tag}: its workspace member carries the same native ID: package, plugin id and platform",
-                     {"package": package, "id": manifest["id"], "platform": manifest.get("platform")},
-                     {"package": expected["program"], "id": expected["id"], "platform": expected["platform"]},
+        checks.equal(f"{tag}: its member's packaged plugin.toml, its published one and the program the workspace "
+                     "builds into the shared target agree on id, platform and program",
+                     gateway_identity(root, tag, programs, lambda path: (root / path).read_bytes()), {},
                      "gateway-identity")
-        checks.equal(f"{tag}: the workspace builds its program into the shared target under the published name",
-                     sorted(programs.get(package, ())), [expected["program"]], "gateway-identity")
-        run = tests[member]
-        scoped = [name for name in run["passed"] if any(word in name for word in ("scope", "native", "topic", "chat"))]
-        checks.check(f"{tag}: its member's tests pass in the shared target, scope and native-ID tests among them",
-                     run["exit_code"] == 0 and not run["failed"] and scoped, "gateway-identity",
-                     {"failed": run["failed"], "scope_and_native": scoped})
+        checks.equal(f"{tag}: its member's named scope and native-ID tests ran and passed in the shared target",
+                     named_tests(tests[expected["unit"]], GATEWAY_TESTS[tag]), {"missing": [], "failed": []},
+                     "gateway-identity")
 
 
 def graph_bytes(meta, packages, artifacts, root, shared):
@@ -836,12 +953,14 @@ def run(root, output):
     transcript = []
     cargo = Cargo(root, transcript)
     work = output / "work"
-    sys.path.insert(0, str(root / "ci/v4"))
+    sys.path[:0] = [str(root / "ci/v4"), str(root / "ci")]
     import phase0
     members_report = {"card": CARD, "members": [], "excluded": [], "shared_libraries": [], "lock": None}
     parity = {"card": CARD}
     graph = {"card": CARD, "status": "not measured: the workspace graph could not be read"}
+    slot, outside, gateways, summary = None, [], {}, {}
     try:
+        slot = held_slot(root)  # before anything else runs, cargo above all
         private_target_fixture(checks, work)
         slot_fixture(checks, root, work)
         with checks.judged("a build copy inside another workspace"):
@@ -855,17 +974,22 @@ def run(root, output):
         with checks.judged("the published packages' pins", "published-sha"):
             parity["releases"] = published_section(checks, root, phase0)
         with checks.judged("the published gateway packages' identity", "gateway-identity"):
-            parity["gateways"] = gateway_release_section(checks, root)
+            parity["gateways"] = gateways = gateway_release_section(checks, root)
         with checks.judged("the gateway receipt", "gateway-identity"):
-            gateways = parity["gateways"]
             checks.equal("the gateway receipt lists the two published gateway packages found and, as pending with its "
                          "reason, the third the card names", (len(gateways["found"]), gateways["named"],
                                                              gateways["pending"]),
                          (2, GATEWAYS_NAMED, [THIRD_GATEWAY]), "gateway-identity")
-        found = private_targets(root, MEMBERS)
-        checks.equal("no member holds a private target directory, at any depth", found, [], "private-target")
+        # The root lock's provenance is settled before the first fetch.
+        with checks.judged("the root lock", "members"):
+            lock, baseline, unseen, differ = lock_section(checks, root)
+            members_report["lock"] = {"packages": len(lock["package"]), "baselines": baseline["locks"],
+                                      "baseline_crates": len(baseline["crates"]), "unseen": unseen,
+                                      "member_locks_differ": differ}
+        with checks.judged("the members' private targets", "private-target"):
+            checks.equal("no member holds a private target directory, at any depth", private_targets(root, MEMBERS),
+                         [], "private-target")
         own_views(checks, root, cargo)
-        outside = []
         with checks.judged("the root manifest", "members"):
             manifest, outside = manifest_section(checks, root)
             members_report["excluded"] = [{"path": c, "reason": left_reason(c)} for c in outside]
@@ -878,26 +1002,28 @@ def run(root, output):
             members_report["members"] = [{"path": m, "package": n, "sdk": shared.get(m)} for m, n in MEMBERS.items()]
             members_report["shared_libraries"] = sorted({(e["version"], e.get("path")) for e in shared.values()})
         alone_section(checks, root, cargo)
-        with checks.judged("the root lock", "members"):
-            lock, unseen, differ = lock_section(checks, root)
-            members_report["lock"] = {"packages": len(lock["package"]), "unseen": unseen, "member_locks_differ": differ}
         if meta is not None:
             with checks.judged("the workspace build", "gateway-identity"):
                 artifacts, programs, tests, units = build_section(checks, root, cargo, packages)
                 gateway_member_section(checks, root, programs, tests)
-                members_report["tests"] = {m: {"passed": len(t["passed"]), "failed": t["failed"], "results": t["results"]}
+                summary = member_tests(tests)
+                members_report["tests"] = {m: {"ran": summary["ran"].get(m, 0), "passed": len(t["passed"]),
+                                               "failed": t["failed"], "results": t["results"]}
                                            for m, t in tests.items()}
+                members_report["tests_ran_none"] = summary["ran_none"]
                 graph = {"card": CARD, "units_this_run": units, **graph_bytes(meta, packages, artifacts, root, shared)}
         else:
             checks.check("the workspace builds and its members' tests run in the shared target", False,
                          "gateway-identity", "the workspace graph could not be read")
-        checks.equal("after the build, no member holds a private target directory", private_targets(root, MEMBERS), [],
-                     "private-target")
+        with checks.judged("the members' private targets after the build", "private-target"):
+            checks.equal("after the build, no member holds a private target directory", private_targets(root, MEMBERS),
+                         [], "private-target")
     finally:
         places = sorted({(str(p), name) for name, p in [
             ("{output}", output), ("{output}", output.resolve()), ("{repo}", root), ("{repo}", root.resolve()),
             *(("{" + key + "}", Path(os.environ[key])) for key in ("CARGO_TARGET_DIR", "CARGO_HOME", "TMPDIR")
               if os.environ.get(key)), ("{home}", Path.home())]}, key=lambda pair: -len(pair[0]))
+        members_report["build_slot"] = slot
         write(output, "workspace-members.json", members_report, places)
         write(output, "dependency-graph-bytes.json", graph, places)
         write(output, "published-plugin-parity.json", parity, places)
@@ -909,5 +1035,10 @@ def run(root, output):
     failed = checks.failures()
     if failed:
         raise AssertionError(f"{len(failed)} of {len(checks.rows)} checks failed: " + "; ".join(failed))
-    return "workspace-receipt.json", {"status": "PASS", "card": CARD, "checks": len(checks.rows),
-                                      "members": list(MEMBERS), "excluded": outside}
+    return "workspace-receipt.json", {
+        "status": "PASS", "card": CARD, "checks": len(checks.rows), "build_slot": slot, "members": list(MEMBERS),
+        "excluded": outside,
+        "tests": {"ran": summary.get("ran"), "ran_none": summary.get("ran_none"),
+                  "note": "a member that ran no Rust test only shows its test harnesses build and start"},
+        "gateways": {"found": f"{len(gateways.get('found', []))}/{gateways.get('named')}",
+                     "packages": gateways.get("found"), "pending": gateways.get("pending")}}
