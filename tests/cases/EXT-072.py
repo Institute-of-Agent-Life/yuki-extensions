@@ -259,6 +259,10 @@ class Cargo:
             online = {k: v for k, v in os.environ.items() if k != "CARGO_NET_OFFLINE"}
             self("fetch", "--locked", cwd=cwd, env=online)
 
+    def graph(self, cwd=None, check=True):
+        """cargo metadata of the locked graph, read offline from what fetch brought."""
+        return self("metadata", "--format-version", "1", "--locked", "--offline", cwd=cwd, check=check)
+
 
 def held_slot(root):
     """The host's build slot this run inherited, verified before its first cargo command through yuki-core's
@@ -277,6 +281,30 @@ def held_slot(root):
         raise RuntimeError(f"{NO_SLOT}; the token this run has holds no build slot: {error}") from None
     return {"slot": "inherited", "host": cfg["name"], "holder": holder.get("owner"),
             "core_tools": tools.lock["commit"]}
+
+
+def carried_fixture(checks, root, work, slot):
+    """Where no git can run, as in a snapshot without it, the core tools carried beside the checkout still verify
+    this run's build slot: core_tools finds no main checkout, as where git cannot tell, loads the carried copy,
+    and its budget holds the same lease. The child gets the lock this run's tools found: the Mac names its lock
+    under the workspace, which only git finds there, while hjw names its locks outright."""
+    import budget
+    import core_tools
+    carried = work / "core-tools"
+    core_tools.materialize(carried)
+    lock = budget.host(budget.load_roots(), None, core_tools.workspace(root))["lock"]
+    child = ("import json, os, sys\nsys.path.insert(0, sys.argv[1])\nimport core_tools\ntools = core_tools.load()\n"
+             "holder = tools.budget.held_by(sys.argv[2], os.environ['YUKI_V4_LEASE'], tools.budget.load_policy())\n"
+             "print(json.dumps({'workspace': tools.workspace and str(tools.workspace), "
+             "'carried': tools.source.startswith('carried'), 'holder': holder.get('owner')}))\n")
+    env = {k: v for k, v in os.environ.items() if k != "YUKI_CORE_ROOT"}
+    env.update({"PATH": "", "YUKI_CORE_TOOLS_DIR": str(carried)})
+    done = subprocess.run([sys.executable, "-I", "-c", child, str(root / "ci/v4"), str(lock)], env=env,
+                          capture_output=True, text=True, timeout=300)
+    found = json.loads(done.stdout) if done.returncode == 0 else None
+    checks.check("with no git to run, the core tools carried beside the checkout find no main checkout, as where git "
+                 "cannot tell, and verify this run's build slot", found == {
+                     "workspace": None, "carried": True, "holder": slot["holder"]}, detail=found or done.stderr[-1500:])
 
 
 def blob(root, path):
@@ -493,6 +521,43 @@ def gateway_release_section(checks, root):
     return {"found": sorted(found), "packages": found, "card_count": CARD_COUNT}
 
 
+def gateway_receipt(checks, gateways):
+    checks.equal("the gateway receipt lists every published gateway package, with the card's count and the "
+                 "ruling beside it", (len(gateways["found"]), gateways["card_count"]),
+                 (CARD_COUNT["published"], CARD_COUNT), "gateway-identity")
+
+
+def gateway_set_fixture(checks, root, work):
+    """The gateway set comes from the published tags this card pins: a releases/ folder no pinned tag names, as a
+    local candidate telegram 0.2.0 granting gateway.* would be, is listed as unpublished and never counted."""
+    tree = work / "gateway-set"
+    shutil.copytree(root / "releases", tree / "releases", ignore=shutil.ignore_patterns("._*"))
+    published = (root / "releases/telegram/0.1.0/plugin.toml").read_text(encoding="utf-8")
+    candidate = tree / "releases/telegram/0.2.0/plugin.toml"
+    candidate.parent.mkdir()
+    candidate.write_text(published.replace('version = "0.1.0"', 'version = "0.2.0"', 1), encoding="utf-8")
+    sub = Checks()
+    found = gateway_release_section(sub, tree)
+    checks.equal("a releases/ folder no pinned published tag names is listed as unpublished, never counted as a "
+                 "published gateway package", (found["found"], found.get("unpublished"), sub.failures()),
+                 (sorted(GATEWAYS), ["plugin/telegram/v0.2.0"], []), "gateway-identity")
+
+
+def receipt_fixture(checks, root):
+    """The receipt check holds the card's numbers itself: a receipt written without the card's count, the
+    published count or the ruling, or with an empty ruling, fails it."""
+    variants = {f"without {key}": {k: v for k, v in CARD_COUNT.items() if k != key} for key in CARD_COUNT}
+    variants["with an empty ruling"] = dict(CARD_COUNT, ruling="")
+    failed = {}
+    for label, count in variants.items():
+        sub = Checks()
+        with mock.patch.dict(globals(), {"CARD_COUNT": count}), sub.judged("the gateway receipt"):
+            gateway_receipt(sub, gateway_release_section(Checks(), root))
+        failed[label] = sub.failures()
+    checks.check("a gateway receipt written without the card's count, the published count or the ruling, or with an "
+                 "empty ruling, fails its check", all(failed.values()), "gateway-identity", failed)
+
+
 # ---------------------------------------------------------------- the workspace
 
 def crate_members(crate):
@@ -583,7 +648,7 @@ def outside_views(checks, root, cargo, outside):
 def graph_section(checks, root, cargo, outside):
     """The root's metadata, as cargo reads it from the committed lock."""
     cargo.fetch()
-    meta = json.loads(cargo("metadata", "--format-version", "1", "--locked", "--offline").stdout)
+    meta = json.loads(cargo.graph().stdout)
     packages = {p["id"]: p for p in meta["packages"]}
     local = {pid: p for pid, p in packages.items() if p["source"] is None}
 
@@ -658,33 +723,38 @@ def slot_fixture(checks, root, work):
 
 
 def staging_fixture(checks, root, work):
-    """ci/package.py refuses a build copy that Cargo would take into the workspace around it, before it
-    builds anything: here a temporary folder inside a workspace that does not exclude it."""
-    from package import build
-    fixture = work / "staging"
-    unit = fixture / "plugins/demo"
-    unit.mkdir(parents=True)
-    (fixture / "catalog").mkdir()
-    (fixture / "scratch").mkdir()
-    files = {"Cargo.toml": '[workspace]\nresolver = "3"\nmembers = ["plugins/demo"]\n',
-             "plugins/demo/Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n',
-             "plugins/demo/Cargo.lock": 'version = 4\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\n',
-             "plugins/demo/rust-toolchain.toml": '[toolchain]\nchannel = "1.96.0"\nprofile = "minimal"\n',
-             "plugins/demo/LICENSE": "Test-only fixture.\n",
-             "catalog/demo.json": json.dumps({"unit_id": "demo", "kind": "plugin", "path": "plugins/demo",
-                                              "ecosystem": "rust", "version": "0.1.0", "tag_prefix": "demo/v",
-                                              "license": "MIT", "notices": ["LICENSE"],
-                                              "source": {"kind": "test-only-original"}})}
+    """ci/package.py stages a build copy only where Cargo takes it as a workspace of its own, before it builds
+    anything. One minimal crate, with a target, stages at an isolated place and is refused inside a workspace
+    that takes it in; a copy cargo cannot locate at all, the same crate without its target, is refused as that
+    failure and never counted as either. Cargo runs here without YUKI_RUST_CACHE_ROOT, so no cache setting of
+    this run's reaches the fixture."""
+    from package import stage
+    crate = {"Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n',
+             "src/main.rs": "fn main() {}\n",
+             "rust-toolchain.toml": '[toolchain]\nchannel = "1.96.0"\nprofile = "minimal"\n'}
+    base = work / "staging"
+    files = {**{f"source/plugins/demo/{path}": text for path, text in crate.items()},
+             **{f"source/plugins/bare/{path}": text for path, text in crate.items() if path != "src/main.rs"},
+             "around/Cargo.toml": '[workspace]\nresolver = "3"\nmembers = ["scratch/*"]\n'}
     for path, text in files.items():
-        (fixture / path).write_text(text, encoding="utf-8")
-    error = None
-    with mock.patch.object(tempfile, "tempdir", str(fixture / "scratch")):
+        (base / path).parent.mkdir(parents=True, exist_ok=True)
+        (base / path).write_text(text, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "YUKI_RUST_CACHE_ROOT"}
+    outcomes = {}
+    for label, unit, place in [("isolated", "demo", base / "alone/demo"),
+                               ("inside a workspace that takes it in", "demo", base / "around/scratch/demo"),
+                               ("without a target", "bare", base / "alone/bare")]:
         try:
-            build(fixture, "demo", work / "staging-out")
-        except Exception as raised:
-            error = raised
-    checks.check("ci/package.py refuses a build copy Cargo would take into the workspace around it, before any build",
-                 isinstance(error, ValueError) and "own workspace" in str(error), detail=f"{type(error).__name__}: {error}")
+            stage(base / "source", {"unit_id": unit, "path": f"plugins/{unit}", "source": {}}, place, env)
+            outcomes[label] = "staged"
+        except Exception as error:
+            outcomes[label] = f"{type(error).__name__}: {error}"
+    checks.check("ci/package.py stages a minimal crate's build copy at an isolated place, which cargo takes as a "
+                 "workspace of its own", outcomes["isolated"] == "staged", detail=outcomes)
+    checks.check("ci/package.py refuses the same crate's build copy inside a workspace that takes it in, before any "
+                 "build", outcomes["inside a workspace that takes it in"].startswith("ValueError: "), detail=outcomes)
+    checks.check("ci/package.py refuses a build copy cargo cannot locate as that cargo failure, never as a copy inside "
+                 "another workspace", outcomes["without a target"].startswith("RuntimeError: "), detail=outcomes)
 
 
 def alone_section(checks, root, cargo):
@@ -702,7 +772,7 @@ def alone_section(checks, root, cargo):
             stage(root, unit, copy, dict(os.environ))
             if not unit["source"].get("sdk_contract"):
                 cargo.fetch(cwd=copy)
-            done = cargo("metadata", "--format-version", "1", "--locked", "--offline", cwd=copy, check=False)
+            done = cargo.graph(copy, check=False)
             if done.returncode or Path(json.loads(done.stdout)["workspace_root"]).resolve() != copy.resolve():
                 failed[member] = done.stderr[-600:] or "its copy resolved inside another workspace"
     checks.equal("each member, checked and copied alone out of the workspace as ci/package.py builds it, still "
@@ -758,10 +828,73 @@ def provenance_fixture(checks, root):
                      [f"{first['name']} {value if field == 'version' else first['version']}"], "members")
 
 
+def gate_fixture(checks, root):
+    """A root lock that names a crate no baseline holds stops the run before it downloads a crate or cargo
+    fetches, resolves or builds anything: its receipt still names the crate, and the run fails. Every cargo or
+    rustc command the workspace checks would start, and every crate a build copy would download, is refused
+    here and recorded."""
+    import handshake_cargo
+    lock = toml(root / "Cargo.lock")
+    first = next(p for p in lock["package"] if p.get("source"))
+    changed = dict(lock, package=[dict(p, checksum="0" * 64) if p is first else p for p in lock["package"]])
+    read, run_, started = toml, subprocess.run, []
+
+    def refusing(command, *args, **kwargs):
+        if Path(command[0]).name in ("cargo", "rustc"):
+            started.append(" ".join(command[:2]))
+            raise RuntimeError("the fixture starts no cargo")
+        return run_(command, *args, **kwargs)
+
+    def no_download(package):
+        started.append(f"download {package['name']} {package['version']}")
+        raise RuntimeError("the fixture downloads no crate")
+    sub, report = Checks(), {"members": {}, "graph": {}}
+    with mock.patch.dict(globals(), {"toml": lambda path: changed if Path(path) == root / "Cargo.lock" else read(path)}), \
+            mock.patch.object(subprocess, "run", refusing), \
+            mock.patch.object(handshake_cargo, "registry_crate", no_download):
+        workspace_section(sub, root, Cargo(root, []), report)
+    unseen = (report["members"].get("lock") or {}).get("unseen")
+    checks.check("a root lock with a crate no baseline holds stops the run before any crate download, cargo fetch, "
+                 "metadata or build; its receipt names the crate and the run fails",
+                 not started and unseen == {"Cargo.lock": [f"{first['name']} {first['version']}"]} and sub.failures(),
+                 "members", {"started": started, "unseen": unseen, "failed": sub.failures()})
+
+
+def fetch_fixture(checks, root):
+    """The case fetches and resolves for the host it builds on, as ci/package.py does: a cargo cache that holds
+    only the host's crates, with no network past it, serves its fetch and its locked metadata."""
+    host, run_, seen = "fixture-host", subprocess.run, []
+
+    def host_only(command, *args, **kwargs):
+        name = Path(command[0]).name
+        if name == "rustc":
+            return subprocess.CompletedProcess(command, 0, f"rustc 1.96.0\nhost: {host}\nrelease: 1.96.0\n", "")
+        if name != "cargo":
+            return run_(command, *args, **kwargs)
+        seen.append(command[1:])
+        flag = {"fetch": "--target", "metadata": "--filter-platform"}.get(command[1])
+        ok = flag in command and command[command.index(flag) + 1:][:1] == [host]
+        return subprocess.CompletedProcess(command, 0 if ok else 101, "{}" if ok else "",
+                                           "" if ok else "error: windows-sys v0.61.2 is not in the cargo cache, "
+                                                         "and the network is off")
+    error = None
+    with mock.patch.object(subprocess, "run", host_only):
+        try:
+            cargo = Cargo(root, [])
+            cargo.fetch()
+            cargo.graph()
+        except RuntimeError as raised:
+            error = raised
+    checks.check("the case's fetch and locked metadata are for the host it builds: a cache with only the host's "
+                 "crates and no network serves them", error is None, "members",
+                 {"error": str(error)[:600], "commands": seen})
+
+
 def lock_section(checks, root):
     """Before anything is fetched: every registry crate the root lock and each member's own lock name comes
     from an immutable baseline, at its source, name, version and checksum, and each member's lock agrees
-    with the root's on the crates it uses."""
+    with the root's on the crates it uses. Returns whether all of that holds, and the lock's receipt."""
+    start = len(checks.rows)
     baseline = registry_baseline(root)
     checks.equal("each baseline lock has the SHA-256 this card found at 80c5a9e: the signed Release locks, the five "
                  "plugins' own locks, contracts.lock, and tools/yuki-setup's lock before this card",
@@ -780,7 +913,9 @@ def lock_section(checks, root):
             differ[member] = moved
     checks.equal("each member's own lock and the root lock agree on every registry crate the member uses",
                  differ, {}, "members")
-    return lock, baseline, unseen, differ
+    receipt = {"packages": len(lock["package"]), "baselines": baseline["locks"], "baseline_crates": len(baseline["crates"]),
+               "unseen": unseen, "member_locks_differ": differ}
+    return all(row["passed"] for row in checks.rows[start:]), receipt
 
 
 def test_run(stdout, exit_code):
@@ -965,83 +1100,110 @@ def write(output, name, value, places):
     (output / name).write_bytes((text + "\n").encode())
 
 
+def scannable(folder):
+    """Each crate manifest and target directory under folder, by its path there: what the repository scans count."""
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*")
+                  if p.name == "Cargo.toml" or (p.name == "target" and p.is_dir()))
+
+
+def fixtures(checks, root, work, slot):
+    """Every fixture that shows a check going red on the fault it guards against, each writing under work."""
+    private_target_fixture(checks, work)
+    slot_fixture(checks, root, work)
+    with checks.judged("the core tools carried where git cannot run"):
+        carried_fixture(checks, root, work, slot)
+    with checks.judged("a build copy where cargo cannot take it alone"):
+        staging_fixture(checks, root, work)
+    with checks.judged("the root lock's provenance", "members"):
+        provenance_fixture(checks, root)
+    with checks.judged("a root lock whose provenance fails", "members"):
+        gate_fixture(checks, root)
+    with checks.judged("the case's fetch on a cache with only the host's crates", "members"):
+        fetch_fixture(checks, root)
+    with checks.judged("the gateway members' checks", "gateway-identity"):
+        gateway_fixture(checks, root)
+    with checks.judged("the published gateway set", "gateway-identity"):
+        gateway_set_fixture(checks, root, work)
+    with checks.judged("the gateway receipt's check", "gateway-identity"):
+        receipt_fixture(checks, root)
+    with checks.judged("the members' test summary", "members"):
+        tests_fixture(checks)
+
+
+def workspace_section(checks, root, cargo, report):
+    """The root lock's provenance, settled before the first fetch, then all that cargo answers for the workspace.
+    report gets the members' receipt ("members"), the graph's ("graph"), the crates left out ("excluded") and
+    the members' test summary ("tests")."""
+    members_report, outside = report["members"], []
+    with checks.judged("the root lock", "members"):
+        _, members_report["lock"] = lock_section(checks, root)
+    with checks.judged("the members' private targets", "private-target"):
+        checks.equal("no member holds a private target directory, at any depth", private_targets(root, MEMBERS),
+                     [], "private-target")
+    own_views(checks, root, cargo)
+    with checks.judged("the root manifest", "members"):
+        manifest, outside = manifest_section(checks, root)
+        report["excluded"] = outside
+        members_report["excluded"] = [{"path": c, "reason": left_reason(c)} for c in outside]
+        members_report["profiles"] = manifest.get("profile")
+    with checks.judged("crates left out of the workspace", "members"):
+        outside_views(checks, root, cargo, outside)
+    meta = None
+    with checks.judged("the workspace graph", "members"):
+        meta, packages, shared = graph_section(checks, root, cargo, outside)
+        members_report["members"] = [{"path": m, "package": n, "sdk": shared.get(m)} for m, n in MEMBERS.items()]
+        members_report["shared_libraries"] = sorted({(e["version"], e.get("path")) for e in shared.values()})
+    alone_section(checks, root, cargo)
+    if meta is not None:
+        with checks.judged("the workspace build", "gateway-identity"):
+            artifacts, programs, tests, units = build_section(checks, root, cargo, packages)
+            gateway_member_section(checks, root, programs, tests)
+            report["tests"] = summary = member_tests(tests)
+            members_report["tests"] = {m: {"ran": summary["ran"].get(m, 0), "passed": len(t["passed"]),
+                                           "failed": t["failed"], "results": t["results"]}
+                                       for m, t in tests.items()}
+            members_report["tests_ran_none"] = summary["ran_none"]
+            report["graph"] = {"card": CARD, "units_this_run": units,
+                               **graph_bytes(meta, packages, artifacts, root, shared)}
+    else:
+        checks.check("the workspace builds and its members' tests run in the shared target", False,
+                     "gateway-identity", "the workspace graph could not be read")
+    with checks.judged("the members' private targets after the build", "private-target"):
+        checks.equal("after the build, no member holds a private target directory", private_targets(root, MEMBERS),
+                     [], "private-target")
+
+
 def run(root, output):
     checks = Checks()
     transcript = []
     cargo = Cargo(root, transcript)
-    work = output / "work"
     sys.path[:0] = [str(root / "ci/v4"), str(root / "ci")]
     import phase0
-    members_report = {"card": CARD, "members": [], "excluded": [], "shared_libraries": [], "lock": None}
+    report = {"members": {"card": CARD, "members": [], "excluded": [], "shared_libraries": [], "lock": None},
+              "graph": {"card": CARD, "status": "not measured: the workspace graph could not be read"},
+              "excluded": [], "tests": {}}
     parity = {"card": CARD}
-    graph = {"card": CARD, "status": "not measured: the workspace graph could not be read"}
-    slot, outside, gateways, summary = None, [], {}, {}
+    slot, gateways = None, {}
     try:
         slot = held_slot(root)  # before anything else runs, cargo above all
-        private_target_fixture(checks, work)
-        slot_fixture(checks, root, work)
-        with checks.judged("a build copy inside another workspace"):
-            staging_fixture(checks, root, work)
-        with checks.judged("the root lock's provenance", "members"):
-            provenance_fixture(checks, root)
-        with checks.judged("the gateway members' checks", "gateway-identity"):
-            gateway_fixture(checks, root)
-        with checks.judged("the members' test summary", "members"):
-            tests_fixture(checks)
+        fixtures(checks, root, output / "work", slot)
         with checks.judged("the published packages' pins", "published-sha"):
             parity["releases"] = published_section(checks, root, phase0)
         with checks.judged("the published gateway packages' identity", "gateway-identity"):
             parity["gateways"] = gateways = gateway_release_section(checks, root)
         with checks.judged("the gateway receipt", "gateway-identity"):
-            checks.equal("the gateway receipt lists every published gateway package, with the card's count and the "
-                         "ruling beside it", (len(gateways["found"]), gateways["card_count"]),
-                         (CARD_COUNT["published"], CARD_COUNT), "gateway-identity")
-        # The root lock's provenance is settled before the first fetch.
-        with checks.judged("the root lock", "members"):
-            lock, baseline, unseen, differ = lock_section(checks, root)
-            members_report["lock"] = {"packages": len(lock["package"]), "baselines": baseline["locks"],
-                                      "baseline_crates": len(baseline["crates"]), "unseen": unseen,
-                                      "member_locks_differ": differ}
-        with checks.judged("the members' private targets", "private-target"):
-            checks.equal("no member holds a private target directory, at any depth", private_targets(root, MEMBERS),
-                         [], "private-target")
-        own_views(checks, root, cargo)
-        with checks.judged("the root manifest", "members"):
-            manifest, outside = manifest_section(checks, root)
-            members_report["excluded"] = [{"path": c, "reason": left_reason(c)} for c in outside]
-            members_report["profiles"] = manifest.get("profile")
-        with checks.judged("crates left out of the workspace", "members"):
-            outside_views(checks, root, cargo, outside)
-        meta = None
-        with checks.judged("the workspace graph", "members"):
-            meta, packages, shared = graph_section(checks, root, cargo, outside)
-            members_report["members"] = [{"path": m, "package": n, "sdk": shared.get(m)} for m, n in MEMBERS.items()]
-            members_report["shared_libraries"] = sorted({(e["version"], e.get("path")) for e in shared.values()})
-        alone_section(checks, root, cargo)
-        if meta is not None:
-            with checks.judged("the workspace build", "gateway-identity"):
-                artifacts, programs, tests, units = build_section(checks, root, cargo, packages)
-                gateway_member_section(checks, root, programs, tests)
-                summary = member_tests(tests)
-                members_report["tests"] = {m: {"ran": summary["ran"].get(m, 0), "passed": len(t["passed"]),
-                                               "failed": t["failed"], "results": t["results"]}
-                                           for m, t in tests.items()}
-                members_report["tests_ran_none"] = summary["ran_none"]
-                graph = {"card": CARD, "units_this_run": units, **graph_bytes(meta, packages, artifacts, root, shared)}
-        else:
-            checks.check("the workspace builds and its members' tests run in the shared target", False,
-                         "gateway-identity", "the workspace graph could not be read")
-        with checks.judged("the members' private targets after the build", "private-target"):
-            checks.equal("after the build, no member holds a private target directory", private_targets(root, MEMBERS),
-                         [], "private-target")
+            gateway_receipt(checks, gateways)
+        checks.equal("nothing this run wrote under --out is a crate or a target directory, so the repository scans "
+                     "find the same whether --out is inside the repository or outside it", scannable(output), [])
+        workspace_section(checks, root, cargo, report)
     finally:
         places = sorted({(str(p), name) for name, p in [
             ("{output}", output), ("{output}", output.resolve()), ("{repo}", root), ("{repo}", root.resolve()),
             *(("{" + key + "}", Path(os.environ[key])) for key in ("CARGO_TARGET_DIR", "CARGO_HOME", "TMPDIR")
               if os.environ.get(key)), ("{home}", Path.home())]}, key=lambda pair: -len(pair[0]))
-        members_report["build_slot"] = slot
-        write(output, "workspace-members.json", members_report, places)
-        write(output, "dependency-graph-bytes.json", graph, places)
+        report["members"]["build_slot"] = slot
+        write(output, "workspace-members.json", report["members"], places)
+        write(output, "dependency-graph-bytes.json", report["graph"], places)
         write(output, "published-plugin-parity.json", parity, places)
         write(output, "cargo-transcript.json", transcript, places)
         write(output, "assertions.json", checks.rows, places)
@@ -1051,9 +1213,10 @@ def run(root, output):
     failed = checks.failures()
     if failed:
         raise AssertionError(f"{len(failed)} of {len(checks.rows)} checks failed: " + "; ".join(failed))
+    summary = report["tests"]
     return "workspace-receipt.json", {
         "status": "PASS", "card": CARD, "checks": len(checks.rows), "build_slot": slot, "members": list(MEMBERS),
-        "excluded": outside,
+        "excluded": report["excluded"],
         "tests": {"ran": summary.get("ran"), "ran_none": summary.get("ran_none"),
                   "note": "a member that ran no Rust test only shows its test harnesses build and start"},
         "gateways": {"checked": gateways.get("found"), "card_count": gateways.get("card_count")}}
