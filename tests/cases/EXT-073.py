@@ -1137,6 +1137,74 @@ def toolchain_fixture(checks, ctx, base):
     return {"outcome": [state, str(why)[:600]], "calls": calls}
 
 
+# A case of the lease fixture's: its evidence and its failure name its output folder, and the lease itself.
+LEASE_CASE = '''"""The lease fixture's case: what it writes names its output folder, which the run's lease token names."""
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci/v4"))
+from case_kit import write  # noqa: E402
+
+
+def run(root, output):
+    lease = os.environ["YUKI_V4_LEASE"]
+    write(output, "paths.json", {"output": str(output), "lease": lease}, [])
+    if os.environ.get("LEASE_FIXTURE_FAIL"):
+        raise RuntimeError(f"stopped in {output} holding {lease}")
+    return "report.json", {"status": "PASS", "output": str(output), "lease": lease}
+'''
+
+
+def lease_fixture(checks, ctx, base):
+    """The K16 lease token is the slot's credential: no stage child gets it, and no evidence carries it. A nested
+    ci/check.py, with a synthetic token that also names its output folder as hjw's runs/<token> does, passing and
+    failing, leaves the token in none of its files and none of its output lines."""
+    def child():
+        place = ctx.place("lease")
+        try:
+            done = place.run([sys.executable, "-I", "-c", "import os; print('YUKI_V4_LEASE' in os.environ)"],
+                             place.work)
+            return done["stdout"].strip()
+        finally:
+            place.reclaim()
+    seen, error = attempt(child)
+    checks.check("a stage's children do not get the K16 lease: YUKI_V4_LEASE, which this run holds, is stripped from "
+                 "their environment", "YUKI_V4_LEASE" in ctx.env and seen == "False", "escape",
+                 detail={"run_holds_a_lease": "YUKI_V4_LEASE" in ctx.env, "child_sees_it": seen, "error": error})
+
+    def nested():
+        copy = base / "root"
+        for relative in ("ci/check.py", "ci/v4/case_kit.py"):
+            (copy / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ctx.root / relative, copy / relative)
+        (copy / "tests/cases").mkdir(parents=True)
+        (copy / "tests/cases/LEASE-FIXTURE.py").write_text(LEASE_CASE, encoding="utf-8")
+        marker = uuid.uuid4().hex  # synthetic, shaped as a lease token; never this run's own
+        found = {}
+        for mode in ("passing", "failing"):
+            out = base / "runs" / marker / mode / "out"
+            env = {k: v for k, v in ctx.env.items() if k != "YUKI_V4_LEASE"}
+            env.update(YUKI_V4_LEASE=marker, **({"LEASE_FIXTURE_FAIL": "1"} if mode == "failing" else {}))
+            done = subprocess.run([sys.executable, "-I", str(copy / "ci/check.py"), "LEASE-FIXTURE", "--out", str(out)],
+                                  cwd=copy, env=env, capture_output=True, text=True, timeout=120)
+            files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
+            found[mode] = {"exit_code": done.returncode, "files": files,
+                           "token_in": [f for f in files if marker.encode() in (out / f).read_bytes()] +
+                                       [stream for stream, text in (("stdout", done.stdout), ("stderr", done.stderr))
+                                        if marker in text]}
+        return found
+    found, error = attempt(nested)
+    found = found or {}
+    checks.check("a ci/check.py run whose output folder and environment hold its K16 lease token, passing or failing, "
+                 "leaves the token in no file of its evidence and no line it prints: the manifest's command, the "
+                 "report, failure.txt and what case_kit writes name a public run ID instead",
+                 set(found) == {"passing", "failing"} and all(
+                     f["token_in"] == [] and "manifest.json" in f["files"] for f in found.values()) and
+                 "failure.txt" in found["failing"]["files"], "escape", detail=found or error)
+    return found or error
+
+
 def calibration_fixture(checks, ctx):
     """Calibration inputs that claim a measurement they do not hold are refused."""
     def compute():
@@ -1177,6 +1245,7 @@ def fixtures(checks, ctx):
                 "package": package_fixture(checks, ctx, base / "package"),
                 "formal_env": formal_env_fixture(checks, ctx, base / "formal-env"),
                 "toolchain": toolchain_fixture(checks, ctx, base / "toolchain"),
+                "lease": lease_fixture(checks, ctx, base / "lease"),
                 "calibration": calibration_fixture(checks, ctx)}
     started, error = attempt(lambda: ctx.place("fixtures", scope=(TEMPLATE, FRONTEND, CONNECTOR)))
     if error:  # no place to run them in: each fixture's checks still run, in a folder of their own, and fail
@@ -1387,6 +1456,11 @@ def run(root, output):
         for name in EVIDENCE:
             write(output, name, ctx.evidence[name], places)
         write(output, "k16-stages.json", {"card": CARD, "slot": slot, "stages": ctx.stages}, places)
+        token = env.get("YUKI_V4_LEASE")
+        holding = sorted(p.relative_to(output).as_posix() for p in output.rglob("*")
+                         if token and p.is_file() and token.encode() in p.read_bytes())
+        checks.check("no file this run wrote, evidence or package, carries its K16 lease token", bool(token) and
+                     holding == [], "escape", detail={"run_holds_a_lease": bool(token), "files_holding_it": holding})
         write(output, "assertions.json", checks.rows, places)
         write(output, "v4-delta-assertions.json", {
             clause: {"requirement": text, "checks": [r for r in checks.rows if r.get("k00") == clause]}
