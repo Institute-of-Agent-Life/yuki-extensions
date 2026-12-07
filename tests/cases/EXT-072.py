@@ -875,6 +875,17 @@ def tests_fixture(checks):
     summary = member_tests(runs)
     checks.equal("members whose Rust tests ran none are listed apart, and none counts as a member that ran tests",
                  (summary["ran"], summary["ran_none"]), ({}, list(MEMBERS)), "members")
+    # cargo test's own lines: each test's full path is what named_tests looks for, nothing around it.
+    printed = ("\nrunning 3 tests\ntest social::tests::recall_keeps_the_original_bot_and_native_message ... ok\n"
+               "test media::tests::a_panic - should panic ... ok\ntest ingress::tests::other ... FAILED\n\n"
+               "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+    run = test_run(printed, 101)
+    checks.equal("each test cargo prints as passed or failed is read by its full path alone",
+                 (run["passed"], run["failed"], run["results"], named_tests(run, GATEWAY_TESTS["plugin/telegram/v0.1.0"])),
+                 (["media::tests::a_panic", "social::tests::recall_keeps_the_original_bot_and_native_message"],
+                  ["ingress::tests::other"], [printed.splitlines()[-1]],
+                  {"missing": ["social::tests::binds_the_original_reply_only_to_the_first_part"], "failed": []}),
+                 "gateway-identity")
 
 
 def gateway_member_section(checks, root, programs, tests):
