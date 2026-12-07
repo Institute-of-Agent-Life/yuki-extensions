@@ -16,3 +16,5 @@ compat/core-038/* -text
 plugins/media/backend/document_reader.py -text
 
 compat/stable-1.0/** -text
+# The members' signed SDK crates, unpacked: their bytes are the crates'.
+vendor/** -text

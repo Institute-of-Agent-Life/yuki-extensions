@@ -45,28 +45,26 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
             ]
         else:
             target = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="yuki-rust-build-")))
+            build_path = target / "unit"
             if cache_root := env.get("YUKI_RUST_CACHE_ROOT"):
                 cache = cache_plan(root, unit)
                 cache_root = Path(cache_root).resolve()
                 target = cache_root / "target" / ident / cache["digest"]
                 project = stack.enter_context(project_directory(build_root(), ident, cache["digest"]))
                 build_path = project / "unit"
-                shutil.copytree(path, build_path, ignore=shutil.ignore_patterns("target", "._*"))
+            # A copy builds alone, from the unit's own manifest and lock, out of the workspace that holds it.
+            shutil.copytree(path, build_path, ignore=shutil.ignore_patterns("target", "._*"))
             if contract := unit["source"].get("sdk_contract"):
                 contract_path = inside(root, contract)
                 sdk = json.loads(contract_path.read_bytes())
                 crate = contract_path.parent / f"yuki-plugin-sdk-{sdk['sdk']['rust']}.crate"
                 if sha256(crate) != sdk["rust_crate_sha256"]:
                     raise ValueError("plugin SDK crate digest mismatch")
-                if build_path == path:
-                    build_path = target / "unit"
-                    shutil.copytree(path, build_path, ignore=shutil.ignore_patterns("target","._*"))
                 vendor_sdk(crate, build_path, build_path / "Cargo.lock")
             commands = [["rustc", "--version", "--verbose"],
                         ["cargo", "--version"],
+                        ["cargo", "test", "--locked", "--offline", "--target-dir", str(target)],
                         ["cargo", "build", "--locked", "--release", "--target-dir", str(target)]]
-            if build_path != path or unit["kind"] == "tool":
-                commands.insert(-1, ["cargo", "test", "--locked", "--offline", "--target-dir", str(target)])
         transcripts = []
         for command in commands:
             command_env = env

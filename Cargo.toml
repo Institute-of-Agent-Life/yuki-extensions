@@ -1,0 +1,57 @@
+# The five retained Rust plugins and yuki-setup build here as one workspace: one lock, these profiles and
+# one target. Each unit keeps its own manifest and lock, from which ci/package.py builds it alone, out of
+# this workspace; a published plugin builds only from a staged copy of its release profile.
+[workspace]
+resolver = "3"
+members = [
+    "plugins/telegram",
+    "plugins/feishu",
+    "plugins/web-fetch",
+    "plugins/participation",
+    "plugins/memory-maintenance",
+    "tools/yuki-setup",
+]
+# Every other crate here builds alone from its own folder: the plugins leaving the production build graph,
+# the SDK example, release profiles, test peers, the members' signed SDK crates (path dependencies, not
+# members) and the scratch folders where checks and CI copy a unit to build it.
+exclude = [
+    ".ci-transfer",
+    "artifacts",
+    "dist",
+    "examples/scoped-session",
+    "plugins/character",
+    "plugins/client",
+    "plugins/codemode",
+    "plugins/env",
+    "plugins/local-agent",
+    "plugins/media",
+    "plugins/subscription-monitor",
+    "plugins/trace",
+    "releases",
+    "tests/peers",
+    "vendor",
+]
+
+# Taskbook v4.1 K16 5.4: development and test builds keep no debuginfo and no incremental state.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+# Checks, test harnesses and plugin binaries build under ci; release only for packaging.
+[profile.ci]
+inherits = "dev"
+debug = 0
+incremental = false
+
+[profile.release]
+strip = "symbols"
+debug = 0
+incremental = false
+lto = "thin"
+opt-level = "s"
+codegen-units = 1
+panic = "unwind"

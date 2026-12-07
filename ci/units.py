@@ -61,6 +61,17 @@ def load_catalog(root: Path) -> dict[str, dict]:
     return units
 
 
+# A member of the extensions workspace names its signed SDK crate, unpacked under the root's vendor/, by path.
+# Its package takes the SDK by version alone, as cargo package would: a unit is checked and built that way.
+SDK_BY_PATH = re.compile(
+    r'^(yuki-plugin-sdk = )\{ version = "=([^"]+)", path = "\.\./\.\./vendor/yuki-plugin-sdk-\2" \}$', re.MULTILINE)
+
+
+def packaged(manifest: str) -> str:
+    """A unit's Cargo.toml as its package builds: the SDK by version, without the workspace's path."""
+    return SDK_BY_PATH.sub(r'\1"=\2"', manifest)
+
+
 def _dependency_values(value):
     if isinstance(value, dict):
         for key, item in value.items():
@@ -134,7 +145,8 @@ def validate_unit(root: Path, unit: dict) -> list[str]:
             if not re.fullmatch(r"[a-z0-9./_-]+@sha256:[0-9a-f]{64}", base["ref"]) or base["ref"] not in recipe:
                 raise BoundaryError("OCI base image must use its locked digest")
     for file in [config, lock]:
-        parsed = tomllib.loads(file.read_text(encoding="utf-8"))
+        text = file.read_text(encoding="utf-8")
+        parsed = tomllib.loads(packaged(text) if file == config and not python and not oci else text)
         _validate_git_records(parsed)
         for kind, value in _dependency_values(parsed):
             normal = value.replace("\\", "/").lower()

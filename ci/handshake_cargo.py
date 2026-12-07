@@ -10,6 +10,8 @@ import tempfile
 import tomllib
 from urllib.request import urlopen
 
+from units import packaged
+
 
 def registry_crate(package):
     if (not re.fullmatch(r"[A-Za-z0-9_-]+", package["name"])
@@ -67,6 +69,10 @@ def unpack_crate(data, directory, name):
 
 
 def vendor_sdk(sdk, project, dependency_lock=None):
+    manifest = project / "Cargo.toml"
+    text = manifest.read_text(encoding="utf-8")
+    if packaged(text) != text:
+        manifest.write_text(packaged(text), encoding="utf-8")
     directory = (project / "vendor").resolve()
     directory.mkdir()
     sdk_root = unpack_crate(sdk.read_bytes(), directory, sdk.stem)
