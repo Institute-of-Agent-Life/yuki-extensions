@@ -1189,6 +1189,32 @@ def packaging_fixture(checks, ctx, base):
                  isinstance(failed, dict) and failed["outcome"][0] == "refused" and
                  failed["written"].get("build-failure.json") == {"token": False, "public_id": True},
                  "escape", detail=found)
+
+    def unslotted(label, lease):
+        # ci/package.py run by hand: no lease, or a token shaped as one that holds no slot. Every build command is
+        # recorded and stopped; the refusal must come first.
+        repo = fixture_repo(base / label / "repo")
+        (repo / "plugins/alpha/uv.lock").write_text("version = 1\n", encoding="utf-8")
+        env = {k: v for k, v in ctx.env.items() if k != "YUKI_V4_LEASE"}
+        env.update({"YUKI_V4_LEASE": lease} if lease else {})
+        seen = []
+        proxy = recorder(subprocess, seen)
+        with mock.patch.object(package, "subprocess", proxy), mock.patch.object(lr, "subprocess", proxy), \
+                mock.patch.dict(os.environ, env, clear=True):
+            try:
+                state, why = refusal(lr, lambda: package.build(repo, "alpha", base / label / "out"))
+                outcome = [state, str(why)[:600] if state == "refused" else "built"]
+            except Stop as stop:
+                outcome = ["stopped at its first build command", str(stop)]
+        return {"outcome": outcome, "commands": [c["command"] for c in seen]}
+    for label, lease in (("no lease", None), ("a token that holds no slot", uuid.uuid4().hex)):
+        found[label], error = attempt(lambda: unslotted(label.replace(" ", "-"), lease))
+        found[label] = found[label] or error
+    checks.check("ci/package.py, run with no K16 lease or with a token that holds no build slot, is refused for want "
+                 "of the slot before its first build command",
+                 all(isinstance(found[k], dict) and found[k]["outcome"][0] == "refused" and
+                     "slot" in found[k]["outcome"][1] and found[k]["commands"] == []
+                     for k in ("no lease", "a token that holds no slot")), "escape", detail=found)
     return found
 
 
