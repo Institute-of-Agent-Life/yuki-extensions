@@ -1143,6 +1143,55 @@ def package_fixture(checks, ctx, base):
     return outcome or error
 
 
+def packaging_fixture(checks, ctx, base):
+    """ci/package.py's own writing: the unit and the output folder lie under runs/<the run's own lease token>, as a
+    checkout and its output do on hjw, so the commands of a Python build name the token in their argv and their
+    working folder. What ci/package.py writes, the success manifest or the build failure, names the run's public ID
+    instead. The wheel build is a stand-in that runs one command as one of the build's children and writes a wheel
+    and an sdist, so nothing builds."""
+    import package
+    lr = ctx.lr
+    token = ctx.env["YUKI_V4_LEASE"]
+    public_id = "lease-" + sha(token.encode())[:12]
+
+    def wheel(fails=False):
+        def build(unit, out, place, lock, build_python=None):
+            code = "import sys; sys.exit(3)" if fails else "pass"
+            place.run([sys.executable, "-I", "-c", code, str(out)], unit)
+            for name in ("fixture_alpha-0.0.1-py3-none-any.whl", "fixture_alpha-0.0.1.tar.gz"):
+                (Path(out) / name).write_bytes(b"stand-in")
+            return {"wheel": Path(out) / "fixture_alpha-0.0.1-py3-none-any.whl",
+                    "sdist": Path(out) / "fixture_alpha-0.0.1.tar.gz"}
+        return build
+
+    def build(label, stand_in):
+        top = base / "runs" / token / label
+        repo = fixture_repo(top / "repo")
+        (repo / "plugins/alpha/uv.lock").write_text("version = 1\n", encoding="utf-8")
+        out = top / "out"
+        with mock.patch.object(lr, "python_wheel", stand_in):
+            state, why = refusal(lr, lambda: package.build(repo, "alpha", out))
+        written = {name: (out / name).read_text(encoding="utf-8") for name in
+                   ("package-manifest.json", "build-failure.json") if (out / name).is_file()}
+        return {"outcome": state if state == "accepted" else [state, str(why)[:600]],
+                "written": {name: {"token": token in text, "public_id": public_id in text}
+                            for name, text in written.items()}}
+    found = {}
+    for label, stand_in in (("built", wheel()), ("failed", wheel(fails=True))):
+        found[label], error = attempt(lambda: build(label, stand_in))
+        found[label] = found[label] or error
+    built, failed = found["built"], found["failed"]
+    checks.check("ci/package.py's success manifest and its build failure, for a unit and an output folder under "
+                 "runs/<lease token> as on hjw, name the run's public ID where their commands name the token, in an "
+                 "argument and in the working folder, and never the token",
+                 isinstance(built, dict) and built["outcome"] == "accepted" and
+                 built["written"].get("package-manifest.json") == {"token": False, "public_id": True} and
+                 isinstance(failed, dict) and failed["outcome"][0] == "refused" and
+                 failed["written"].get("build-failure.json") == {"token": False, "public_id": True},
+                 "escape", detail=found)
+    return found
+
+
 class Stop(Exception):
     """A recorded command, stopped before it runs."""
 
@@ -1308,6 +1357,9 @@ from case_kit import write  # noqa: E402
 def run(root, output):
     lease = os.environ["YUKI_V4_LEASE"]
     write(output, "paths.json", {"output": str(output), "lease": lease}, [])
+    if os.environ.get("LEASE_FIXTURE_RAW"):  # a tool's own log, written as it is, under a name of the token's
+        (output / "logs" / lease).mkdir(parents=True)
+        (output / "logs" / lease / "tool.log").write_text(f"cwd {output}, lease {lease}\\n", encoding="utf-8")
     if os.environ.get("LEASE_FIXTURE_FAIL"):
         raise RuntimeError(f"stopped in {output} holding {lease}")
     return "report.json", {"status": "PASS", "output": str(output), "lease": lease}
@@ -1338,6 +1390,8 @@ def lease_fixture(checks, ctx, base):
                  "escape", detail={"run_holds_a_lease": "YUKI_V4_LEASE" in ctx.env, "child_sees": seen,
                                    "error": error})
 
+    marker = uuid.uuid4().hex  # synthetic, shaped as a lease token; never this run's own
+
     def nested():
         copy = base / "root"
         for relative in ("ci/check.py", "ci/v4/case_kit.py"):
@@ -1345,28 +1399,40 @@ def lease_fixture(checks, ctx, base):
             shutil.copy2(ctx.root / relative, copy / relative)
         (copy / "tests/cases").mkdir(parents=True)
         (copy / "tests/cases/LEASE-FIXTURE.py").write_text(LEASE_CASE, encoding="utf-8")
-        marker = uuid.uuid4().hex  # synthetic, shaped as a lease token; never this run's own
         found = {}
-        for mode in ("passing", "failing"):
-            out = base / "runs" / marker / mode / "out"
+        for mode, flag in (("passing", {}), ("failing", {"LEASE_FIXTURE_FAIL": "1"}),
+                           ("a tool's raw log", {"LEASE_FIXTURE_RAW": "1"})):
+            out = base / "runs" / marker / mode.replace(" ", "-").replace("'", "") / "out"
             env = {k: v for k, v in ctx.env.items() if k != "YUKI_V4_LEASE"}
-            env.update(YUKI_V4_LEASE=marker, **({"LEASE_FIXTURE_FAIL": "1"} if mode == "failing" else {}))
+            env.update(YUKI_V4_LEASE=marker, **flag)
             done = subprocess.run([sys.executable, "-I", str(copy / "ci/check.py"), "LEASE-FIXTURE", "--out", str(out)],
                                   cwd=copy, env=env, capture_output=True, text=True, timeout=120)
             files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
-            found[mode] = {"exit_code": done.returncode, "files": files,
-                           "token_in": [f for f in files if marker.encode() in (out / f).read_bytes()] +
+            manifest = json.loads((out / "manifest.json").read_text()) if (out / "manifest.json").is_file() else {}
+            found[mode] = {"exit_code": done.returncode, "status": manifest.get("status"), "files": files,
+                           "token_in": [f for f in files if marker in f or marker.encode() in (out / f).read_bytes()] +
                                        [stream for stream, text in (("stdout", done.stdout), ("stderr", done.stderr))
-                                        if marker in text]}
+                                        if marker in text],
+                           "failure": (out / "failure.txt").read_text()[-600:] if (out / "failure.txt").is_file()
+                           else None}
         return found
     found, error = attempt(nested)
     found = found or {}
     checks.check("a ci/check.py run whose output folder and environment hold its K16 lease token, passing or failing, "
                  "leaves the token in no file of its evidence and no line it prints: the manifest's command, the "
                  "report, failure.txt and what case_kit writes name a public run ID instead",
-                 set(found) == {"passing", "failing"} and all(
-                     f["token_in"] == [] and "manifest.json" in f["files"] for f in found.values()) and
+                 {"passing", "failing"} <= set(found) and all(
+                     found[m]["token_in"] == [] and "manifest.json" in found[m]["files"]
+                     for m in ("passing", "failing")) and
                  "failure.txt" in found["failing"]["files"], "escape", detail=found or error)
+    raw = found.get("a tool's raw log", {})
+    public_id = "lease-" + sha(marker.encode())[:12]
+    checks.check("a file of the run's evidence that holds the lease token as a tool wrote it, in its bytes and in its "
+                 "folder's name, is rewritten with the public run ID before anything is bundled, and the run fails "
+                 "naming it: no raw file holding the token stays in the output hjw sends back",
+                 bool(raw) and raw["token_in"] == [] and raw["exit_code"] != 0 and raw["status"] == "FAIL" and
+                 f"logs/{public_id}/tool.log" in raw["files"] and f"logs/{public_id}/tool.log" in
+                 (raw["failure"] or ""), "escape", detail=found or error)
     return found or error
 
 
@@ -1478,6 +1544,7 @@ def fixtures(checks, ctx):
                 "processes": process_fixture(checks, ctx, base / "processes"),
                 "package": package_fixture(checks, ctx, base / "package"),
                 "formal_env": formal_env_fixture(checks, ctx, base / "formal-env"),
+                "packaging": packaging_fixture(checks, ctx, base / "packaging"),
                 "toolchain": toolchain_fixture(checks, ctx, base / "toolchain"),
                 "lease": lease_fixture(checks, ctx, base / "lease"),
                 "snapshot": snapshot_fixture(checks, ctx, base / "snapshot"),
