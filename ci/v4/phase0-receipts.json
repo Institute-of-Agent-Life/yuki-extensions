@@ -114,6 +114,11 @@
                 "file": "{operator}/core-061/green-r6-02/cold-warm-footprint.json",
                 "path": "/passes/cold/peak_observed"
               },
+              "post_stage": {
+                "value": 2606370816,
+                "file": "{operator}/core-061/green-r6-02/cold-warm-footprint.json",
+                "path": "/passes/cold/stages/5/post_stage"
+              },
               "post_cleanup": {
                 "value": 2606370816,
                 "file": "{operator}/core-061/green-r6-02/cold-warm-footprint.json",
@@ -170,6 +175,11 @@
                 "value": 2609180672,
                 "file": "{operator}/core-061/green-r6-02/cold-warm-footprint.json",
                 "path": "/passes/warm/peak_observed"
+              },
+              "post_stage": {
+                "value": 2606370816,
+                "file": "{operator}/core-061/green-r6-02/cold-warm-footprint.json",
+                "path": "/passes/warm/stages/5/post_stage"
               },
               "post_cleanup": {
                 "value": 2606370816,
@@ -338,6 +348,11 @@
                 "file": "{operator}/core-061/hjw-r6-linux/cold-warm-footprint.json",
                 "path": "/passes/cold/peak_observed"
               },
+              "post_stage": {
+                "value": 2089615360,
+                "file": "{operator}/core-061/hjw-r6-linux/cold-warm-footprint.json",
+                "path": "/passes/cold/stages/5/post_stage"
+              },
               "post_cleanup": {
                 "value": 2089615360,
                 "file": "{operator}/core-061/hjw-r6-linux/cold-warm-footprint.json",
@@ -394,6 +409,11 @@
                 "value": 2110164992,
                 "file": "{operator}/core-061/hjw-r6-linux/cold-warm-footprint.json",
                 "path": "/passes/warm/peak_observed"
+              },
+              "post_stage": {
+                "value": 2089644032,
+                "file": "{operator}/core-061/hjw-r6-linux/cold-warm-footprint.json",
+                "path": "/passes/warm/stages/5/post_stage"
               },
               "post_cleanup": {
                 "value": 2089644032,

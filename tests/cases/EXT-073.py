@@ -1689,6 +1689,12 @@ def allowlist_section(checks, ctx):
 
 # The Phase 0 cards whose receipts the proposal joins; with this card's own, the four owners the policy names.
 REQUIRED_CARDS = ("CORE-061", "EXT-072", "DESK-001")
+# Each host the receipts name, by its platform; and each category, by the one card that measures it.
+PLATFORMS = {"mac": ("macos", "arm64"), "hjw-linux": ("linux", "x86_64"), "hjw-windows": ("windows", "x86_64")}
+OWNERS = {"core_target": "CORE-061", "ext_target": "EXT-072", "desktop_build": "DESK-001",
+          "python_build": "EXT-073", "web_build": "EXT-073", "shared_cache_and_temp": "EXT-073"}
+# A stage's four K16 observations, each a reading of its evidence.
+OBSERVED = ("pre_stage", "peak_observed", "post_stage", "post_cleanup")
 HEX40, HEX64 = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{64}")
 # The words a record's own status takes for a stage that passed: K16's, DESK-001's, and devrun's exit code.
 PASS_WORDS = ("pass", "green", 0)
@@ -1752,7 +1758,7 @@ def host_problems(where, host, owns, measured_commit):
             problems.append(f"{at}: no status reading shows the stage passed")
         for word in words:
             problems += reading_problems(f"{at} status", word, files, (str, int))
-        for key in ("pre_stage", "peak_observed", "post_cleanup"):
+        for key in OBSERVED:
             problems += ([f"{at}: measured without {key}"] if key not in stage else
                          reading_problems(f"{at} {key}", stage[key], files))
     categories = host.get("categories") or {}
@@ -1771,9 +1777,11 @@ def host_problems(where, host, owns, measured_commit):
 
 def calibration_problems(receipts, required=REQUIRED_CARDS):
     """Why receipts claim more than they hold: a Phase 0 card left out; a card with no measured commit apart from its
-    merge and PR head; a measured host without evidence digests, a measured source, the policy it ran under, a stage
-    that passed with its numbers, or a reading that can be checked, at a JSON path of a file of its evidence, for
-    each category the card measures there; a pending entry with no reason or marked calibrated."""
+    merge and PR head; a category its card does not own, or a host on another host's platform; a measured host
+    without evidence digests, a measured source, the policy it ran under, a stage that passed with its four
+    observations, or a reading that can be checked, at a JSON path of a file of its evidence, for each category the
+    card measures there; a category both measured and pending on one host; a pending entry with no reason or marked
+    calibrated."""
     cards = receipts.get("cards") or {}
     problems = [f"the receipts leave out {card}: the proposal joins every Phase 0 card's measurement"
                 for card in required if card not in cards]
@@ -1782,11 +1790,25 @@ def calibration_problems(receipts, required=REQUIRED_CARDS):
                      if not HEX40.fullmatch(str(entry.get(key)))]
         if not entry.get("owns"):
             problems.append(f"{card}: names no category it measures")
+        problems += [f"{card}: claims {name}, whose owner is {OWNERS.get(name, 'no card')}"
+                     for name in entry.get("owns") or [] if OWNERS.get(name) != card]
         hosts = entry.get("hosts") or {}
         if not any(h.get("status") == "measured" for h in hosts.values()):
             problems.append(f"{card}: no host measured")
+        pending = {item.get("what") for item in entry.get("pending", [])}
         for name, host in hosts.items():
             where = f"{card} {name}"
+            if name not in PLATFORMS:
+                problems.append(f"{where}: a host the receipts do not know, so no platform to check it against")
+            elif (host.get("os"), host.get("arch")) != PLATFORMS[name]:
+                problems.append(f"{where}: measured on the platform {host.get('os')}-{host.get('arch')}, not the "
+                                f"host's own {'-'.join(PLATFORMS[name])}")
+            for category, state in (host.get("categories") or {}).items():
+                if OWNERS.get(category) != card:
+                    problems.append(f"{where}: {category}, whose owner is {OWNERS.get(category, 'no card')}, "
+                                    f"not {card}")
+                if state.get("status") == "measured" and f"{category} on {name}" in pending:
+                    problems.append(f"{where}: {category} both measured and pending")
             if host.get("status") == "measured":
                 problems += host_problems(where, host, entry.get("owns") or [], entry.get("measured_commit"))
             elif host.get("status") in ("pending", "dropped"):
