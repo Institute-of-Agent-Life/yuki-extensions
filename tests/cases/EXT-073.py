@@ -1,0 +1,888 @@
+"""EXT-073 Phase 0: Python and the admin-web static front end share one verification and packaging path, every
+cache they use is inside K16, and the four Phase 0 cards' footprints merge into one calibration proposal.
+
+The path is ci/v4/language_runner.py. Python wheels come from a hash-locked build environment; the template's
+worker, on the published Python SDK 1.4, is checked over real stdio against the SDK's own peer: the handshake in
+both directions, every deny fault in both directions, and a restart after either side dies. The admin-web static
+dist is built by a temporary Node toolchain whose dependencies are gone before its stage ends. Each stage runs
+between yuki-core's K16 observations (budget.stage, at the commit ci/v4/core-tools.lock.json pins) in a place of
+its own under the controlled TMPDIR, its environment checked against the policy's controlled roots and the
+platform's default cache places audited before and after it. The fixtures feed the same path what the card says
+it must refuse."""
+
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci/v4"))
+from case_kit import Checks, blob, core, held_slot, write  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+CARD = "EXT-073"
+TEMPLATE = "templates/python-plugin"
+FRONTEND = "plugins/admin-web/frontend"
+CONNECTOR = "connector"
+RELEASE_LOCK = "compat/stable-1.4/source.lock.json"
+SDK_WHEEL = "compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl"
+HANDSHAKE = "compat/stable-1.4/handshake.ndjson"
+RECEIPTS = "ci/v4/phase0-receipts.json"
+# The binding the 1.4 release made its language-neutral transcript, sdk/handshake.ndjson, with.
+FIXTURE_BINDING = {"namespace": "fixture.plugin", "manifest_revision": "fixture-r1", "grants": [], "declarations": []}
+# What the admin-web sources build.
+DIST_FILES = ["index.html", "main.js", "status.js"]
+K00 = {
+    "real-worker": "a missing real Python worker is refused: one the unit's own wheel does not hold, or a stand-in "
+                   "from another package",
+    "sdk-hash": "a wrong SDK hash is refused",
+    "stdio-log": "stdio mixed with logs is refused",
+    "node-server": "a Node program standing in for the Python server turns the case red",
+    "stale-dist": "a static dist older than its source turns the case red",
+    "escape": "node_modules, a venv or a cache outside the controlled roots turns the case red",
+    "leftover": "dependencies left after packaging turn the case red",
+    "soft-guidance": "a soft category over its reference while the host total is within K16 does not FAIL",
+    "desktop-total": "Desktop artifacts in another repository still count in the three-repository total",
+    "download": "an unaccounted Electron or Playwright download turns the case red",
+}
+EVIDENCE = ("polyglot-template-parity.json", "language-locks.json", "cache-root-audit.json",
+            "phase0-calibration.json", "static-dist-cleanup.json", "server-runtime-allowlist.json")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(text):
+    """A JSON value as one canonical line, so two transcripts compare by meaning, not by key order."""
+    return json.dumps(json.loads(text), sort_keys=True, separators=(",", ":"))
+
+
+def refusal(lr, action):
+    """("refused", why) when the path refuses, ("accepted", value) when it does not."""
+    try:
+        return "accepted", action()
+    except lr.Refused as error:
+        return "refused", str(error)
+
+
+def attempt(action):
+    """(value, None), or (None, why) when what a fixture needs cannot be had: its checks still run, and fail."""
+    try:
+        return action(), None
+    except Exception as error:  # the fixture's checks name what could not be had and why
+        return None, f"{type(error).__name__}: {error}"
+
+
+def shown(outcomes):
+    return {name: list(o) if o[0] == "refused" else ["accepted"] for name, o in outcomes.items()}
+
+
+# ---------------------------------------------------------------- locks
+
+
+def locks_section(checks, ctx):
+    lr, root = ctx.lr, ctx.root
+    lock = ctx.lock = lr.load_lock()
+    found = ctx.toolchains = lr.toolchains(lock, ctx.env)
+    checks.check("the toolchains this run finds are the versions the language lock pins: CPython 3.12, uv, and "
+                 "Node with its npm", all(t["version"] == t["locked"] for t in found.values()) and
+                 set(found) == {"python", "uv", "node", "npm"},
+                 detail=found, observed={name: t["version"] for name, t in found.items()})
+    release = json.loads(blob(root, RELEASE_LOCK))
+    sdk = ctx.sdk = lr.sdk_check(root / TEMPLATE, lock)
+    checks.equal("the template's SDK wheel is the plugin-base-v1.4.0 release's python-sdk asset, by SHA-256",
+                 sdk["sha256"], release["assets"]["python-sdk"]["sha256"], "sdk-hash")
+    checks.equal("the template's uv.lock pins that same wheel", sdk["uv_lock_sha256"], sdk["sha256"], "sdk-hash")
+    checks.equal("the language-neutral handshake transcript is the one the 1.4 support bundle lists",
+                 sha(blob(root, HANDSHAKE)), lock["sdk"]["handshake"]["sha256"])
+    closure = lr.build_closure(lock)
+    tooling = json.loads(blob(root, "ci/tooling.lock.json"))["packages"]
+    checks.check("the Python build environment is the hatchling closure ci/tooling.lock.json pins, each package by "
+                 "SHA-256", closure and all(tooling[name]["sha256"] == pin["sha256"] for name, pin in closure.items())
+                 and "hatchling" in closure, detail=closure)
+    npm_lock = json.loads(blob(root, FRONTEND + "/package-lock.json"))
+    packages = {path: entry for path, entry in npm_lock["packages"].items() if path}
+    desktop = json.loads(blob(root, "compat/desktop/source.lock"))["typescript"]
+    checks.check("the static front end's npm lock holds TypeScript alone, at the version and registry integrity "
+                 "Yuki-Desktop's lock pins", list(packages) == ["node_modules/typescript"] and
+                 {k: packages["node_modules/typescript"].get(k) for k in ("version", "integrity")} ==
+                 {"version": desktop["version"], "integrity": desktop["integrity"]}, detail=packages)
+    ctx.evidence["language-locks.json"] = {
+        "card": CARD, "lock": lock, "toolchains": found, "sdk": sdk,
+        "build_closure": closure,
+        "template_lock": {"uv.lock": sha(blob(root, TEMPLATE + "/uv.lock")),
+                          "pyproject.toml": sha(blob(root, TEMPLATE + "/pyproject.toml"))},
+        "connector_lock": {"uv.lock": sha(blob(root, CONNECTOR + "/uv.lock")),
+                           "pyproject.toml": sha(blob(root, CONNECTOR + "/pyproject.toml"))},
+        "frontend_lock": {"package-lock.json": sha(blob(root, FRONTEND + "/package-lock.json")),
+                          "packages": packages}}
+
+
+# ---------------------------------------------------------------- the real stages
+
+
+def python_stage(ctx):
+    """Both Python units' wheels from one locked build environment, the template's worker installed from its wheel and
+    the SDK wheel by hash and checked over stdio, and the connector's wheel installed alone from its own lock."""
+    lr, root = ctx.lr, ctx.root
+
+    def work(place):
+        build = lr.build_env(place.work / "build-env", place.run, ctx.lock)
+        wheels = {unit: lr.python_wheel(root / unit, place.work / "dist" / unit, place.work, place.run, ctx.lock,
+                                        build_python=build) for unit in (CONNECTOR, TEMPLATE)}
+        worker = lr.worker(root / TEMPLATE, wheels[TEMPLATE]["wheel"], place.work / "run-env", place.run, ctx.lock)
+        wire = lr.verify_stdio(worker, place.env, place.work)
+        parity = lr.verify_stdio(worker, place.env, place.work, binding=FIXTURE_BINDING)
+        connector = lr.install_check(root / CONNECTOR, wheels[CONNECTOR]["wheel"], place.work / "connector-env",
+                                     place.run, ctx.lock, ["-m", "yuki_agent_connector", "--version"])
+        packages = ctx.output / "packages"
+        for unit, built in wheels.items():
+            (packages / unit).mkdir(parents=True, exist_ok=True)
+            for kind in ("wheel", "sdist"):
+                shutil.copy2(built[kind], packages / unit / built[kind].name)
+        return {"wheels": {unit: {kind: {"name": built[kind].name, "sha256": sha(built[kind].read_bytes())}
+                                  for kind in ("wheel", "sdist")} for unit, built in wheels.items()},
+                "worker": worker.describe(), "wire": wire, "parity": parity, "connector": connector,
+                "build_env": str(build)}
+    return lr.run_stage(ctx.budget, ctx.policy, ctx.place("python", scope=(TEMPLATE, CONNECTOR)), work, ctx.meter,
+                        category="python_build")
+
+
+def static_stage(ctx):
+    """The admin-web static dist, built by npm from its lock with the pinned Node, stamped with its source, and its
+    node_modules gone before the stage ends."""
+    lr, root = ctx.lr, ctx.root
+
+    def work(place):
+        built = lr.static_dist(root / FRONTEND, place.work / "dist" / "admin-web-frontend", place, ctx.lock)
+        kept = ctx.output / "packages" / "admin-web-frontend" / "dist"
+        shutil.copytree(built["dist"], kept)
+        built["kept"] = str(kept)
+        built["dist"] = str(built["dist"])
+        return built
+    return lr.run_stage(ctx.budget, ctx.policy, ctx.place("static-web", scope=(FRONTEND,)), work, ctx.meter,
+                        category="web_build")
+
+
+def stage_checks(checks, ctx, name, record, value):
+    h = ctx.policy["hard_limit_bytes"]
+    checks.check(f"the {name} stage passes K16: every observation within H, nothing missing, its record valid",
+                 record["status"] == "pass" and not ctx.budget.validate(record, ctx.policy) and
+                 record["peak_observed"] is not None and record["peak_observed"] <= h,
+                 detail={k: record.get(k) for k in ("problems", "peak_observed", "status")},
+                 observed={k: record.get(k) for k in ("pre_stage", "peak_observed", "post_stage", "post_cleanup")})
+    checks.check(f"the {name} stage's place is gone after it, and its build environments with it",
+                 record["place"]["reclaimed"] and not Path(record["place"]["work"]).exists(),
+                 detail=record["place"])
+    checks.equal(f"the {name} stage wrote nothing to a default cache place outside the controlled roots",
+                 record["escapes"], [], "escape")
+    checks.equal(f"the {name} stage left nothing new in the repository's units", record["residue"], [], "escape")
+    checks.check(f"every command of the {name} stage left no process of its group behind",
+                 bool(record["place"]["commands"]) and all(c["group_empty"] for c in record["place"]["commands"]),
+                 detail=[c for c in record["place"]["commands"] if not c["group_empty"]])
+    checks.equal(f"no process the {name} stage started, Node above all, is still running once its work is done",
+                 record["place"]["left_running"], [], "node-server")
+    checks.check(f"the {name} stage's verdict follows H alone; a soft category over its reference is a warning",
+                 record["verdict"]["status"] == "pass", "soft-guidance", detail=record["verdict"],
+                 observed=record["verdict"]["soft"])
+    if value is None:
+        checks.check(f"the {name} stage's work returned its result", False, detail=record.get("problems"))
+
+
+def python_checks(checks, ctx, value):
+    wire = value["wire"]
+    checks.check("the template's worker is CPython 3.12 from the run environment, started by the unit's own console "
+                 "script", wire["executable"]["implementation"] == "cpython" and
+                 wire["executable"]["version"].startswith("3.12.") and wire["executable"]["same_as_run_env"],
+                 "real-worker", detail=wire["executable"], observed=value["worker"])
+    checks.check("the worker and the SDK's own peer each initiate and agree on the same handshake",
+                 wire["normal"]["agreed"] and wire["normal"]["receipt_matches"], detail=wire["normal"])
+    checks.check("every deny fault is answered with its error code in both directions",
+                 all(all(case["code"] == case["expected"] for case in cases.values()) and len(cases) == 6
+                     for cases in wire["deny"].values()) and set(wire["deny"]) == {"worker", "host"},
+                 detail=wire["deny"])
+    restart = wire["restart"]
+    checks.check("a restart in both directions: when either side dies mid-handshake the other exits non-zero with its "
+                 "request pending, and a fresh pair agrees as before",
+                 set(restart) == {"worker_killed", "host_killed"} and
+                 all(r["survivor_exit"] not in (0, None) and r["pending_reported"] and r["fresh_agreement_same"]
+                     for r in restart.values()), detail=restart)
+    reference = blob(ctx.root, HANDSHAKE).decode().splitlines()
+    parity = value["parity"]
+    lines = [canonical(parity["normal"]["worker_request"]), canonical(json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "result": parity["normal"]["agreement"]}))]
+    checks.equal("with the release's fixture binding the template's initialize request and the agreement are the 1.4 "
+                 "release's language-neutral transcript, line for line", lines, [canonical(line) for line in reference])
+    checks.check("the connector's wheel, built by the same path, installs alone from its own lock and starts",
+                 value["connector"]["exit_code"] == 0 and value["connector"]["stdout"].strip().endswith(
+                     json.loads(blob(ctx.root, "catalog/connector.json"))["version"]), detail=value["connector"])
+    ctx.evidence["polyglot-template-parity.json"] = {
+        "card": CARD, "python": {"worker": value["worker"], "executable": wire["executable"],
+                                 "normal": wire["normal"], "deny": wire["deny"], "restart": restart,
+                                 "fixture_binding": FIXTURE_BINDING, "fixture_transcript": lines},
+        "reference": {"path": HANDSHAKE, "sha256": sha(blob(ctx.root, HANDSHAKE)),
+                      "source": ctx.lock["sdk"]["handshake"]["source"]},
+        "rust": {"status": "not_run", "why": "this card builds no Rust; the reference is the transcript the 1.4 "
+                                             "release ships for both SDKs"},
+        "wheels": value["wheels"], "connector": value["connector"]}
+
+
+def static_checks(checks, ctx, value):
+    lr = ctx.lr
+    dist = Path(value["kept"])
+    checks.equal("the admin-web dist holds the built page and scripts, and its stamp", sorted(
+        p.relative_to(dist).as_posix() for p in dist.rglob("*") if p.is_file()), sorted([*DIST_FILES, lr.STAMP]))
+    stamp = lr.verify_dist(dist, ctx.root / FRONTEND, ctx.lock)
+    checks.check("the dist's stamp names the source it was built from, which is the repository's", stamp["sources"] and
+                 all(sha(blob(ctx.root, f"{FRONTEND}/{rel}")) == digest for rel, digest in stamp["sources"].items()),
+                 "stale-dist", detail=stamp)
+    checks.check("node_modules was there to build with, and gone before packaging finished",
+                 value["node_modules_bytes"] > 0 and value["left"] == [], "leftover",
+                 detail={k: value[k] for k in ("node_modules_bytes", "left")})
+    locked = ctx.toolchains
+    checks.equal("the dist's stamp names the Node, npm and TypeScript that built it, at the versions the locks pin",
+                 stamp["toolchain"], {"node": locked["node"]["version"], "npm": locked["npm"]["version"],
+                                      "typescript": "5.9.3"})
+    ctx.evidence["static-dist-cleanup.json"] = {"card": CARD, "built": value, "stamp": stamp}
+
+
+# ---------------------------------------------------------------- fixtures
+
+
+def template_copy(ctx, base, name, edit=None):
+    """A copy of the template with the SDK wheel at the place its uv source names, as in the repository, changed by
+    edit; the unit's folder."""
+    repo = base / name
+    unit = repo / TEMPLATE
+    shutil.copytree(ctx.root / TEMPLATE, unit, ignore=shutil.ignore_patterns("._*", "__pycache__", ".venv"))
+    (repo / SDK_WHEEL).parent.mkdir(parents=True)
+    shutil.copy2(ctx.root / SDK_WHEEL, repo / SDK_WHEEL)
+    if edit:
+        edit(unit, repo)
+    return unit
+
+
+def variant(ctx, place, build, base, name, edit, binding=None):
+    """The template changed by edit, taken through the path the real one takes: its SDK checked, its wheel built,
+    its worker installed by hash and checked over stdio."""
+    lr = ctx.lr
+    unit = template_copy(ctx, base, name, edit)
+
+    def path():
+        lr.sdk_check(unit, ctx.lock)
+        wheel = lr.python_wheel(unit, unit.parent / "dist", unit.parent, place.run, ctx.lock, build_python=build)
+        worker = lr.worker(unit, wheel["wheel"], unit.parent / "run-env", place.run, ctx.lock)
+        return lr.verify_stdio(worker, place.env, unit.parent, binding=binding)
+    return refusal(lr, path)
+
+
+def script(target):
+    """An edit pointing the template's console script at target."""
+    def edit(unit, repo):
+        text = (unit / "pyproject.toml").read_text(encoding="utf-8")
+        old = 'yuki-plugin-template = "yuki_plugin_template.__main__:main"'
+        assert old in text, "the template's console script moved; the fixture must follow it"
+        (unit / "pyproject.toml").write_text(text.replace(old, f'yuki-plugin-template = "{target}"'), encoding="utf-8")
+    return edit
+
+
+def module(name, source, target=None):
+    """An edit adding a module to the template's package and pointing the console script at its main."""
+    def edit(unit, repo):
+        (unit / "src/yuki_plugin_template" / f"{name}.py").write_text(source, encoding="utf-8")
+        script(target or f"yuki_plugin_template.{name}:main")(unit, repo)
+    return edit
+
+
+def remove(relative):
+    def edit(unit, repo):
+        (unit / relative).unlink()
+    return edit
+
+
+def tamper_sdk(unit, repo):
+    wheel = repo / SDK_WHEEL
+    wheel.write_bytes(wheel.read_bytes() + b"\0")
+
+
+def relock_sdk(unit, repo):
+    """uv.lock naming another hash for the SDK wheel than the release pins."""
+    text = (unit / "uv.lock").read_text(encoding="utf-8")
+    pin = json.loads(blob(ROOT, RELEASE_LOCK))["assets"]["python-sdk"]["sha256"]
+    assert pin in text, "the template's uv.lock no longer names the release's SDK hash"
+    (unit / "uv.lock").write_text(text.replace(pin, "0" * 64), encoding="utf-8")
+
+
+# A worker that writes a log line on the frames channel before the handshake, as print() would without the
+# template's redirect.
+LOG_FIRST = ("import os\nfrom yuki_plugin_template.__main__ import main as run\n\n\ndef main():\n"
+             "    os.write(1, b'yuki-plugin-template starting\\n')\n    run()\n")
+JSON_LOG_FIRST = ("import os\nfrom yuki_plugin_template.__main__ import main as run\n\n\ndef main():\n"
+                  "    os.write(1, b'{\"level\": \"info\", \"message\": \"starting\"}\\n')\n    run()\n")
+# A worker that logs on the frames channel once the handshake is over.
+LOG_AFTER = ("import os\nfrom yuki_plugin_template.__main__ import main as run\n\n\ndef main():\n"
+             "    frames = os.dup(1)\n    run()\n    os.write(frames, b'yuki-plugin-template done\\n')\n")
+# The console script handing the process to Node, whose program writes the initialize request the template would.
+NODE = ("import os\nimport sys\n\nREQUEST = {request!r}\n\n\ndef main():\n"
+        "    program = ('process.stdout.write(' + REQUEST + ' + \"\\\\n\");'\n"
+        "               'process.stdin.on(\"data\", () => {{}});'\n"
+        "               'process.stdin.on(\"end\", () => process.exit(0));')\n"
+        "    os.execvp('node', ['node', '-e', program, *sys.argv[1:]])\n")
+
+
+def worker_fixtures(checks, ctx, place, base):
+    def compute():
+        lr = ctx.lr
+        build = lr.build_env(place.work / "build-env", place.run, ctx.lock)
+        request = json.dumps(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "versions": {"min": {"major": 1, "minor": 0}, "max": {"major": 1, "minor": 0}},
+            "required_features": ["initialize"], "manifest_revision": "template-r1", "declarations": [],
+            "optional_features": []}}, separators=(",", ":")))
+        cases = {
+            "unchanged": None,
+            "worker module missing": remove("src/yuki_plugin_template/__main__.py"),
+            "no console script for the program": script("yuki_plugin_template.absent:main"),
+            "the SDK's own peer as the worker": script("yuki_plugin_sdk.peer:main"),
+            "SDK wheel tampered": tamper_sdk,
+            "uv.lock pins another SDK hash": relock_sdk,
+            "a log line before the handshake": module("loud", LOG_FIRST),
+            "a JSON log line before the handshake": module("loud", JSON_LOG_FIRST),
+            "a log line after the handshake": module("loud", LOG_AFTER),
+            "Node behind the console script": module("standin", NODE.format(request=request)),
+        }
+        return {name: variant(ctx, place, build, base / "workers", f"case-{index}", edit)
+                for index, (name, edit) in enumerate(cases.items())}
+    outcomes, error = attempt(compute)
+    outcomes = outcomes or {}
+    seen = shown(outcomes) or error
+
+    def refused(name, *words):
+        state, why = outcomes.get(name, ("not run", error))
+        return state == "refused" and all(word.lower() in str(why).lower() for word in words)
+    checks.check("the unchanged template goes through the same fixture path and is accepted",
+                 outcomes.get("unchanged", ("not run",))[0] == "accepted", detail=seen)
+    checks.check("a template whose wheel lacks the worker module its console script names is refused",
+                 refused("worker module missing", "wheel"), "real-worker", detail=seen)
+    checks.check("a template whose plugin program names no console script module of its own is refused",
+                 refused("no console script for the program", "wheel"), "real-worker", detail=seen)
+    checks.check("the SDK's own test peer standing in for the template's worker is refused",
+                 refused("the SDK's own peer as the worker", "yuki_plugin_sdk"), "real-worker", detail=seen)
+    checks.check("an SDK wheel whose SHA-256 is not the release's is refused before anything installs it",
+                 refused("SDK wheel tampered", "sha-256"), "sdk-hash", detail=seen)
+    checks.check("a uv.lock pinning the SDK wheel at another hash than the release is refused",
+                 refused("uv.lock pins another SDK hash", "uv.lock"), "sdk-hash", detail=seen)
+    for name in ("a log line before the handshake", "a JSON log line before the handshake",
+                 "a log line after the handshake"):
+        checks.check(f"a worker writing {name} on stdout is refused", refused(name, "stdout", "frame"), "stdio-log",
+                     detail=seen)
+    checks.check("a console script that hands the process to Node is refused, by the program the worker's process "
+                 "runs", refused("Node behind the console script", "node", "cpython"), "node-server", detail=seen)
+    return seen
+
+
+def dist_fixtures(checks, ctx, base):
+    """The real stage's dist against a source changed after it was built, a dist changed after its stamp, one with no
+    stamp, and packaging outputs that still hold dependencies."""
+    def compute():
+        lr, dist = ctx.lr, Path(ctx.static["kept"])
+        outcomes = {}
+        source = base / "frontend"
+        shutil.copytree(ctx.root / FRONTEND, source, ignore=shutil.ignore_patterns("node_modules", "dist", "._*"))
+        outcomes["fresh"] = refusal(lr, lambda: lr.verify_dist(dist, source, ctx.lock))
+        main = source / "src/main.ts"
+        main.write_text(main.read_text(encoding="utf-8") + "\nexport const edited = true;\n", encoding="utf-8")
+        outcomes["source changed after the build"] = refusal(lr, lambda: lr.verify_dist(dist, source, ctx.lock))
+        changed = base / "dist-changed"
+        shutil.copytree(dist, changed)
+        (changed / "main.js").write_text("console.log('changed');\n", encoding="utf-8")
+        outcomes["dist changed after its stamp"] = refusal(
+            lr, lambda: lr.verify_dist(changed, ctx.root / FRONTEND, ctx.lock))
+        bare = base / "dist-unstamped"
+        shutil.copytree(dist, bare)
+        (bare / lr.STAMP).unlink()
+        outcomes["dist without its stamp"] = refusal(lr, lambda: lr.verify_dist(bare, ctx.root / FRONTEND, ctx.lock))
+        left = {}
+        for label, relative in {"node_modules": "node_modules/typescript/package.json", "a venv": ".venv/pyvenv.cfg",
+                                "a package cache": ".npm/_cacache/index-v5/00"}.items():
+            output = base / ("packaged-" + label.replace(" ", "-"))
+            shutil.copytree(dist, output / "dist")
+            (output / relative).parent.mkdir(parents=True, exist_ok=True)
+            (output / relative).write_text("{}\n", encoding="utf-8")
+            left[label] = lr.leftovers(output)
+        left["the real stage's output"] = lr.leftovers(dist)
+        return outcomes, left
+    found, error = attempt(compute)
+    outcomes, left = found or ({}, {})
+    seen = shown(outcomes) or error
+
+    def state(name):
+        return outcomes.get(name, ("not run", error))
+    checks.check("the real stage's dist verifies against an unchanged copy of its source", state("fresh")[0] ==
+                 "accepted", detail=seen)
+    checks.check("a dist whose source changed after it was built is refused as stale, naming the changed file",
+                 state("source changed after the build")[0] == "refused" and
+                 "src/main.ts" in state("source changed after the build")[1], "stale-dist", detail=seen)
+    checks.check("a dist changed after its stamp was written is refused",
+                 state("dist changed after its stamp")[0] == "refused", "stale-dist", detail=seen)
+    checks.check("a dist with no stamp is refused: its source cannot be shown",
+                 state("dist without its stamp")[0] == "refused", "stale-dist", detail=seen)
+    checks.check("a packaging output still holding node_modules, a venv or a package cache is found",
+                 all(left.get(label) for label in ("node_modules", "a venv", "a package cache")), "leftover",
+                 detail=left or error)
+    checks.check("the real stage's dist holds none", "the real stage's output" in left and
+                 left["the real stage's output"] == [], "leftover", detail=left or error)
+    return {"verify": seen, "leftovers": left or error}
+
+
+def escape_fixtures(checks, ctx, base):
+    """Environments that send a cache, a venv or a temporary outside the controlled roots, a stage that leaves a
+    venv or node_modules in its unit, and downloads into the default Electron and Playwright places."""
+    variables = ("npm_config_cache", "UV_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH", "ELECTRON_CACHE", "TMPDIR",
+                 "UV_PROJECT_ENVIRONMENT", "npm_config_prefix")
+
+    def environments():
+        lr, outside = ctx.lr, base / "outside"
+        outside.mkdir(parents=True)
+        found = {}
+        for name in variables:
+            env = dict(ctx.env, **{name: str(outside / name)})
+            found[name] = list(refusal(lr, lambda: ctx.place("escape", env=env).reclaim()))
+        return found
+    refused_envs, error = attempt(environments)
+    checks.check("a stage whose npm, uv, Electron or Playwright cache, temporary folder, project venv or npm prefix "
+                 "points outside the controlled roots is refused before it starts, naming the variable",
+                 bool(refused_envs) and all(state == "refused" and name in why
+                                            for name, (state, why) in refused_envs.items()) and
+                 set(refused_envs) == set(variables), "escape", detail=refused_envs or error)
+
+    def residue():
+        # A unit in a repository of its own, so its residue is this fixture's alone.
+        repo = base / "repo"
+        unit = repo / "plugins/demo"
+        unit.mkdir(parents=True)
+        (unit / "package.json").write_text("{}\n", encoding="utf-8")
+        (repo / ".gitignore").write_text("node_modules/\n.venv/\n", encoding="utf-8")
+        git_commit(repo)
+        found = {}
+        for label, folder in {"a venv in the unit": ".venv", "node_modules in the unit": "node_modules"}.items():
+            place = ctx.place("residue", root=repo, scope=("plugins/demo",))
+            if folder == ".venv":
+                place.run(["uv", "venv", "--python", sys.executable, str(unit / folder)], unit)
+            else:
+                (unit / folder / "x").mkdir(parents=True)
+            found[label] = place.residue()
+            place.reclaim()
+            shutil.rmtree(unit / folder)
+        return found
+    left, error = attempt(residue)
+    checks.check("a stage that leaves a venv or node_modules in a unit it builds is found",
+                 bool(left) and all(left.values()), "escape", detail=left or error)
+
+    def downloads():
+        # As a tool that ignores the controlled variables would make them, under a home of the fixture's own.
+        lr, home = ctx.lr, base / "home"
+        home.mkdir(parents=True)
+        found = {}
+        for label, where in {"Playwright": "playwright", "Electron": "electron",
+                             "electron-builder": "electron-builder"}.items():
+            place = ctx.place("download", home=home)
+            default = lr.default_places(home)[where]
+            place.run([sys.executable, "-I", "-c", f"import pathlib; p = pathlib.Path({str(default)!r}) / "
+                       "'fixture-download'; p.mkdir(parents=True); (p / 'payload').write_bytes(b'0' * 4096)"],
+                      place.work)
+            found[label] = place.escapes()
+            place.reclaim()
+        accounted = ctx.place("download", home=home)
+        controlled = Path(accounted.env["PLAYWRIGHT_BROWSERS_PATH"]) / f"ext073-fixture-{os.getpid()}"
+        try:
+            accounted.run([sys.executable, "-I", "-c", f"import pathlib; p = pathlib.Path({str(controlled)!r}); "
+                           "p.mkdir(); (p / 'payload').write_bytes(b'0' * 4096)"], accounted.work)
+            found["Playwright into the controlled cache"] = accounted.escapes()
+        finally:
+            shutil.rmtree(controlled, ignore_errors=True)
+            accounted.reclaim()
+        return found
+    got, error = attempt(downloads)
+    got = got or {}
+    checks.check("a Playwright, Electron or electron-builder download into its default place outside the controlled "
+                 "roots is found", all(got.get(k) for k in ("Playwright", "Electron", "electron-builder")),
+                 "download", detail=got or error)
+    checks.check("the same download into the controlled Playwright cache is accounted, not an escape",
+                 got.get("Playwright into the controlled cache", ["not run"]) == [], "download", detail=got or error)
+    return {"refused_environments": refused_envs, "residue": left, "downloads": got or error}
+
+
+def git_commit(repo):
+    for argv in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "fixture"]):
+        subprocess.run(["git", "-C", str(repo), *argv], check=True, capture_output=True)
+
+
+def soft_fixture(checks, ctx, base):
+    """A real stage whose python_build is over a reference of one byte while the host total stays within H, and the
+    same stage against an H below the host total."""
+    def compute():
+        lr, found = ctx.lr, {}
+        for label, change in {"soft reference of one byte": {"python_build": 1},
+                              "H below the host total": {"hard_limit_bytes": 1, "warning_bytes": 1}}.items():
+            policy = json.loads(json.dumps(ctx.policy))
+            if "python_build" in change:
+                policy["categories"]["python_build"]["soft_guidance_bytes"] = change["python_build"]
+            else:
+                policy.update(change)
+
+            def work(place):
+                (place.work / "wheel.bin").write_bytes(b"0" * 65536)
+                time.sleep(0.2)
+            record, _ = lr.run_stage(ctx.budget, policy, ctx.place("soft"), work, ctx.meter, category="python_build",
+                                     interval=0.1)
+            found[label] = {"status": record["status"], "verdict": record["verdict"],
+                            "peak_observed": record["peak_observed"]}
+        return found
+    outcomes, error = attempt(compute)
+    outcomes = outcomes or {}
+    soft = outcomes.get("soft reference of one byte")
+    checks.check("a stage over its soft python_build reference with the host total within H passes, with a warning",
+                 bool(soft) and soft["status"] == "pass" and soft["verdict"]["status"] == "pass" and
+                 soft["verdict"]["soft"]["python_build"]["over"] and bool(soft["verdict"]["warnings"]),
+                 "soft-guidance", detail=outcomes or error)
+    hard = outcomes.get("H below the host total")
+    checks.check("the same stage fails once an observation is over H", bool(hard) and hard["verdict"]["status"] ==
+                 "fail", "soft-guidance", detail=outcomes or error)
+    return outcomes or error
+
+
+def desktop_fixture(checks, ctx, base):
+    """A host of three repositories in a workspace of the fixture's own: build output in Yuki-Desktop counts in the
+    total, a measurement that leaves the Desktop checkout out is refused, and a missing Desktop checkout is never
+    counted as zero."""
+    def compute():
+        lr, budget = ctx.lr, ctx.budget
+        workspace = base / "workspace"
+        names = {"core": "yuki-core", "extensions": "yuki-extensions", "desktop": "Yuki-Desktop"}
+        for name in names.values():
+            repo = workspace / name
+            repo.mkdir(parents=True)
+            (repo / ".gitignore").write_text("node_modules/\nout/\ndist/\n", encoding="utf-8")
+            (repo / "README.md").write_text(name + "\n", encoding="utf-8")
+            git_commit(repo)
+        for top in ("controlled", "env"):
+            (workspace / top).mkdir()
+        roots = {"hosts": {"fixture": {
+            "platforms": {budget.platform_name(): {"controlled_root": "{workspace}/controlled",
+                                                   "env_root": "{workspace}/env"}},
+            "repos": {key: "{workspace}/" + name for key, name in names.items()},
+            "protected": [], "toolchains": [], "archive": "{workspace}/archive",
+            "lock": "{workspace}/controlled/lock", "scan": [], "reasons": {}}}}
+        cfg = budget.host(roots, "fixture", workspace)
+        before = lr.Meter(budget, cfg, roots)()
+        desktop = workspace / names["desktop"]
+        for relative, size in {"node_modules/electron/dist/Electron": 3 << 20, "out/renderer/index.js": 1 << 20,
+                               "dist/mac-arm64/Yuki.app/Contents/Info.plist": 1 << 20}.items():
+            (desktop / relative).parent.mkdir(parents=True, exist_ok=True)
+            (desktop / relative).write_bytes(b"0" * size)
+        after = lr.Meter(budget, cfg, roots)()
+        left_out = dict(cfg, repos={k: v for k, v in cfg["repos"].items() if k != "desktop"})
+        dropped = refusal(lr, lambda: lr.Meter(budget, left_out, roots)())
+        shutil.rmtree(desktop / ".git")
+        missing = refusal(lr, lambda: lr.Meter(budget, cfg, roots)())
+        return {"before": before, "after": after, "planted": 5 << 20, "desktop_left_out": list(dropped),
+                "desktop_checkout_missing": list(missing)}
+    outcome, error = attempt(compute)
+    checks.check("build output in the Desktop repository counts in the host's three-repository total",
+                 bool(outcome) and outcome["after"] - outcome["before"] >= outcome["planted"], "desktop-total",
+                 detail=outcome or error)
+    checks.check("a measurement that leaves the Desktop repository out is refused, naming it",
+                 bool(outcome) and outcome["desktop_left_out"][0] == "refused" and
+                 "desktop" in outcome["desktop_left_out"][1], "desktop-total", detail=outcome or error)
+    checks.check("a registered Desktop checkout that cannot be read is refused, never counted as zero",
+                 bool(outcome) and outcome["desktop_checkout_missing"][0] == "refused", "desktop-total",
+                 detail=outcome or error)
+    checks.equal("this host's own measurement holds the three repositories its roots register",
+                 sorted(ctx.cfg["repos"]), sorted(ctx.roots["hosts"][ctx.cfg["name"]]["repos"]), "desktop-total")
+    return outcome or error
+
+
+def package_fixture(checks, ctx, base):
+    """ci/package.py builds a Python unit through the language runner, so a .python-version above it, as one in the
+    home folder above the controlled TMPDIR, cannot choose its interpreter: the cause of EXT-001's failure at
+    uv build under devrun. The plain uv build of the same unit still fails there, so the fixture holds the cause."""
+    def compute():
+        import package
+        repo = base / "pinned" / "repo"
+        unit = repo / "plugins/alpha"
+        (unit / "src/fixture_alpha").mkdir(parents=True)
+        (base / "pinned" / ".python-version").write_text("3.7.17\n", encoding="utf-8")
+        (unit / "src/fixture_alpha/__init__.py").write_text("VALUE = 'independent'\n", encoding="utf-8")
+        (unit / "LICENSE").write_text("SPDX-License-Identifier: MIT\nTest-only original fixture.\n", encoding="utf-8")
+        (unit / "pyproject.toml").write_text(
+            '[project]\nname = "fixture-alpha"\nversion = "0.0.1"\nrequires-python = ">=3.12"\n'
+            '[build-system]\nrequires = ["hatchling==1.27.0"]\nbuild-backend = "hatchling.build"\n', encoding="utf-8")
+        (repo / "catalog").mkdir()
+        (repo / "catalog/alpha.json").write_text(json.dumps({
+            "unit_id": "alpha", "kind": "plugin", "path": "plugins/alpha", "ecosystem": "python", "version": "0.0.1",
+            "tag_prefix": "alpha/v", "license": "MIT", "notices": ["LICENSE"],
+            "source": {"kind": "test-only-original"}}), encoding="utf-8")
+        env = {k: v for k, v in ctx.env.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH", "UV_PYTHON")}
+        env["UV_PYTHON_DOWNLOADS"] = "never"
+        subprocess.run(["uv", "lock", "--offline", "--python", sys.executable], cwd=unit, env=env, check=True,
+                       capture_output=True)
+        plain = subprocess.run(["uv", "build", "--no-sources", "--out-dir", str(base / "pinned/plain")], cwd=unit,
+                               env=env, capture_output=True, text=True)
+        state, built = refusal(ctx.lr, lambda: package.build(repo, "alpha", base / "pinned/built"))
+        return {"plain_uv_build": {"exit_code": plain.returncode, "stderr": plain.stderr[-600:]},
+                "package_build": [state, built if state == "refused" else sorted(built["artifacts"])],
+                "commands": [] if state == "refused" else [c["command"] for c in built["commands"]]}
+    outcome, error = attempt(compute)
+    checks.check("the fixture holds EXT-001's cause: a plain uv build under a .python-version asking for 3.7.17 finds "
+                 "no interpreter", bool(outcome) and outcome["plain_uv_build"]["exit_code"] != 0 and
+                 "3.7.17" in outcome["plain_uv_build"]["stderr"], detail=outcome or error)
+    checks.check("ci/package.py builds the same unit there, through the language runner's locked build environment",
+                 bool(outcome) and outcome["package_build"][0] == "accepted" and
+                 any(name.endswith(".whl") for name in outcome["package_build"][1]) and
+                 any("--no-build-isolation" in command for command in outcome["commands"]), detail=outcome or error)
+    return outcome or error
+
+
+def calibration_fixture(checks, ctx):
+    """Calibration inputs that claim a measurement they do not hold are refused."""
+    def compute():
+        receipts = json.loads(blob(ctx.root, RECEIPTS))
+        claims = {}
+        unmeasured = json.loads(json.dumps(receipts))
+        next(iter(unmeasured["cards"]["DESK-001"]["hosts"].values()))["runs"]["cold"].pop("peak_observed")
+        claims["a measured run without its peak"] = calibration_problems(unmeasured)
+        pending = json.loads(json.dumps(receipts))
+        pending["cards"]["DESK-001"]["pending"][0]["status"] = "calibrated"
+        claims["a pending value marked calibrated"] = calibration_problems(pending)
+        unsourced = json.loads(json.dumps(receipts))
+        next(iter(unsourced["cards"]["CORE-061"]["hosts"].values()))["evidence"] = []
+        claims["a measured host without its evidence"] = calibration_problems(unsourced)
+        claims["the committed receipts"] = calibration_problems(receipts)
+        return claims
+    claims, error = attempt(compute)
+    claims = claims or {}
+    checks.check("calibration inputs that claim a measurement without its numbers or evidence, or call a pending "
+                 "value calibrated, are refused", len(claims) == 4 and
+                 all(claims[k] for k in claims if k != "the committed receipts"), detail=claims or error)
+    checks.check("the committed receipts claim nothing they do not hold", claims.get("the committed receipts",
+                 ["not run"]) == [], detail=claims or error)
+    return claims or error
+
+
+def fixtures(checks, ctx):
+    """Every fixture in one K16 stage of its own, its place reclaimed after it."""
+    def work(place):
+        base = place.work if place else Path("unreachable")
+        return {"workers": worker_fixtures(checks, ctx, place, base),
+                "dist": dist_fixtures(checks, ctx, base / "dist"),
+                "escape": escape_fixtures(checks, ctx, base / "escape"),
+                "soft": soft_fixture(checks, ctx, base / "soft"),
+                "desktop": desktop_fixture(checks, ctx, base / "desktop"),
+                "package": package_fixture(checks, ctx, base / "package"),
+                "calibration": calibration_fixture(checks, ctx)}
+    started, error = attempt(lambda: ctx.place("fixtures", scope=(TEMPLATE, FRONTEND, CONNECTOR)))
+    if error:  # no place to run them in: each fixture's checks still run, and fail
+        checks.check("the fixtures run as a K16 stage of their own", False, detail=error)
+        return None, work(None)
+    return ctx.lr.run_stage(ctx.budget, ctx.policy, started, work, ctx.meter, category="python_build")
+
+
+# ---------------------------------------------------------------- allowlist and calibration
+
+
+def allowlist_section(checks, ctx):
+    lr = ctx.lr
+    found = lr.server_runtimes(ctx.root, ctx.lock)
+    checks.equal("every plugin program and Python entry point runs on Rust 1.96.0 or CPython 3.12", found["problems"],
+                 [], "node-server")
+    checks.check("the admin-web front end is the repository's only package.json: private, with a build script alone "
+                 "and no runtime dependency, entry point or server", [p["path"] for p in found["package_json"]] ==
+                 [FRONTEND + "/package.json"] and all(p["allowed"] for p in found["package_json"]), "node-server",
+                 detail=found["package_json"])
+    checks.check("no catalog unit or image is a Node runtime", set(found["ecosystems"]) <= {"python", "rust", "oci"} and
+                 not found["node_images"], "node-server",
+                 detail={"ecosystems": found["ecosystems"], "images": found["node_images"]})
+    with tempfile.TemporaryDirectory(prefix="ext073-allowlist-", dir=ctx.env["TMPDIR"]) as folder:
+        fake = Path(folder)
+        plugin = fake / "plugins/js-server"
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.toml").write_text('id = "js-server"\nversion = "0.1.0"\nprogram = "yuki-js-server"\n',
+                                            encoding="utf-8")
+        (plugin / "package.json").write_text(json.dumps({"name": "yuki-js-server", "bin": {
+            "yuki-js-server": "index.js"}, "scripts": {"start": "node index.js"}}), encoding="utf-8")
+        (fake / "catalog").mkdir()
+        planted = lr.server_runtimes(fake, ctx.lock)
+    checks.check("a plugin whose program is a Node package's bin is found, as is its package.json",
+                 planted["problems"] and any(not p["allowed"] for p in planted["package_json"]), "node-server",
+                 detail=planted)
+    ctx.evidence["server-runtime-allowlist.json"] = {"card": CARD, "allowed": ctx.lock["server_runtimes"],
+                                                     **found, "planted_node_server": planted}
+
+
+def calibration_problems(receipts):
+    """Why receipts claim more than they hold: a measured host with no evidence or a run without its four numbers, a
+    pending entry with no reason or marked calibrated, a status outside measured, pending and dropped."""
+    problems = []
+    for card, entry in receipts["cards"].items():
+        for name, host in entry["hosts"].items():
+            where = f"{card} {name}"
+            if host["status"] == "measured":
+                if not host.get("evidence") or not all(e.get("sha256") for e in host["evidence"]):
+                    problems.append(f"{where}: measured without its evidence and SHA-256")
+                for run, numbers in host.get("runs", {}).items():
+                    missing = [k for k in ("pre_stage", "peak_observed", "post_cleanup")
+                               if not isinstance(numbers.get(k), int)]
+                    if missing:
+                        problems.append(f"{where} {run}: measured without {', '.join(missing)}")
+                if not host.get("runs"):
+                    problems.append(f"{where}: measured without a run")
+            elif host["status"] in ("pending", "dropped"):
+                if not host.get("why"):
+                    problems.append(f"{where}: {host['status']} without a reason")
+            else:
+                problems.append(f"{where}: status {host['status']!r}")
+        for item in entry.get("pending", []):
+            if item.get("status") != "pending" or not item.get("why"):
+                problems.append(f"{card} pending {item.get('what')!r}: not pending with a reason")
+    return problems
+
+
+def own_receipt(ctx):
+    """This run's own stages, as the other cards' receipts state theirs."""
+    runs = {}
+    for name, record in ctx.stages.items():
+        if name == "fixtures":
+            continue
+        rows = record.get("categories") or []
+        runs[name] = {**{k: record.get(k) for k in ("pre_stage", "peak_observed", "post_stage", "post_cleanup")},
+                      "seconds": record.get("seconds"), "status": record["verdict"]["status"],
+                      "category": record["verdict"]["category"],
+                      "category_peak": record["verdict"]["soft"].get(record["verdict"]["category"], {}).get("peak"),
+                      "shared_cache_and_temp": {"pre": rows[0]["categories"].get("shared_cache_and_temp")
+                                                if rows else None,
+                                                "post_cleanup": rows[-1]["categories"].get("shared_cache_and_temp")
+                                                if rows else None},
+                      "cache_growth_bytes": record["place"].get("cache_growth_bytes")}
+    return {"status": "measured" if runs and all(r["status"] == "pass" for r in runs.values()) else "failed",
+            "host": ctx.cfg["name"], "os": ctx.context["os"], "arch": ctx.context["arch"], "runs": runs}
+
+
+def calibration_section(checks, ctx):
+    receipts = json.loads(blob(ctx.root, RECEIPTS))
+    policy = ctx.policy
+    checks.equal("the receipts were taken under the policy this run aligns to, by SHA-256",
+                 receipts["policy"]["sha256"], ctx.context["policy_sha256"])
+    checks.check("every category of the policy stays soft guidance with no quota, and H and W are unchanged",
+                 all(set(c) == {"label", "soft_guidance_bytes"} for c in policy["categories"].values()) and
+                 (policy["hard_limit_bytes"], policy["warning_bytes"]) == (3221225472, 2684354560),
+                 detail=policy["categories"])
+    own = own_receipt(ctx)
+    merged = {"card": CARD, "status": "proposal",
+              "rule": "soft_guidance stays guidance and only H is a hard line; a value no run measured stays pending",
+              "context": ctx.context, "policy": receipts["policy"],
+              "cards": {**receipts["cards"], CARD: {"repo": "yuki-extensions", "source_commit": ctx.context["source"],
+                                                    "hosts": {own["host"]: own}}},
+              "switch": receipts["switch"], "pending": [item for entry in receipts["cards"].values()
+                                                        for item in entry.get("pending", [])]}
+    checks.equal("this run's stages are measured and pass, so its receipt joins the other three cards'",
+                 own["status"], "measured")
+    ctx.evidence["phase0-calibration.json"] = merged
+
+
+# ---------------------------------------------------------------- the run
+
+
+def run(root, output):
+    checks = Checks()
+    sys.path[:0] = [str(root / "ci/v4"), str(root / "ci")]
+    ctx = types.SimpleNamespace(root=root, output=output, evidence={name: {"card": CARD, "status": "not reached"}
+                                                                    for name in EVIDENCE}, stages={}, lr=None)
+    slot = None
+    try:
+        slot = held_slot(root, CARD)  # before any build command
+        tools = core()
+        ctx.workspace = tools.workspace
+        ctx.budget = budget = tools.budget
+        ctx.policy, ctx.roots = budget.load_policy(), budget.load_roots()
+        ctx.cfg = budget.host(ctx.roots, None, tools.workspace)
+        ctx.env = dict(os.environ)
+        ctx.context = {"os": platform.system().lower(), "arch": platform.machine(), "host": ctx.cfg["name"],
+                       "platform": ctx.cfg["platform"], "source": source_commit(root),
+                       "core_tools": tools.lock["commit"],
+                       "policy_path": "YUKI_V4_POLICY_PATH, loaded from yuki-core at the commit core_tools pins",
+                       "policy_sha256": sha(Path(os.environ["YUKI_V4_POLICY_PATH"]).read_bytes()),
+                       "roots_sha256": sha(Path(os.environ["YUKI_V4_ROOTS_PATH"]).read_bytes()),
+                       "repos": sorted(ctx.cfg["repos"])}
+        checks.equal("the policy this run reads is the one ci/v4/core-tools.lock.json pins",
+                     ctx.context["policy_sha256"], tools.lock["files"]["ci/v4/budget-policy.json"])
+        with checks.judged("the language runner", "real-worker"):
+            import language_runner as lr
+            ctx.lr = lr
+        with checks.judged("the language locks", "sdk-hash"):
+            locks_section(checks, ctx)
+        with checks.judged("the host measurement", "desktop-total"):
+            ctx.meter = ctx.lr.Meter(budget, ctx.cfg, ctx.roots)
+            ctx.place = lambda name, **kw: ctx.lr.Place(budget, ctx.cfg, ctx.policy, ctx.lock, name,
+                                                        kw.pop("env", ctx.env), root=kw.pop("root", root), **kw)
+        with checks.judged("the Python stage", "real-worker"):
+            record, value = python_stage(ctx)
+            ctx.stages["python"] = record
+            stage_checks(checks, ctx, "Python", record, value)
+            python_checks(checks, ctx, value)
+        with checks.judged("the static web stage", "leftover"):
+            record, value = static_stage(ctx)
+            ctx.stages["static-web"] = record
+            ctx.static = value
+            stage_checks(checks, ctx, "static web", record, value)
+            static_checks(checks, ctx, value)
+        with checks.judged("the fixtures", "escape"):
+            record, ctx.fixtures = fixtures(checks, ctx)
+            if record is not None:
+                ctx.stages["fixtures"] = record
+                stage_checks(checks, ctx, "fixtures", record, ctx.fixtures)
+        with checks.judged("the server runtime allowlist", "node-server"):
+            allowlist_section(checks, ctx)
+        with checks.judged("the calibration", "soft-guidance"):
+            calibration_section(checks, ctx)
+        ctx.evidence["cache-root-audit.json"] = {
+            "card": CARD, "controlled_env": {k: ctx.env.get(k) for k in ctx.policy["required_env"]},
+            "stages": {name: {"audit": r["place"].get("audit"), "escapes": r["escapes"], "residue": r["residue"],
+                              "cache_growth_bytes": r["place"].get("cache_growth_bytes")}
+                       for name, r in ctx.stages.items()},
+            "fixtures": (getattr(ctx, "fixtures", None) or {}).get("escape")}
+    finally:
+        env = os.environ
+        places = sorted({(str(p), name) for name, p in [
+            ("{output}", output), ("{output}", output.resolve()), ("{repo}", root), ("{repo}", root.resolve()),
+            *(("{" + key + "}", Path(env[key])) for key in ("TMPDIR", "UV_CACHE_DIR", "npm_config_cache")
+              if env.get(key)),
+            *(("{workspace}", Path(p)) for p in [getattr(ctx, "workspace", None)] if p),
+            ("{home}", Path.home())]}, key=lambda pair: -len(pair[0]))
+        for name in EVIDENCE:
+            write(output, name, ctx.evidence[name], places)
+        write(output, "k16-stages.json", {"card": CARD, "slot": slot, "stages": ctx.stages}, places)
+        write(output, "assertions.json", checks.rows, places)
+        write(output, "v4-delta-assertions.json", {
+            clause: {"requirement": text, "checks": [r for r in checks.rows if r.get("k00") == clause]}
+            for clause, text in K00.items()}, places)
+    failed = checks.failures()
+    if failed:
+        raise AssertionError(f"{len(failed)} of {len(checks.rows)} checks failed: " + "; ".join(failed))
+    return "language-path-receipt.json", {
+        "status": "PASS", "card": CARD, "checks": len(checks.rows), "build_slot": slot,
+        "k16": {name: {k: r.get(k) for k in ("pre_stage", "peak_observed", "post_stage", "post_cleanup", "seconds")}
+                for name, r in ctx.stages.items()},
+        "k00": {clause: len([r for r in checks.rows if r.get("k00") == clause]) for clause in K00}}
+
+
+def source_commit(root):
+    found = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
+    return found.stdout.strip() if found.returncode == 0 else None
