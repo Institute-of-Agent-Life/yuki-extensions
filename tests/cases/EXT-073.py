@@ -10,6 +10,7 @@ its own under the controlled TMPDIR, its environment checked against the policy'
 platform's default cache places audited before and after it. The fixtures feed the same path what the card says
 it must refuse."""
 
+import copy
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 from pathlib import Path
@@ -641,8 +643,8 @@ def soft_fixture(checks, ctx, base):
             def work(place):
                 (place.work / "wheel.bin").write_bytes(b"0" * 65536)
                 time.sleep(0.2)
-            record, _ = lr.run_stage(ctx.budget, policy, ctx.place("soft"), work,
-                                     lr.Meter(ctx.budget, ctx.cfg, ctx.roots), category="python_build", interval=0.1)
+            record, _ = lr.run_stage(ctx.budget, policy, ctx.place("soft"), work, fresh_meter(ctx),
+                                     category="python_build", interval=0.1)
             found[label] = {"status": record["status"], "verdict": record["verdict"],
                             "peak_observed": record["peak_observed"]}
         return found
@@ -659,10 +661,25 @@ def soft_fixture(checks, ctx, base):
     return outcomes or error
 
 
+DESKTOP_OUTPUT = {"node_modules/electron/dist/Electron": 3 << 20, "out/renderer/index.js": 1 << 20,
+                  "dist/mac-arm64/Yuki.app/Contents/Info.plist": 1 << 20}
+
+
+def plant(top, files):
+    for relative, size in files.items():
+        (top / relative).parent.mkdir(parents=True, exist_ok=True)
+        (top / relative).write_bytes(b"0" * size)
+    return sum(files.values())
+
+
 def desktop_fixture(checks, ctx, base):
-    """A host of three repositories in a workspace of the fixture's own: build output in Yuki-Desktop counts in the
-    total, a measurement that leaves the Desktop checkout out is refused, and a missing Desktop checkout is never
-    counted as zero."""
+    """Hosts of the three repositories in a workspace of the fixture's own. Which root of a host's total covers each
+    repository's checkout is found from git in the workspace, never from the configuration the total is made from:
+    build output in a registered Yuki-Desktop counts; a configuration that leaves out the Desktop checkout the
+    workspace holds is refused, and so is one that registers no repository, as hjw's does, while the checkouts lie
+    outside every measured root; where each run's snapshot lies under the controlled root, as on hjw, Desktop output
+    there counts; a registered checkout git cannot read is never zero; and a folder the run writes outside every
+    measured root, as the Mac's output folder, is counted in each observation."""
     def compute():
         lr, budget = ctx.lr, ctx.budget
         workspace = base / "workspace"
@@ -675,38 +692,121 @@ def desktop_fixture(checks, ctx, base):
             git_commit(repo)
         for top in ("controlled", "env"):
             (workspace / top).mkdir()
-        roots = {"hosts": {"fixture": {
-            "platforms": {budget.platform_name(): {"controlled_root": "{workspace}/controlled",
-                                                   "env_root": "{workspace}/env"}},
-            "repos": {key: "{workspace}/" + name for key, name in names.items()},
-            "protected": [], "toolchains": [], "archive": "{workspace}/archive",
-            "lock": "{workspace}/controlled/lock", "scan": [], "reasons": {}}}}
-        cfg = budget.host(roots, "fixture", workspace)
-        before = lr.Meter(budget, cfg, roots)()
-        desktop = workspace / names["desktop"]
-        for relative, size in {"node_modules/electron/dist/Electron": 3 << 20, "out/renderer/index.js": 1 << 20,
-                               "dist/mac-arm64/Yuki.app/Contents/Info.plist": 1 << 20}.items():
-            (desktop / relative).parent.mkdir(parents=True, exist_ok=True)
-            (desktop / relative).write_bytes(b"0" * size)
-        after = lr.Meter(budget, cfg, roots)()
-        left_out = dict(cfg, repos={k: v for k, v in cfg["repos"].items() if k != "desktop"})
-        dropped = refusal(lr, lambda: lr.Meter(budget, left_out, roots)())
-        shutil.rmtree(desktop / ".git")
-        missing = refusal(lr, lambda: lr.Meter(budget, cfg, roots)())
-        return {"before": before, "after": after, "planted": 5 << 20, "desktop_left_out": list(dropped),
-                "desktop_checkout_missing": list(missing)}
+
+        def host(repos):
+            roots = {"hosts": {"fixture": {
+                "platforms": {budget.platform_name(): {"controlled_root": "{workspace}/controlled",
+                                                       "env_root": "{workspace}/env"}},
+                "repos": {key: "{workspace}/" + names[key] for key in repos}, "protected": [], "toolchains": [],
+                "archive": "{workspace}/archive", "lock": "{workspace}/controlled/lock", "scan": [], "reasons": {}}}}
+            return budget.host(roots, "fixture", workspace)
+
+        def total(cfg, found=workspace, **kw):
+            return lr.Meter(budget, cfg, found, ctx.lock, **kw)()
+        registered, found = host(names), {}
+        found["before"] = total(registered)
+        planted = plant(workspace / names["desktop"], DESKTOP_OUTPUT)
+        found["after"] = total(registered)
+        found["desktop left out"] = list(refusal(lr, lambda: total(host(("core", "extensions")))))
+        found["no repository registered"] = list(refusal(lr, lambda: total(host(()))))
+        run = workspace / "controlled/runs/desk-run"
+        run.mkdir(parents=True)
+        found["snapshot before"] = total(host(()), None, own=[run])
+        plant(run, DESKTOP_OUTPUT)
+        found["snapshot after"] = total(host(()), None, own=[run])
+        output = base / "output"
+        plant(output, {"packages/connector.whl": 1 << 20})
+        found["output apart"] = total(registered)
+        found["output counted"] = total(registered, accounted=[output])
+        shutil.rmtree(workspace / names["desktop"] / ".git")
+        found["desktop checkout unreadable"] = list(refusal(lr, lambda: total(registered)))
+        return dict(found, planted=planted)
     outcome, error = attempt(compute)
-    checks.check("build output in the Desktop repository counts in the host's three-repository total",
+    outcome = outcome or {}
+
+    def refused(name, *words):
+        state, why = outcome.get(name, ("not run", error))
+        return state == "refused" and all(word in str(why) for word in words)
+    checks.check("build output in a registered Desktop checkout counts in the host's three-repository total",
                  bool(outcome) and outcome["after"] - outcome["before"] >= outcome["planted"], "desktop-total",
                  detail=outcome or error)
-    checks.check("a measurement that leaves the Desktop repository out is refused, naming it",
-                 bool(outcome) and outcome["desktop_left_out"][0] == "refused" and
-                 "desktop" in outcome["desktop_left_out"][1], "desktop-total", detail=outcome or error)
-    checks.check("a registered Desktop checkout that cannot be read is refused, never counted as zero",
-                 bool(outcome) and outcome["desktop_checkout_missing"][0] == "refused", "desktop-total",
+    checks.check("a host configuration that leaves out the Desktop checkout its workspace holds is refused, naming it",
+                 refused("desktop left out", "Yuki-Desktop"), "desktop-total", detail=outcome or error)
+    checks.check("a host that registers no repository, as hjw's, while the Desktop checkout lies outside every root it "
+                 "measures is refused, naming it", refused("no repository registered", "Yuki-Desktop"),
+                 "desktop-total", detail=outcome or error)
+    checks.check("where each run's snapshot lies under the controlled root, as on hjw, Desktop output there counts",
+                 bool(outcome) and outcome["snapshot after"] - outcome["snapshot before"] >= outcome["planted"],
+                 "desktop-total", detail=outcome or error)
+    checks.check("a registered Desktop checkout git cannot read is refused, never counted as zero",
+                 refused("desktop checkout unreadable"), "desktop-total", detail=outcome or error)
+    checks.check("a folder the run writes outside every root the host measures is counted in each observation",
+                 bool(outcome) and outcome["output counted"] - outcome["output apart"] >= 1 << 20, "desktop-total",
                  detail=outcome or error)
-    checks.equal("this host's own measurement holds the three repositories its roots register",
-                 sorted(ctx.cfg["repos"]), sorted(ctx.roots["hosts"][ctx.cfg["name"]]["repos"]), "desktop-total")
+    return outcome or error
+
+
+def fresh_meter(ctx):
+    """The run's meter with no rows and no categories, for a stage of a fixture's that runs inside another stage."""
+    meter = copy.copy(ctx.meter)
+    meter.rows, meter.categories = [], {}
+    return meter
+
+
+class Scripted:
+    """A host whose total is value at every observation but the one the stage's own work asks for once armed, which
+    is mark: the sampler's observations come from another thread."""
+
+    def __init__(self, cfg, value, mark):
+        self.cfg, self.rows, self.value, self.mark, self.armed = cfg, [], value, mark, False
+        self.owner = threading.get_ident()
+
+    def watch(self, categories):
+        pass
+
+    def __call__(self):
+        value = self.value
+        if self.armed and threading.get_ident() == self.owner:
+            value, self.armed = self.mark, False
+        self.rows.append({"host": value, "categories": {}})
+        return value
+
+
+def verdict_fixture(checks, ctx, base):
+    """One verdict from every observation of the host: a stage whose own extra observation is over H fails though
+    its timed ones are within it, and a receipt is measured only when the three formal stages all passed whole."""
+    def compute():
+        lr, h = ctx.lr, ctx.policy["hard_limit_bytes"]
+        meter = Scripted(ctx.cfg, h // 2, h + 1)
+
+        def work(place):
+            meter.armed = True
+            place.observe("the stage's largest moment")
+        record, _ = lr.run_stage(ctx.budget, ctx.policy, ctx.place("verdict"), work, meter, category="python_build",
+                                 interval=0.05)
+        real = {name: ctx.stages[name] for name in ("python", "python-connector", "static-web")}
+        failed = json.loads(json.dumps(real["static-web"]))
+        failed["verdict"]["status"] = "fail"
+        receipts = {}
+        for label, stages in {"the connector stage alone": {"python-connector": real["python-connector"]},
+                              "one of the three failed": dict(real, **{"static-web": failed}),
+                              "all three as they ran": real}.items():
+            view = types.SimpleNamespace(stages=stages, whole=dict(getattr(ctx, "whole", {})), cfg=ctx.cfg,
+                                         context=ctx.context)
+            receipts[label] = own_receipt(view)["status"]
+        return {"timed_peak": record["peak_observed"], "peak_with_marks": record["peak_with_marks"],
+                "verdict": record["verdict"], "receipts": receipts}
+    outcome, error = attempt(compute)
+    outcome = outcome or {}
+    h = ctx.policy["hard_limit_bytes"]
+    checks.check("a stage whose own extra observation is over H fails by its one verdict, though every timed "
+                 "observation is within H", bool(outcome) and outcome["timed_peak"] <= h and
+                 outcome["verdict"]["status"] == "fail", "soft-guidance", detail=outcome or error)
+    checks.check("this run's receipt is measured only when the Python, connector and static web stages all passed "
+                 "whole", outcome.get("receipts") == {"the connector stage alone": "failed",
+                                                      "one of the three failed": "failed",
+                                                      "all three as they ran": "measured"},
+                 "soft-guidance", detail=outcome or error)
     return outcome or error
 
 
@@ -786,6 +886,7 @@ def fixtures(checks, ctx):
                 "escape": escape_fixtures(checks, ctx, base / "escape"),
                 "soft": soft_fixture(checks, ctx, base / "soft"),
                 "desktop": desktop_fixture(checks, ctx, base / "desktop"),
+                "verdict": verdict_fixture(checks, ctx, base / "verdict"),
                 "package": package_fixture(checks, ctx, base / "package"),
                 "calibration": calibration_fixture(checks, ctx)}
     started, error = attempt(lambda: ctx.place("fixtures", scope=(TEMPLATE, FRONTEND, CONNECTOR)))
@@ -907,7 +1008,7 @@ def run(root, output):
     checks = Checks()
     sys.path[:0] = [str(root / "ci/v4"), str(root / "ci")]
     ctx = types.SimpleNamespace(root=root, output=output, evidence={name: {"card": CARD, "status": "not reached"}
-                                                                    for name in EVIDENCE}, stages={}, lr=None)
+                                                                    for name in EVIDENCE}, stages={}, lr=None, whole={})
     slot = None
     try:
         slot = held_slot(root, CARD)  # before any build command
@@ -935,22 +1036,34 @@ def run(root, output):
             ctx.meter = ctx.lr.Meter(budget, ctx.cfg, ctx.roots)
             ctx.place = lambda name, **kw: ctx.lr.Place(budget, ctx.cfg, ctx.policy, ctx.lock, name,
                                                         kw.pop("env", ctx.env), root=kw.pop("root", root), **kw)
+        coverage, error = attempt(lambda: ctx.lr.Meter(budget, ctx.cfg, tools.workspace, ctx.lock, own=(
+            root, Path(ctx.env["TMPDIR"])), accounted=(output,)).coverage)
+        checks.check("every checkout of the three repositories this host holds, and this run's own checkout and "
+                     "temporary folder, lies in a root the host's total measures; the run's output is in one, or "
+                     "counted in each observation", bool(coverage) and all(coverage.values()), "desktop-total",
+                     detail=coverage or error, observed=coverage)
+        start = len(checks.rows)
         with checks.judged("the Python stage", "real-worker"):
             record, value = python_stage(ctx)
             ctx.stages["python"], ctx.python = record, value
             stage_checks(checks, ctx, "Python", record, value)
             python_checks(checks, ctx, value)
+        ctx.whole["python"] = passed_since(checks, start)
+        start = len(checks.rows)
         with checks.judged("the connector stage"):
             record, value = connector_stage(ctx, Path(ctx.python["connector_wheel"]))
             ctx.stages["python-connector"] = record
             stage_checks(checks, ctx, "connector", record, value)
             connector_checks(checks, ctx, value)
+        ctx.whole["python-connector"] = passed_since(checks, start)
+        start = len(checks.rows)
         with checks.judged("the static web stage", "leftover"):
             record, value = static_stage(ctx)
             ctx.stages["static-web"] = record
             ctx.static = value
             stage_checks(checks, ctx, "static web", record, value)
             static_checks(checks, ctx, value)
+        ctx.whole["static-web"] = passed_since(checks, start)
         with checks.judged("the fixtures", "escape"):
             record, ctx.fixtures = fixtures(checks, ctx)
             if record is not None:
@@ -990,6 +1103,11 @@ def run(root, output):
                                              "post_cleanup", "seconds")}
                 for name, r in ctx.stages.items()},
         "k00": {clause: len([r for r in checks.rows if r.get("k00") == clause]) for clause in K00}}
+
+
+def passed_since(checks, start):
+    """Whether a section ran checks and every one passed."""
+    return len(checks.rows) > start and all(row["passed"] for row in checks.rows[start:])
 
 
 def source_commit(root):
