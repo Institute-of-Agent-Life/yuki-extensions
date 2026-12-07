@@ -16,14 +16,15 @@
     "version": "22.17.1",
     "npm": "10.9.2",
     "approved": {
-      "note": "Node is approved by the very file, never by its version string: on a platform whose yuki-core roots register a toolchain folder (path_prepend), a node resolving inside it; else a node whose SHA-256 is listed here. npm must be the npm-cli.js beside the approved node, with the listed digest where one is.",
+      "note": "Node is approved by the very file, before anything runs it, never by its version string: where a platform names its Node prefix, the node at <prefix>/bin/node when this host's yuki-core roots register <prefix>/bin (path_prepend), and never a node in another folder they register, as Cargo's; else a node whose SHA-256 is listed here. npm must be the npm-cli.js of the approved node's install, with the listed digest where one is.",
       "macos-arm64": {
         "node_sha256": "7ede1e8c98a2b2bb5965aff3c070ede061fc9e2a6a0b16774646487f94fe4541",
         "npm_sha256": "8e5f6f3429f8cdbe693cdc29904e9d5a7b127a494bd15c804bd54c7403bfcbe7",
         "source": "the Mac's registered Node 22.17.1 and npm 10.9.2, read 2026-12-07"
       },
       "linux-x86_64": {
-        "by": "the toolchain folder yuki-core's roots register for hjw's Linux platform (path_prepend)",
+        "by": "the Node prefix, whose bin yuki-core's roots register for hjw's Linux platform (path_prepend)",
+    "prefix": "/opt/yuki-v41/node",
         "node_sha256": null,
         "pending": "hjw is not reachable from this card; its first Linux run records the digest"
       },

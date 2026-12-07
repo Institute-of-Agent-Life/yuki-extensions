@@ -94,8 +94,13 @@ def shown(outcomes):
 
 
 def probe_toolchains(ctx, env):
-    """The toolchains the run finds on env's PATH, probed as the run's first look at them probes them."""
-    return ctx.lr.toolchains(ctx.lock, env, cfg=ctx.cfg)
+    """The toolchains the run finds on env's PATH, probed as the run's first look at them probes them: in a place of
+    their own, as its children."""
+    place = ctx.place("toolchains", env=env)
+    try:
+        return place.toolchains()
+    finally:
+        place.reclaim()
 
 
 def locks_section(checks, ctx):
@@ -150,14 +155,14 @@ def python_stage(ctx):
     lr, root = ctx.lr, ctx.root
 
     def work(place):
-        build = lr.build_env(place.work / "build-env", place.run, ctx.lock)
+        build = lr.build_env(place.work / "build-env", place, ctx.lock)
         held = installed(place, build)
         wheels = {unit: lr.python_wheel(root / unit, place.work / "dist" / unit, place, ctx.lock, build_python=build)
                   for unit in (CONNECTOR, TEMPLATE)}
-        worker = lr.worker(root / TEMPLATE, wheels[TEMPLATE]["wheel"], place.work / "run-env", place.run, ctx.lock)
+        worker = lr.worker(root / TEMPLATE, wheels[TEMPLATE]["wheel"], place.work / "run-env", place, ctx.lock)
         place.observe("wheels built, worker installed")
-        wire = lr.verify_stdio(worker, place.env, place.work)
-        parity = lr.verify_stdio(worker, place.env, place.work, binding=FIXTURE_BINDING)
+        wire = lr.verify_stdio(worker, place, place.work)
+        parity = lr.verify_stdio(worker, place, place.work, binding=FIXTURE_BINDING)
         packages = ctx.output / "packages"
         for unit, built in wheels.items():
             keep(ctx, packages, unit, {built[kind].name: built[kind] for kind in ("wheel", "sdist")})
@@ -176,7 +181,7 @@ def connector_stage(ctx, wheel):
     lr = ctx.lr
 
     def work(place):
-        done = lr.install_check(ctx.root / CONNECTOR, wheel, place.work / "connector-env", place.run, ctx.lock,
+        done = lr.install_check(ctx.root / CONNECTOR, wheel, place.work / "connector-env", place, ctx.lock,
                                 ["-m", "yuki_agent_connector", "--version"])
         place.observe("connector installed")
         return done
@@ -339,8 +344,8 @@ def variant(ctx, place, build, base, name, edit, binding=None):
 
     def path():
         wheel = lr.python_wheel(unit, unit.parent / "dist", place, ctx.lock, build_python=build)
-        worker = lr.worker(unit, wheel["wheel"], unit.parent / "run-env", place.run, ctx.lock)
-        return lr.verify_stdio(worker, place.env, unit.parent, binding=binding)
+        worker = lr.worker(unit, wheel["wheel"], unit.parent / "run-env", place, ctx.lock)
+        return lr.verify_stdio(worker, place, unit.parent, binding=binding)
     return refusal(lr, path)
 
 
@@ -456,7 +461,7 @@ print(landing)
 def worker_fixtures(checks, ctx, place, base):
     def compute():
         lr = ctx.lr
-        build = lr.build_env(place.work / "build-env", place.run, ctx.lock)
+        build = lr.build_env(place.work / "build-env", place, ctx.lock)
         request = json.dumps(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "versions": {"min": {"major": 1, "minor": 0}, "max": {"major": 1, "minor": 0}},
             "required_features": ["initialize"], "manifest_revision": "template-r1", "declarations": [],
@@ -1764,6 +1769,8 @@ def run(root, output):
         with checks.judged("the language runner", "real-worker"):
             import language_runner as lr
             ctx.lr = lr
+            ctx.place = lambda name, **kw: ctx.lr.Place(budget, ctx.cfg, ctx.policy, ctx.lock, name,
+                                                        kw.pop("env", ctx.env), root=kw.pop("root", root), **kw)
         with checks.judged("the language locks", "sdk-hash"):
             locks_section(checks, ctx)
         with checks.judged("the host measurement", "desktop-total"):
@@ -1775,8 +1782,6 @@ def run(root, output):
                          "temporary folder, lies in a root the host's total measures; the run's output is in one, or "
                          "counted in each observation", bool(ctx.meter.coverage) and all(ctx.meter.coverage.values()),
                          "desktop-total", detail=ctx.meter.coverage, observed=ctx.meter.coverage)
-            ctx.place = lambda name, **kw: ctx.lr.Place(budget, ctx.cfg, ctx.policy, ctx.lock, name,
-                                                        kw.pop("env", ctx.env), root=kw.pop("root", root), **kw)
         start = len(checks.rows)
         with checks.judged("the Python stage", "real-worker"):
             record, value = python_stage(ctx)

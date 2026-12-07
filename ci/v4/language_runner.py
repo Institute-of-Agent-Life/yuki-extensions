@@ -7,11 +7,15 @@ wheel, and is checked over stdio against the published SDK's peer. Static web: n
 into a copy of its sources, the build writes dist, the dist is stamped with the sources it came from, and the
 copy, node_modules with it, is removed before the stage ends.
 
-Each stage works in a Place: a new folder under the controlled TMPDIR, an environment checked against yuki-core's
-K16 policy, a HOME and XDG roots of the stage's own in that folder, audited after the stage, and the units it builds
-checked for anything it left in them. run_stage() runs a stage between yuki-core's K16 observations. yuki-core's budget
-module, where a function needs it, arrives as an argument. ci/package.py builds Python units through python_wheel()
-in a formal_place(): the same environment and toolchain precheck, with yuki-core's K16 tools loaded for it.
+Each stage works in a Place, whose boundary is explicit rather than found by scanning afterwards: a new folder under
+the controlled TMPDIR; an environment checked against yuki-core's K16 policy once npm's configuration variables are
+read the way npm reads them; for its children a private environment, a HOME and XDG roots of the stage's own in that
+folder and nothing that carries the K16 lease; every program checked for what it is before it runs; every child in a
+process group the stage records, ends and waits out; and every stderr read from the moment its process starts. The
+private HOME is audited after the stage and the units it builds checked for anything it left in them. run_stage() runs
+a stage between yuki-core's K16 observations. yuki-core's budget module, where a function needs it, arrives as an
+argument. ci/package.py builds Python units through python_wheel() in a formal_place(): the same precheck, in the K16
+build slot this process inherited.
 """
 
 import asyncio
@@ -75,29 +79,30 @@ def env_python(env_dir):
 _FOUND = {}
 
 
-def identity(python):
-    """An interpreter's implementation and release, as it reports them."""
-    done = subprocess.run([str(python), "-I", "-c", "import json, platform, sys; "
-                           "print(json.dumps([sys.implementation.name, platform.python_version()]))"],
-                          capture_output=True, text=True, timeout=60)
-    return tuple(json.loads(done.stdout)) if done.returncode == 0 else (None, None)
+def identity(python, place):
+    """An interpreter's implementation and release, as it reports them, run as one of place's children."""
+    done = place.run([python, "-I", "-c", "import json, platform, sys; "
+                      "print(json.dumps([sys.implementation.name, platform.python_version()]))"],
+                     place.work, timeout=60, check=False)
+    return tuple(json.loads(done["stdout"])) if done["exit_code"] == 0 else (None, None)
 
 
-def interpreter(lock):
+def interpreter(lock, place):
     """The CPython the lock pins, which every uv command of the path names, so no .python-version above a unit, as
     one in a home folder above the controlled TMPDIR, can choose another: this process's interpreter when it is
-    that CPython, else the one uv finds for exactly that request, without downloading one."""
+    that CPython, else the one uv, run as one of place's children, finds for exactly that request, without
+    downloading one."""
     want, implementation = lock["python"]["version"], lock["python"]["implementation"]
     if sys.implementation.name == implementation and "{}.{}".format(*sys.version_info[:2]) == want:
         return Path(sys.executable)
     if (implementation, want) not in _FOUND:
-        done = subprocess.run(["uv", "python", "find", "--no-project", f"{implementation}@{want}"],
-                              env=dict(os.environ, UV_PYTHON_DOWNLOADS="never"), capture_output=True, text=True)
-        found = Path(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
-        name, release = identity(found) if found else (None, None)
+        done = place.run(["uv", "python", "find", "--no-project", f"{implementation}@{want}"], place.work,
+                         timeout=60, check=False)
+        found = Path(done["stdout"].strip()) if done["exit_code"] == 0 and done["stdout"].strip() else None
+        name, release = identity(found, place) if found else (None, None)
         if name != implementation or not (release or "").startswith(want + "."):
             raise Refused(f"the language path runs on CPython {want}; this process is {sys.implementation.name} "
-                          f"{platform.python_version()} and uv finds none: {done.stderr.strip()[-300:]}")
+                          f"{platform.python_version()} and uv finds none: {done['stderr'].strip()[-300:]}")
         _FOUND[(implementation, want)] = found
     return _FOUND[(implementation, want)]
 
@@ -118,71 +123,67 @@ def registered_toolchains(cfg):
 
 
 def approve(found, lock, cfg):
-    """Marks Node approved when the file it resolves to lies in a toolchain folder this host's roots register, or has
-    a SHA-256 the language lock approves for this platform, and npm approved when it is the npm-cli.js beside that
-    Node, with the lock's digest where the lock names one. A version string approves nothing."""
+    """Marks Node approved or not by the very file, before anything runs it. Where the language lock names this
+    platform's Node prefix, a node at <prefix>/bin/node when this host's roots register <prefix>/bin, and never a node
+    in another folder the roots register, as Cargo's; else a node with the SHA-256 the lock approves. npm is approved
+    when it is the npm-cli.js of that same Node install, with the lock's digest where the lock names one. A version
+    string approves nothing."""
     approvals = lock["node"].get("approved", {}).get(platform_key(), {})
     node, npm = found.get("node"), found.get("npm")
+    prefix = Path(approvals["prefix"]) if approvals.get("prefix") else None
+    registered = prefix is not None and any(f.resolve() == (prefix / "bin").resolve()
+                                            for f in registered_toolchains(cfg))
     if node is not None:
-        folders = [str(f) for f in registered_toolchains(cfg) if node["real"] and within(node["real"], f)]
-        digest = node["sha256"] is not None and node["sha256"] == approvals.get("node_sha256")
-        node.update(approved=bool(folders or digest), approved_by=(
-            f"the registered toolchain folder {folders[0]}" if folders else
-            f"the SHA-256 the language lock approves for {platform_key()}" if digest else None))
+        by_prefix = registered and node["real"] is not None and Path(node["real"]) == (prefix / "bin/node").resolve()
+        by_digest = node["sha256"] is not None and node["sha256"] == approvals.get("node_sha256")
+        node.update(approved=bool(by_prefix or by_digest), approved_by=(
+            f"the Node prefix {prefix}, whose bin this host's roots register" if by_prefix else
+            f"the SHA-256 the language lock approves for {platform_key()}" if by_digest else None))
     if npm is not None:
         beside = None
         if node is not None and node.get("approved"):
             beside = str(Path(node["real"]).parent.parent / "lib/node_modules/npm/bin/npm-cli.js")
         digest = approvals.get("npm_sha256")
         npm.update(approved=bool(beside and npm["real"] == beside and (digest is None or npm["sha256"] == digest)),
-                   approved_by=f"the npm-cli.js beside the approved node, {beside}" if beside else None)
+                   approved_by=f"the npm-cli.js of the approved node's install, {beside}" if beside else None)
     return found
 
 
-def toolchains(lock, env, need=("python", "uv", "node", "npm"), cfg=None):
-    """Each tool the path uses, as found on env's PATH: its path, the file it resolves to and that file's SHA-256, its
-    version and the version the lock pins, and for Node and npm whether the lock or this host's roots, cfg, approve
-    the very file."""
-    locked = {"python": lock["python"]["version"], "uv": lock["python"]["uv"], "node": lock["node"]["version"],
-              "npm": lock["node"]["npm"]}
-    found = {}
-    for name in need:
-        entry = {"locked": locked[name], "path": None, "real": None, "sha256": None, "version": None}
-        if name == "python":
-            try:
-                path = interpreter(lock)
-            except Refused as refused:
-                path, entry["refused"] = None, str(refused)
-            implementation, release = identity(path) if path else (None, None)
-            entry.update(version=".".join(release.split(".")[:2]) if release else None, release=release,
-                         implementation=implementation)
-            entry["matches"] = implementation == lock["python"]["implementation"] and entry["version"] == locked[name]
-        else:
-            path = shutil.which(name, path=env.get("PATH"))
-            if path:
-                done = subprocess.run([path, "--version"], env=env, capture_output=True, text=True, timeout=60)
-                text = (done.stdout or done.stderr).strip()
-                match = re.search(r"(\d+\.\d+\.\d+)", text)
-                entry["version"] = match[1] if match else text
-            entry["matches"] = entry["version"] == locked[name]
-        if path:
-            real = Path(path).resolve()
-            entry.update(path=str(path), real=str(real), sha256=sha256(real))
-        found[name] = entry
-    return approve(found, lock, cfg)
-
-
 def require(found):
+    unapproved = [f"{name} at {t['real']} (SHA-256 {t['sha256']})" for name, t in found.items()
+                  if "approved" in t and not t["approved"]]
+    if unapproved:
+        raise Refused("toolchains neither this host's registered toolchain nor approved by the language lock, so "
+                      "none of them ran: " + ", ".join(unapproved) + "; a version string approves nothing")
     wrong = {name: (t["version"], t["locked"]) for name, t in found.items() if not t["matches"]}
     if wrong:
         raise Refused("toolchains other than the lock pins: " + ", ".join(
             f"{name} {have or 'missing'} (pinned {want})" for name, (have, want) in wrong.items()))
-    unapproved = [f"{name} at {t['real']} (SHA-256 {t['sha256']})" for name, t in found.items()
-                  if "approved" in t and not t["approved"]]
-    if unapproved:
-        raise Refused("toolchains neither this host's registered toolchain nor approved by the language lock: "
-                      + ", ".join(unapproved) + "; a version string approves nothing")
     return found
+
+
+def npm_config(env):
+    """env with each npm configuration variable under one name, as npm reads its environment: any case of the
+    npm_config_ prefix; the key lowercased, every underscore but a leading one read as a dash; a //registry key as
+    it is; an empty value ignored. The name kept is npm_config_ and the key with its dashes as underscores, the
+    spelling yuki-core's policy and the language lock name. Two spellings of one key with different values are a
+    problem, since which one npm takes depends on the environment's order. Returns (env, problems)."""
+    found, spelled, problems = {}, {}, []
+    for name, value in env.items():
+        if name[:11].lower() != "npm_config_":
+            found[name] = value
+            continue
+        key = name[11:]
+        if not key.startswith("//"):
+            key = (key[:1] + key[1:].replace("_", "-")).lower()
+        if value == "":
+            continue
+        kept = "npm_config_" + (key if key.startswith("//") else key.replace("-", "_"))
+        if kept in spelled and found[kept] != value:
+            problems.append(f"{spelled[kept]} and {name} both set npm's {key}, to different values")
+        spelled.setdefault(kept, name)
+        found[kept] = found.get(kept, value)
+    return found, problems
 
 
 # ---------------------------------------------------------------- stage places
@@ -288,46 +289,61 @@ def end_group(pgid, leader=None, grace=5.0):
     raise Refused(f"process group {pgid} is still running after SIGKILL")
 
 
-def processes_under(path):
-    """The processes whose command line names path: what a stage started there and left running. Refused when the
-    process table cannot be read: that is no empty table."""
-    done = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+def process_table():
+    """(pid, process group, command line) for every process. Refused when the process table cannot be read: that is
+    no empty table."""
+    done = subprocess.run(["ps", "-eo", "pid=,pgid=,args="], capture_output=True, text=True)
     if done.returncode or not done.stdout.strip():
         raise Refused(f"the process table cannot be read: ps exited {done.returncode}: {done.stderr.strip()[-300:]}")
     found = []
     for line in done.stdout.splitlines():
-        pid, _, args = line.strip().partition(" ")
-        if str(path) in args and pid.isdigit() and int(pid) != os.getpid():
-            found.append(f"{pid} {args[:300]}")
+        pid, pgid, args = (line.split(None, 2) + ["", ""])[:3]
+        if pid.isdigit() and pgid.isdigit():
+            found.append((int(pid), int(pgid), args[:300]))
     return found
+
+
+def processes_under(path):
+    """The processes whose command line names path, as a diagnosis: a stage ends only the process groups it started,
+    never a process for what its command line says."""
+    return [f"{pid} {args}" for pid, _, args in process_table() if str(path) in args and pid != os.getpid()]
 
 
 class Place:
     """One stage's place: a new folder under the controlled TMPDIR, the environment its tools get, and what the
-    stage must not change outside it. Refused when env sends a cache, a temporary folder, a venv or an npm prefix
-    outside the host's controlled environment.
+    stage must not change outside it. Refused when env, its npm configuration read as npm reads it, sends a cache, a
+    temporary folder, a venv or an npm prefix outside the host's controlled environment.
 
-    The stage's children get a HOME and XDG roots of the place's own, so a tool that ignores its cache variable
-    writes into the place, which K16 measures, and the audit finds it there by reading that HOME whole. The user's
-    real home is never read: what another program writes there is not the stage's. A child that ignores HOME and
-    writes to an absolute path elsewhere is not observed."""
+    The stage's children get the place's environment and no other: a HOME and XDG roots of the place's own, so a
+    tool that ignores its cache variable writes into the place, which K16 measures, and the audit finds it there by
+    reading that HOME whole; and nothing that carries the run's K16 lease. The user's real home is never read: what
+    another program writes there is not the stage's. A child that ignores HOME and writes to an absolute path
+    elsewhere is not observed. Every child starts in a process group of its own, which the place holds in groups
+    until it has seen the group empty, and ends at the latest when it is reclaimed: a process that leaves its group
+    is not the stage's to end, and is only named."""
 
     def __init__(self, budget, cfg, policy, lock, name, env, root=ROOT, scope=()):
-        problems = budget.check_env(env, policy, cfg["controlled_root"], cfg["env_root"])
+        env, problems = npm_config(env)
+        problems += budget.check_env(env, policy, cfg["controlled_root"], cfg["env_root"])
         for variable in lock["contained_env"]:
             value = env.get(variable)
             if value and not within(value, cfg["env_root"]):
                 problems.append(f"{variable} resolves outside the controlled environment: {Path(value).resolve()}")
+        token = env.get("YUKI_V4_LEASE")
+        carrying = {k for k, v in env.items() if token and token in v and k != "YUKI_V4_LEASE"}
+        needed = sorted(carrying & {"PATH", *policy["required_env"]})
+        if needed:
+            problems.append(f"{', '.join(needed)} carry the run's K16 lease token, which no child may be given")
         if problems:
             raise Refused(f"the {name} stage's environment leaves the controlled roots: " + "; ".join(problems))
         self.budget, self.cfg, self.name, self.lock = budget, cfg, name, lock
         self.root, self.scope = Path(root), tuple(scope)
         self.work = Path(tempfile.mkdtemp(prefix=f"yuki-{name}-", dir=env["TMPDIR"])).resolve()
-        self.env = {k: v for k, v in env.items() if k not in lock["stripped_env"]}
+        self.env = {k: v for k, v in env.items() if k not in lock["stripped_env"] and k not in carrying}
         self.env.update(lock["stage_env"])
         self.env.update(private_env(self.work))
         self.home = Path(self.env["HOME"])
-        self.commands, self.reclaimed, self.left_running, self.groups = [], False, [], []
+        self.commands, self.reclaimed, self.left_running, self.groups, self.naming = [], False, [], [], []
         self.meter = None  # run_stage's, while the stage runs
         self.places = default_places(self.home, self.env, lock)
         self.before = snapshot({"HOME": self.home})
@@ -359,10 +375,12 @@ class Place:
             stdout, stderr = process.communicate()
         except BaseException:
             end_group(process.pid, process)
+            self.groups.remove(process.pid)
             raise
         empty = group_gone(process.pid)
         if not empty:
             end_group(process.pid)
+        self.groups.remove(process.pid)
         record = {"command": command, "cwd": str(cwd), "exit_code": process.returncode,
                   "seconds": round(time.perf_counter() - start, 3), "group_empty": empty,
                   "stdout": stdout[-3000:], "stderr": stderr[-3000:]}
@@ -371,9 +389,63 @@ class Place:
             raise CommandFailed(record if empty else dict(record, stderr=record["stderr"] + "\nleft its group running"))
         return dict(record, stdout=stdout, stderr=stderr)
 
+    def toolchains(self, need=("python", "uv", "node", "npm")):
+        """Each tool the path uses, as the place's PATH finds it: its path, the file it resolves to and that file's
+        SHA-256, its version and the version the lock pins, and for Node and npm whether the lock or this host's roots
+        approve the very file. Node and npm are judged before anything runs them: one not approved never runs, not
+        even for --version. What runs, runs as the stage's other children do."""
+        lock = self.lock
+        locked = {"python": lock["python"]["version"], "uv": lock["python"]["uv"], "node": lock["node"]["version"],
+                  "npm": lock["node"]["npm"]}
+        found = {}
+        for name in need:
+            entry = found[name] = {"locked": locked[name], "path": None, "real": None, "sha256": None,
+                                   "version": None}
+            if name == "python":
+                try:
+                    path = interpreter(lock, self)
+                except Refused as refused:
+                    path, entry["refused"] = None, str(refused)
+            else:
+                path = shutil.which(name, path=self.env.get("PATH"))
+            if path:
+                real = Path(path).resolve()
+                entry.update(path=str(path), real=str(real), sha256=sha256(real))
+        approve(found, lock, self.cfg)
+        for name, entry in found.items():
+            if entry["path"] is None or entry.get("approved") is False:
+                pass
+            elif name == "python":
+                implementation, release = identity(entry["path"], self)
+                entry.update(version=".".join(release.split(".")[:2]) if release else None, release=release,
+                             implementation=implementation)
+            else:
+                done = self.run([entry["path"], "--version"], self.work, timeout=60, check=False)
+                text = (done["stdout"] or done["stderr"]).strip()
+                match = re.search(r"(\d+\.\d+\.\d+)", text)
+                entry["version"] = match[1] if match else text
+            entry["matches"] = entry["version"] == locked[name] and (
+                name != "python" or entry.get("implementation") == lock["python"]["implementation"])
+        return found
+
     def require(self, need):
         """The tools need names, as this place's PATH finds them, refused unless the lock pins and approves them."""
-        return require(toolchains(self.lock, self.env, need, self.cfg))
+        return require(self.toolchains(need))
+
+    def npm_dirs(self, cwd):
+        """npm's cache and logs folders as the installed npm resolves them in cwd, from every source of its
+        configuration, its environment, npmrc files and its own defaults: Refused unless both lie in the controlled
+        environment. npm makes its cache folder as it loads, so an npmrc that moves it outside leaves an empty folder
+        there before the refusal; with --logs-max=0 it writes no log."""
+        done = self.run(["npm", "config", "list", "--json", "--logs-max=0"], cwd, timeout=120)
+        config = json.loads(done["stdout"])
+        dirs = {"cache": Path(config["cache"])}
+        dirs["logs-dir"] = Path(config.get("logs-dir") or dirs["cache"] / "_logs")
+        outside = [f"{key} {path}" for key, path in dirs.items() if not within(path, self.cfg["env_root"])]
+        if outside:
+            raise Refused(f"npm, as it is configured in {cwd}, would write outside the controlled environment: "
+                          + ", ".join(outside))
+        return {key: str(path) for key, path in dirs.items()}
 
     def observe(self, label):
         """One more K16 observation, at a moment the stage knows its output is largest (npm's node_modules, a whole
@@ -382,26 +454,26 @@ class Place:
             self.meter()
             self.meter.rows[-1]["mark"] = label
 
+    def end_groups(self):
+        """Every process group the stage started and has not seen empty, ended and waited out, grandchildren with
+        it; each one still running is named in left_running, with its processes."""
+        for pgid in list(self.groups):
+            if not group_gone(pgid):
+                members = [f"{pid} {args}" for pid, group, args in process_table() if group == pgid]
+                self.left_running.append(f"process group {pgid}: " + ("; ".join(members) or "its processes exited "
+                                                                       "as it was listed"))
+            end_group(pgid)
+            self.groups.remove(pgid)
+
     def reclaim(self):
-        """The place removed, its private HOME audited first, once every process group it started and every process
-        naming it is seen gone; Refused, the place kept, while one still runs."""
+        """The place removed, its private HOME audited first, once every process group it started is ended and seen
+        gone. The processes whose command line names the place are listed, a diagnosis, never ended."""
+        if self.reclaimed:
+            return
         if self.audited is None:
             self.audited = self.audit()
-        for pgid in self.groups:
-            end_group(pgid)
-        left = processes_under(self.work)
-        self.left_running = self.left_running or left
-        for line in left:
-            try:
-                os.kill(int(line.split()[0]), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        deadline = time.monotonic() + 10
-        while left and time.monotonic() < deadline:
-            time.sleep(0.05)
-            left = processes_under(self.work)
-        if left:
-            raise Refused(f"the {self.name} stage's place is kept: still running there: " + "; ".join(left))
+        self.end_groups()
+        self.naming = processes_under(self.work)
         shutil.rmtree(self.work, ignore_errors=True)
         self.reclaimed = not self.work.exists()
         after = self.cache_bytes()
@@ -428,8 +500,8 @@ class Place:
 
     def describe(self):
         return {"name": self.name, "work": str(self.work), "reclaimed": self.reclaimed, "commands": self.commands,
-                "left_running": self.left_running, "cache_growth_bytes": self.cache_growth,
-                "cache_before_bytes": self.cache_before,
+                "left_running": self.left_running, "processes_naming_the_place": self.naming,
+                "cache_growth_bytes": self.cache_growth, "cache_before_bytes": self.cache_before,
                 "audit": {"private_home": str(self.home), "entries_at_open": len(self.before["HOME"]["entries"]),
                           "controlled_caches": {name: self.env[name] for name in CACHES}}}
 
@@ -586,7 +658,7 @@ def run_stage(budget, policy, place, work, meter, category, interval=1.0, planne
             result["traceback"] = traceback.format_exc()[-4000:]
             raise
         finally:
-            place.left_running = processes_under(place.work)
+            place.end_groups()
     began = time.perf_counter()
     try:
         record = budget.stage(place.name, body, meter, policy, cleanup=place.reclaim, interval=interval)
@@ -625,7 +697,7 @@ def normalised(name):
     return name.lower().replace("_", "-").replace(".", "-")
 
 
-def build_env(directory, run, lock):
+def build_env(directory, place, lock):
     """A build environment holding the hatchling closure alone, installed by hash; its interpreter. Refused when what
     uv lists installed there is not that closure, by name and version: a package more or less is not the lock's."""
     directory = Path(directory)
@@ -633,10 +705,10 @@ def build_env(directory, run, lock):
     requirements = directory.parent / f"{directory.name}.requirements.txt"
     requirements.write_text("".join(f"{name}=={p['version']} --hash=sha256:{p['sha256']}\n"
                                     for name, p in sorted(build_closure(lock).items())), encoding="utf-8")
-    run(["uv", "venv", "--python", interpreter(lock), str(directory)], directory.parent)
-    run(["uv", "pip", "install", "--python", env_python(directory), "--require-hashes", "-r", requirements],
-        directory.parent)
-    listed = run(["uv", "pip", "list", "--python", env_python(directory), "--format", "json"], directory.parent)
+    place.run(["uv", "venv", "--python", interpreter(lock, place), str(directory)], directory.parent)
+    place.run(["uv", "pip", "install", "--python", env_python(directory), "--require-hashes", "-r", requirements],
+              directory.parent)
+    listed = place.run(["uv", "pip", "list", "--python", env_python(directory), "--format", "json"], directory.parent)
     held = {normalised(p["name"]): p["version"] for p in json.loads(listed["stdout"])}
     want = {normalised(name): p["version"] for name, p in build_closure(lock).items()}
     if held != want:
@@ -663,8 +735,8 @@ def python_wheel(unit, out, place, lock, build_python=None):
     if names_sdk(unit, lock):
         sdk_check(unit, lock)
     if build_python is None:
-        build_python = build_env(Path(tempfile.mkdtemp(prefix="build-env-", dir=place.work)), place.run, lock)
-    place.run(["uv", "lock", "--check", "--offline", "--python", interpreter(lock)], unit)
+        build_python = build_env(Path(tempfile.mkdtemp(prefix="build-env-", dir=place.work)), place, lock)
+    place.run(["uv", "lock", "--check", "--offline", "--python", interpreter(lock, place)], unit)
     place.run(["uv", "build", "--no-sources", "--no-build-isolation", "--python", build_python, "--out-dir", out],
               unit)
     wheels, sdists = sorted(out.glob("*.whl")), sorted(out.glob("*.tar.gz"))
@@ -709,21 +781,22 @@ class Worker:
                 "wheel_sha256": sha256(self.wheel), "argv": self.argv}
 
 
-def install_env(unit, directory, run, lock, offline):
+def install_env(unit, directory, place, lock, offline):
     """An environment of its own with the unit's locked dependencies, by hash; its interpreter."""
     directory = Path(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     requirements = directory.parent / f"{directory.name}.requirements.txt"
-    run(["uv", "venv", "--python", interpreter(lock), str(directory)], directory.parent)
-    run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--python", interpreter(lock),
-         "--output-file", requirements], unit)
+    python = interpreter(lock, place)
+    place.run(["uv", "venv", "--python", python, str(directory)], directory.parent)
+    place.run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--python", python,
+               "--output-file", requirements], unit)
     index = ["--no-index"] if offline else []
-    run(["uv", "pip", "install", "--python", env_python(directory), "--require-hashes", *index, "-r", requirements],
-        unit)
+    place.run(["uv", "pip", "install", "--python", env_python(directory), "--require-hashes", *index, "-r",
+               requirements], unit)
     return env_python(directory)
 
 
-def worker(unit, wheel, directory, run, lock):
+def worker(unit, wheel, directory, place, lock):
     """The unit's worker installed in an environment of its own: plugin.toml's program must be a console script of
     the unit's pyproject.toml whose module the unit's own wheel holds. Its dependencies come by hash from uv.lock,
     with no index, so the SDK can only be the vendored release wheel, which is checked against its release before
@@ -743,18 +816,18 @@ def worker(unit, wheel, directory, run, lock):
         raise Refused(f"the console script {program} runs {module}, which the unit's own wheel {wheel.name} does not "
                       "hold: the worker would be another package's, or none")
     sdk_check(unit, lock)  # the release's digest, before anything is installed
-    python = install_env(unit, directory, run, lock, offline=True)
-    run(["uv", "pip", "install", "--python", python, "--no-deps", "--no-index", wheel], unit)
+    python = install_env(unit, directory, place, lock, offline=True)
+    place.run(["uv", "pip", "install", "--python", python, "--no-deps", "--no-index", wheel], unit)
     binding = {"namespace": f"{plugin['id']}.plugin", "manifest_revision": f"{plugin['id']}-r1",
                "grants": list(plugin.get("grants", [])), "declarations": []}
     return Worker(unit, program, module, Path(directory), wheel, binding)
 
 
-def install_check(unit, wheel, directory, run, lock, smoke):
+def install_check(unit, wheel, directory, place, lock, smoke):
     """The unit's wheel installed alone, with its locked dependencies by hash, and started: smoke's result."""
-    python = install_env(unit, directory, run, lock, offline=False)
-    run(["uv", "pip", "install", "--python", python, "--no-deps", "--no-index", wheel], unit)
-    done = run([python, "-I", *smoke], Path(directory).parent, check=False)
+    python = install_env(unit, directory, place, lock, offline=False)
+    place.run(["uv", "pip", "install", "--python", python, "--no-deps", "--no-index", wheel], unit)
+    done = place.run([python, "-I", *smoke], Path(directory).parent, check=False)
     return {"exit_code": done["exit_code"], "stdout": done["stdout"][-2000:], "stderr": done["stderr"][-2000:],
             "wheel": Path(wheel).name}
 
@@ -771,37 +844,41 @@ def executable(pid):
     return os.readlink(f"/proc/{pid}/exe")
 
 
-def reference_executable(python, env):
-    """What a process of the run environment's interpreter executes, as executable() reads it."""
-    process = subprocess.Popen([str(python), "-I", "-c", "import sys; sys.stdin.read()"], env=env,
-                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def reference_executable(python, place):
+    """What a process of the run environment's interpreter, one of place's children, executes, as executable() reads
+    it."""
+    process = subprocess.Popen([str(python), "-I", "-c", "import sys; sys.stdin.read()"], cwd=place.work,
+                               env=place.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+    place.groups.append(process.pid)
     try:
         return executable(process.pid)
     finally:
-        process.kill()
-        process.wait()
+        process.stdin.close()
+        end_group(process.pid, process, grace=0)
+        place.groups.remove(process.pid)
 
 
-def verify_stdio(worker, env, cwd, binding=None):
-    """The worker against the published SDK's own peer over stdio: both initiate and agree, each answers every deny
-    fault with its code, the worker's process is the run environment's CPython, and a restart works both ways."""
+def verify_stdio(worker, place, cwd, binding=None):
+    """The worker against the published SDK's own peer over stdio, both place's children: both initiate and agree,
+    each answers every deny fault with its code, the worker's process is the run environment's CPython, and a restart
+    works both ways. A side that leaves a process running in its group once it exits is refused."""
     from handshake_wire import crosswire
     binding = binding or worker.binding
     cwd = Path(cwd)
     binding_file = cwd / f"binding-{uuid.uuid4().hex[:8]}.json"
     binding_file.write_text(json.dumps(binding), encoding="utf-8")
-    contract = json.loads(subprocess.run(
-        [str(worker.python), "-I", "-c", "import json; from yuki_plugin_sdk.generated import CONTRACT; "
-         "print(json.dumps(CONTRACT))"], env=env, capture_output=True, text=True, check=True).stdout)
+    contract = json.loads(place.run(
+        [worker.python, "-I", "-c", "import json; from yuki_plugin_sdk.generated import CONTRACT; "
+         "print(json.dumps(CONTRACT))"], cwd, timeout=60)["stdout"])
     index = {"schema_revision": contract["schema_revision"], "methods": contract["methods"]}
     errors = contract["errors"]
     consumer = [*worker.argv, str(binding_file)]
     host = [str(worker.python), "-I", "-m", "yuki_plugin_sdk.peer", "--binding", str(binding_file), "--initiate"]
-    expected = reference_executable(worker.python, env)
-    identity = json.loads(subprocess.run(
-        [str(worker.python), "-I", "-c", "import json, platform, sys; print(json.dumps({'implementation': "
-         "sys.implementation.name, 'version': platform.python_version()}))"], env=env, capture_output=True,
-        text=True, check=True).stdout)
+    expected = reference_executable(worker.python, place)
+    identity = json.loads(place.run(
+        [worker.python, "-I", "-c", "import json, platform, sys; print(json.dumps({'implementation': "
+         "sys.implementation.name, 'version': platform.python_version()}))"], cwd, timeout=60)["stdout"])
     seen = []
 
     def inspect(start):
@@ -817,8 +894,9 @@ def verify_stdio(worker, env, cwd, binding=None):
 
     def wire(start):
         try:
-            return asyncio.run(asyncio.wait_for(crosswire(consumer, host, cwd, binding, index, errors, env,
-                                                          optional=[], inspect=inspect(start)), timeout=60))
+            return asyncio.run(asyncio.wait_for(crosswire(consumer, host, cwd, binding, index, errors, place.env,
+                                                          optional=[], inspect=inspect(start),
+                                                          started=place.groups), timeout=60))
         except Refused:
             raise
         except Exception as error:  # what the wire saw is the refusal
@@ -837,7 +915,7 @@ def verify_stdio(worker, env, cwd, binding=None):
     restart = {}
     for label, killed in (("worker_killed", "consumer"), ("host_killed", "producer_peer")):
         try:
-            outcome = asyncio.run(asyncio.wait_for(interrupted(consumer, host, cwd, env, killed,
+            outcome = asyncio.run(asyncio.wait_for(interrupted(consumer, host, cwd, place, killed,
                                                                inspect(f"{label} restart's interrupted")), timeout=60))
         except Refused:
             raise
@@ -855,16 +933,15 @@ def verify_stdio(worker, env, cwd, binding=None):
             "deny": deny, "restart": restart, "binding": binding}
 
 
-async def interrupted(consumer, host, cwd, env, killed, inspect):
-    """Both sides start and send their requests, each gets the other's, and one side dies before the other's request
-    is answered: the survivor must exit non-zero, saying a request is pending, once its stdin closes. inspect gets
-    each side's process ID once both have sent their request."""
-    processes = {}
+async def interrupted(consumer, host, cwd, place, killed, inspect):
+    """Both sides start, place's children, and send their requests, each gets the other's, and one side dies before
+    the other's request is answered: the survivor must exit non-zero, saying a request is pending, once its stdin
+    closes. inspect gets each side's process ID once both have sent their request."""
+    from handshake_wire import end_all, exited, left_running, start
+    processes, stderr = {}, {}
     try:
         for label, command in (("consumer", consumer), ("producer_peer", host)):
-            processes[label] = await asyncio.create_subprocess_exec(
-                *map(str, command), cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, start_new_session=True)
+            processes[label], stderr[label] = await start(command, cwd, place.env, place.groups)
         requests = {label: await p.stdout.readline() for label, p in processes.items()}
         inspect({label: process.pid for label, process in processes.items()})
         for label, other in (("consumer", "producer_peer"), ("producer_peer", "consumer")):
@@ -874,18 +951,17 @@ async def interrupted(consumer, host, cwd, env, killed, inspect):
         await processes["producer_peer"].stdout.readline()
         await processes["consumer"].stdout.readline()
         processes[killed].kill()
-        await processes[killed].wait()
-        survivor = processes["producer_peer" if killed == "consumer" else "consumer"]
-        survivor.stdin.close()
-        code = await asyncio.wait_for(survivor.wait(), timeout=20)
-        stderr = (await survivor.stderr.read()).decode(errors="replace")
+        await exited(processes[killed])
+        alive = "producer_peer" if killed == "consumer" else "consumer"
+        processes[alive].stdin.close()
+        code = await asyncio.wait_for(exited(processes[alive]), timeout=20)
+        if left := await left_running(processes):
+            raise RuntimeError(f"{' and '.join(left)} left a process running in its process group once it exited")
+        text = await stderr[alive].text()
         return {"killed": "worker" if killed == "consumer" else "host", "survivor_exit": code,
-                "pending_reported": "pending" in stderr.lower(), "survivor_stderr": stderr.strip()[-400:]}
+                "pending_reported": "pending" in text.lower(), "survivor_stderr": text.strip()[-400:]}
     finally:
-        for process in processes.values():
-            if process.returncode is None:
-                process.kill()
-            await process.wait()
+        await end_all(processes.values(), stderr.values(), place.groups)
 
 
 # ---------------------------------------------------------------- static web
@@ -950,6 +1026,7 @@ def static_dist(unit, out, place, lock):
     for relative in sources:
         (copy / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(Path(unit) / relative, copy / relative)
+    tools["npm"]["dirs"] = place.npm_dirs(copy)
     place.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], copy)
     place.observe("node_modules installed")
     modules = copy / "node_modules"
