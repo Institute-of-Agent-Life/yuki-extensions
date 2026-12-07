@@ -33,6 +33,9 @@ import tomllib
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci/v4"))
+from case_kit import Checks, blob, held_slot, write  # noqa: E402
+
 CARD = "EXT-072"
 # The six retained units, by path, with their package names.
 MEMBERS = {
@@ -198,39 +201,6 @@ TOOLCHAIN = ("cargo", "rustc", "rustup")
 # The check of --out, by the name a nested run's assertions give it.
 OUT_SCAN = ("nothing this run wrote under --out is a crate or a target directory, so the repository scans find "
             "the same whether --out is inside the repository or outside it")
-NO_SLOT = ("EXT-072 builds Rust, so it runs only in the host's K16 build slot: start it through the slot's holder "
-           "(devrun on the Mac, or yuki-core's ci/check.py or ci/windows.py), which passes its lease in "
-           "YUKI_V4_LEASE")
-
-
-class Checks:
-    """Every check, in order. A failed check is recorded and the run goes on; failures() names them."""
-
-    def __init__(self):
-        self.rows = []
-
-    def check(self, name, ok, k00=None, detail=None, observed=None):
-        """observed is what the check saw, recorded whether it passed or not; detail only when it failed."""
-        row = {"name": name, "passed": bool(ok), **({"k00": k00} if k00 else {}),
-               **({"observed": observed} if observed is not None else {})}
-        if not ok and detail is not None:
-            row["detail"] = str(detail)[:2000]
-        self.rows.append(row)
-        return bool(ok)
-
-    def equal(self, name, actual, expected, k00=None):
-        return self.check(name, actual == expected, k00, f"{actual!r} != {expected!r}")
-
-    @contextlib.contextmanager
-    def judged(self, name, k00=None):
-        """A check that fails, rather than stops the run, when what it needs cannot be had."""
-        try:
-            yield
-        except Exception as error:  # the check names what could not be judged and why
-            self.check(name + " (could not be judged)", False, k00, f"{type(error).__name__}: {error}")
-
-    def failures(self):
-        return [row["name"] for row in self.rows if not row["passed"]]
 
 
 def sha(data):
@@ -283,25 +253,6 @@ class Cargo:
                     cwd=cwd, check=check)
 
 
-def held_slot(root):
-    """The host's build slot this run inherited, verified before its first cargo command through yuki-core's
-    K16 tools at the commit ci/v4/core-tools.lock.json pins: the token in YUKI_V4_LEASE must be the live
-    generation's. Raises RuntimeError, saying so, for a run that has no token or one that holds no slot."""
-    token = os.environ.get("YUKI_V4_LEASE")
-    if not token:
-        raise RuntimeError(NO_SLOT + "; this run has none")
-    import core_tools
-    tools = core_tools.load()
-    budget = tools.budget
-    cfg = budget.host(budget.load_roots(), None, tools.workspace)
-    try:
-        holder = budget.held_by(cfg["lock"], token, budget.load_policy())
-    except budget.Busy as error:
-        raise RuntimeError(f"{NO_SLOT}; the token this run has holds no build slot: {error}") from None
-    return {"slot": "inherited", "host": cfg["name"], "holder": holder.get("owner"),
-            "core_tools": tools.lock["commit"]}
-
-
 def carried_fixture(checks, root, work, slot):
     """Where no git can run, as in a snapshot without it, the core tools carried beside the checkout still verify
     this run's build slot: core_tools finds no main checkout, as where git cannot tell, loads the carried copy,
@@ -324,17 +275,6 @@ def carried_fixture(checks, root, work, slot):
     checks.check("with no git to run, the core tools carried beside the checkout find no main checkout, as where git "
                  "cannot tell, and verify this run's build slot", found == {
                      "workspace": None, "carried": True, "holder": slot["holder"]}, detail=found or done.stderr[-1500:])
-
-
-def blob(root, path):
-    """A tracked file's bytes: from the working tree, else from HEAD when a sparse checkout left it out."""
-    file = root / path
-    if file.is_file():
-        return file.read_bytes()
-    found = subprocess.run(["git", "-C", str(root), "cat-file", "blob", "HEAD:" + path], capture_output=True)
-    if found.returncode:
-        raise FileNotFoundError(f"{path} is neither in the working tree nor at HEAD")
-    return found.stdout
 
 
 # ---------------------------------------------------------------- private targets
@@ -789,7 +729,7 @@ def nested_run(root, work, label, slot, *patches):
         raise RuntimeError("a nested run downloads no published package")
     with contextlib.ExitStack() as stack:
         for patch in [mock.patch.dict(os.environ, {NESTED: "1"}),
-                      mock.patch.dict(globals(), {"download": no_package, "held_slot": lambda _: slot}), *patches]:
+                      mock.patch.dict(globals(), {"download": no_package, "held_slot": lambda *_: slot}), *patches]:
             stack.enter_context(patch)
         with contextlib.suppress(AssertionError):
             run(root, out)
@@ -1191,24 +1131,6 @@ def graph_bytes(meta, packages, artifacts, root, shared):
                     "SDK crate for an SDK the workspace takes from a path"}
 
 
-def public(value, places):
-    """value with every host path this run knows written as its placeholder: evidence names no host path."""
-    if isinstance(value, str):
-        for path, name in places:
-            value = value.replace(path, name)
-        return value
-    if isinstance(value, dict):
-        return {public(k, places): public(v, places) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [public(v, places) for v in value]
-    return value
-
-
-def write(output, name, value, places):
-    text = json.dumps(public(value, places), indent=2, ensure_ascii=False)
-    (output / name).write_bytes((text + "\n").encode())
-
-
 def scannable(folder):
     """Each crate manifest and target directory under folder, by its path there: what the repository scans count."""
     return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*")
@@ -1305,7 +1227,7 @@ def run(root, output):
     parity = {"card": CARD}
     slot, gateways, proven = None, {}, False
     try:
-        slot = held_slot(root)  # before anything else runs, cargo above all
+        slot = held_slot(root, CARD)  # before anything else runs, cargo above all
         # Before anything that starts cargo, fixtures included: a lock that fails it starts none.
         with checks.judged("the root lock", "members"):
             proven, report["members"]["lock"] = lock_section(checks, root)
