@@ -50,13 +50,14 @@ def core():
     return _TOOLS[0]
 
 
-def held_slot(root, card):
+def held_slot(root, card, env=None):
     """The host's build slot this run inherited, verified before its first build command through yuki-core's K16
-    tools at the commit ci/v4/core-tools.lock.json pins: the token in YUKI_V4_LEASE must be the live generation's.
-    Raises RuntimeError, saying so, for a run that has no token or one that holds no slot."""
+    tools at the commit ci/v4/core-tools.lock.json pins: the token in YUKI_V4_LEASE, of env or else this process's,
+    must be the live generation's. Raises RuntimeError, saying so, for a run that has no token or one that holds no
+    slot."""
     refusal = (f"{card} runs only in the host's K16 build slot: start it through the slot's holder (devrun on the "
                "Mac, or yuki-core's ci/check.py or ci/windows.py), which passes its lease in YUKI_V4_LEASE")
-    token = os.environ.get("YUKI_V4_LEASE")
+    token = (os.environ if env is None else env).get("YUKI_V4_LEASE")
     if not token:
         raise RuntimeError(refusal + "; this run has none")
     tools = core()

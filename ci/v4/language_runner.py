@@ -516,14 +516,19 @@ class Place:
 
 
 def formal_place(name, root=ROOT, scope=(), env=None):
-    """A Place for a build outside a case, as ci/package.py makes: yuki-core's K16 tools for this process, this
-    host's roots and policy, and this process's environment, under the precheck every stage passes."""
-    from case_kit import core
+    """A Place for a build outside a case, as ci/package.py makes: in the host's K16 build slot this process
+    inherited, verified before anything else; yuki-core's K16 tools for this process, this host's roots and policy,
+    and this process's environment, under the precheck every stage passes."""
+    from case_kit import core, held_slot
+    env = dict(os.environ if env is None else env)
+    try:
+        held_slot(root, "ci/package.py", env)
+    except RuntimeError as error:
+        raise Refused(str(error)) from None
     tools = core()
     budget = tools.budget
     cfg = budget.host(budget.load_roots(), None, tools.workspace)
-    return Place(budget, cfg, budget.load_policy(), load_lock(), name, dict(os.environ if env is None else env),
-                 root=root, scope=scope)
+    return Place(budget, cfg, budget.load_policy(), load_lock(), name, env, root=root, scope=scope)
 
 
 def measuring_roots(budget, cfg):
