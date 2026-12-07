@@ -1205,30 +1205,99 @@ def lease_fixture(checks, ctx, base):
     return found or error
 
 
+def first_stage(host):
+    """A measured host's first stage, as the receipts state it."""
+    return (host.get("stages") or [None])[0] if "stages" in host else next(iter(host["runs"].values()))
+
+
+def first_reading(host):
+    """The first reading of a measured host's first measured category."""
+    category = next(c for c in host["categories"].values() if c.get("status") == "measured")
+    return next(iter(category["readings"].values()))
+
+
+# Each claim the receipts must not make, as an edit of a copy of them: the edit, and the words its refusal names.
+CLAIMS = {
+    "a measured stage without its peak": (lambda r: first_stage(r["cards"]["DESK-001"]["hosts"]["mac"]).pop(
+        "peak_observed"), "peak_observed"),
+    "a pending value marked calibrated": (lambda r: r["cards"]["DESK-001"]["pending"][0].__setitem__(
+        "status", "calibrated"), "pending"),
+    "a measured host without its evidence": (lambda r: r["cards"]["CORE-061"]["hosts"]["mac"].__setitem__(
+        "evidence", []), "evidence"),
+    "EXT-072 removed from the receipts": (lambda r: r["cards"].pop("EXT-072"), "EXT-072"),
+    "a category and host claimed measured without a reading": (
+        lambda r: r["cards"]["CORE-061"]["hosts"]["hjw-linux"]["categories"]["core_target"].__setitem__(
+            "readings", {}), "core_target"),
+    "an evidence digest that is no SHA-256": (lambda r: r["cards"]["CORE-061"]["hosts"]["mac"]["evidence"][0].__setitem__(
+        "sha256", "1a01193e"), "SHA-256"),
+    "a reading from a file outside the host's evidence": (lambda r: first_reading(
+        r["cards"]["DESK-001"]["hosts"]["mac"]).__setitem__("file", "{operator}/desk-001/elsewhere.json"), "evidence"),
+    "a reading with no place in its file": (lambda r: first_reading(r["cards"]["CORE-061"]["hosts"]["mac"]).pop(
+        "path"), "path"),
+    "a stage that did not pass": (lambda r: first_stage(r["cards"]["EXT-072"]["hosts"]["mac"]).__setitem__(
+        "status", "fail"), "pass"),
+    "a host without the policy SHA-256 it was measured under": (
+        lambda r: r["cards"]["DESK-001"]["hosts"]["hjw-linux"].pop("policy_sha256"), "policy"),
+    "a card whose measured commit is its PR head": (lambda r: r["cards"]["CORE-061"].__setitem__(
+        "measured_commit", r["cards"]["CORE-061"]["pr_head"]), "measured"),
+}
+
+
 def calibration_fixture(checks, ctx):
-    """Calibration inputs that claim a measurement they do not hold are refused."""
+    """Calibration inputs that claim a measurement they do not hold are refused, each naming what it lacks."""
     def compute():
         receipts = json.loads(blob(ctx.root, RECEIPTS))
         claims = {}
-        unmeasured = json.loads(json.dumps(receipts))
-        next(iter(unmeasured["cards"]["DESK-001"]["hosts"].values()))["runs"]["cold"].pop("peak_observed")
-        claims["a measured run without its peak"] = calibration_problems(unmeasured)
-        pending = json.loads(json.dumps(receipts))
-        pending["cards"]["DESK-001"]["pending"][0]["status"] = "calibrated"
-        claims["a pending value marked calibrated"] = calibration_problems(pending)
-        unsourced = json.loads(json.dumps(receipts))
-        next(iter(unsourced["cards"]["CORE-061"]["hosts"].values()))["evidence"] = []
-        claims["a measured host without its evidence"] = calibration_problems(unsourced)
+        for name, (edit, word) in CLAIMS.items():
+            changed = copy.deepcopy(receipts)
+            try:
+                edit(changed)
+            except (KeyError, IndexError, TypeError, StopIteration) as error:  # the receipts lack what it changes
+                claims[name] = {"refused": False, "why": f"the edit cannot apply: {type(error).__name__}: {error}"}
+                continue
+            found = calibration_problems(changed)
+            claims[name] = {"refused": any(word in problem for problem in found), "problems": found[:4]}
         claims["the committed receipts"] = calibration_problems(receipts)
         return claims
     claims, error = attempt(compute)
     claims = claims or {}
-    checks.check("calibration inputs that claim a measurement without its numbers or evidence, or call a pending "
-                 "value calibrated, are refused", len(claims) == 4 and
-                 all(claims[k] for k in claims if k != "the committed receipts"), detail=claims or error)
+    for name in CLAIMS:
+        checks.check(f"calibration receipts claiming {name} are refused, naming it",
+                     claims.get(name, {}).get("refused") is True, "soft-guidance", detail=claims.get(name) or error)
     checks.check("the committed receipts claim nothing they do not hold", claims.get("the committed receipts",
-                 ["not run"]) == [], detail=claims or error)
+                 ["not run"]) == [], "soft-guidance", detail=claims.get("the committed receipts") or error)
     return claims or error
+
+
+def snapshot_fixture(checks, ctx, base):
+    """A checkout without git, as hjw's snapshot under runs/<id>: its source identity is the snapshot's own, verified
+    file by file against .yuki-source.json as yuki-core's ci/source.py verifies it, and a snapshot changed after it
+    was made has none."""
+    def make(top):
+        (top / "ci").mkdir(parents=True)
+        (top / "ci/a.py").write_text("A = 1\n", encoding="utf-8")
+        (top / "README.md").write_text("fixture\n", encoding="utf-8")
+        files = {name: sha((top / name).read_bytes()) for name in ("README.md", "ci/a.py")}
+        (top / ".yuki-source.json").write_text(json.dumps({
+            "commit": "1" * 40, "branch": "fixture", "dirty": False, "files": files,
+            "tree_sha256": sha(json.dumps(files, sort_keys=True).encode())}), encoding="utf-8")
+        return top
+    found = {}
+    whole = make(base / "whole")
+    found["whole"] = attempt(lambda: source_commit(whole))
+    changed = make(base / "changed")
+    (changed / "ci/a.py").write_text("A = 2\n", encoding="utf-8")
+    found["changed"] = attempt(lambda: source_commit(changed))
+    identity = found["whole"][0]
+    checks.check("a checkout without git, as hjw's snapshot, takes the snapshot's verified identity as its source: "
+                 "the commit and tree its .yuki-source.json name, once every file matches",
+                 isinstance(identity, dict) and identity.get("commit") == "1" * 40 and
+                 identity.get("tree_sha256") and identity.get("kind") == "verified snapshot", "soft-guidance",
+                 detail=found)
+    checks.check("a snapshot whose files changed after it was made has no source identity: the run says why",
+                 found["changed"][0] is None and "hash mismatch" in str(found["changed"][1]), "soft-guidance",
+                 detail=found)
+    return {k: [v[0], str(v[1]) if v[1] else None] for k, v in found.items()}
 
 
 def fixtures(checks, ctx):
@@ -1246,6 +1315,7 @@ def fixtures(checks, ctx):
                 "formal_env": formal_env_fixture(checks, ctx, base / "formal-env"),
                 "toolchain": toolchain_fixture(checks, ctx, base / "toolchain"),
                 "lease": lease_fixture(checks, ctx, base / "lease"),
+                "snapshot": snapshot_fixture(checks, ctx, base / "snapshot"),
                 "calibration": calibration_fixture(checks, ctx)}
     started, error = attempt(lambda: ctx.place("fixtures", scope=(TEMPLATE, FRONTEND, CONNECTOR)))
     if error:  # no place to run them in: each fixture's checks still run, in a folder of their own, and fail
@@ -1353,6 +1423,26 @@ def calibration_section(checks, ctx):
                  all(set(c) == {"label", "soft_guidance_bytes"} for c in policy["categories"].values()) and
                  (policy["hard_limit_bytes"], policy["warning_bytes"]) == (3221225472, 2684354560),
                  detail=policy["categories"])
+    cards = receipts["cards"]
+    core061 = cards.get("CORE-061", {})
+    checks.check("each card names the commit its evidence was measured at apart from its merge commit and PR head: "
+                 "CORE-061 measured f8048485, which both its hosts' manifests record, not its PR head c5a83c36",
+                 core061.get("measured_commit") == "f8048485cbff82b569a5adffe92e271a01af7eed" and
+                 core061.get("pr_head", "").startswith("c5a83c36") and
+                 all({"measured_commit", "merge_commit", "pr_head"} <= set(entry) for entry in cards.values()),
+                 "soft-guidance", detail={c: {k: e.get(k) for k in ("measured_commit", "merge_commit", "pr_head")}
+                                          for c, e in cards.items()})
+    hosts = [(c, n, h) for c, e in cards.items() for n, h in e["hosts"].items() if h["status"] == "measured"]
+    checks.check("each measured host keeps the policy SHA-256 it was measured under, whatever the proposal moves",
+                 all(len(str(h.get("policy_sha256", ""))) == 64 for _, _, h in hosts), "soft-guidance",
+                 detail={f"{c} {n}": h.get("policy_sha256") for c, n, h in hosts})
+    ext072 = cards.get("EXT-072", {}).get("hosts", {}).get("hjw-linux", {})
+    peaks = [f.get("peak_observed") for f in receipts["switch"]["findings"] if f["card"] == "EXT-072"]
+    checks.check("EXT-072's ext_target on hjw-linux stays pending: its Linux record holds only the whole host's cold "
+                 "peak, 3,049,787,392, which stays as evidence for the switch rule",
+                 ext072.get("categories", {}).get("ext_target", {}).get("status") == "pending" and
+                 bool(ext072["categories"]["ext_target"].get("why")) and peaks == [3049787392], "soft-guidance",
+                 detail={"ext_target": ext072.get("categories", {}).get("ext_target"), "switch_peaks": peaks})
     own = own_receipt(ctx)
     merged = {"card": CARD, "status": "proposal", "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "rule": "soft_guidance stays guidance and only H is a hard line; a value no run measured stays pending",
