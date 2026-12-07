@@ -8,8 +8,8 @@ into a copy of its sources, the build writes dist, the dist is stamped with the 
 copy, node_modules with it, is removed before the stage ends.
 
 Each stage works in a Place: a new folder under the controlled TMPDIR, an environment checked against yuki-core's
-K16 policy, the platform's default cache places audited before and after, and the units it builds checked for
-anything it left in them. run_stage() runs a stage between yuki-core's K16 observations. yuki-core's budget
+K16 policy, a HOME and XDG roots of the stage's own in that folder, audited after the stage, and the units it builds
+checked for anything it left in them. run_stage() runs a stage between yuki-core's K16 observations. yuki-core's budget
 module, where a function needs it, arrives as an argument; ci/package.py builds Python units through
 python_wheel() and needs none of it.
 """
@@ -147,7 +147,7 @@ def require(found):
 
 def default_places(home, env=None, lock=None):
     """The platform's default cache and download places under home, where a tool that ignores the controlled
-    variables would write."""
+    variables would write: the names the audit gives what it finds in a stage's private HOME."""
     lock = lock or load_lock()
     key = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
     places = {name: Path(home) / relative for name, relative in lock["default_places"][key].items()}
@@ -157,6 +157,19 @@ def default_places(home, env=None, lock=None):
             if relative.startswith(".cache/"):
                 places[name + " (XDG_CACHE_HOME)"] = Path(xdg) / relative[len(".cache/"):]
     return places
+
+
+def private_env(work):
+    """A stage's own HOME, XDG roots and npm and pip configuration, in its place: the default cache, data and
+    configuration places of every tool its children run are the stage's, inside the accounted TMPDIR, and no
+    configuration of the user's reaches them. HOME is made empty; the rest is made by whatever writes there."""
+    home, config = Path(work) / "home", Path(work) / "config"
+    home.mkdir()
+    config.mkdir()
+    return {"HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"), "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local/share"), "XDG_STATE_HOME": str(home / ".local/state"),
+            "npm_config_userconfig": str(config / "npmrc"), "npm_config_globalconfig": str(config / "npmrc-global"),
+            "PIP_CONFIG_FILE": os.devnull}
 
 
 def snapshot(places):
@@ -224,9 +237,14 @@ def processes_under(path):
 class Place:
     """One stage's place: a new folder under the controlled TMPDIR, the environment its tools get, and what the
     stage must not change outside it. Refused when env sends a cache, a temporary folder, a venv or an npm prefix
-    outside the host's controlled environment."""
+    outside the host's controlled environment.
 
-    def __init__(self, budget, cfg, policy, lock, name, env, root=ROOT, scope=(), home=None):
+    The stage's children get a HOME and XDG roots of the place's own, so a tool that ignores its cache variable
+    writes into the place, which K16 measures, and the audit finds it there by reading that HOME whole. The user's
+    real home is never read: what another program writes there is not the stage's. A child that ignores HOME and
+    writes to an absolute path elsewhere is not observed."""
+
+    def __init__(self, budget, cfg, policy, lock, name, env, root=ROOT, scope=()):
         problems = budget.check_env(env, policy, cfg["controlled_root"], cfg["env_root"])
         for variable in lock["contained_env"]:
             value = env.get(variable)
@@ -236,18 +254,16 @@ class Place:
             raise Refused(f"the {name} stage's environment leaves the controlled roots: " + "; ".join(problems))
         self.budget, self.name, self.lock = budget, name, lock
         self.root, self.scope = Path(root), tuple(scope)
-        self.home = Path(home) if home else Path(env.get("HOME") or Path.home())
         self.work = Path(tempfile.mkdtemp(prefix=f"yuki-{name}-", dir=env["TMPDIR"])).resolve()
         self.env = {k: v for k, v in env.items() if k not in lock["stripped_env"]}
         self.env.update(lock["stage_env"])
-        # npm reads no user configuration: its cache, registry and scripts are the lock's and the policy's.
-        self.env["npm_config_userconfig"] = str(self.work / ".npmrc")
-        if home:
-            self.env["HOME"] = str(self.home)
+        self.env.update(private_env(self.work))
+        self.home = Path(self.env["HOME"])
         self.commands, self.reclaimed, self.left_running = [], False, []
         self.meter = None  # run_stage's, while the stage runs
         self.places = default_places(self.home, self.env, lock)
-        self.before = snapshot(self.places)
+        self.before = snapshot({"HOME": self.home})
+        self.audited = None
         self.residue_before = untracked(self.root, self.scope)
         self.cache_before = self.cache_bytes()
         self.cache_growth = None
@@ -290,6 +306,8 @@ class Place:
             self.meter.rows[-1]["mark"] = label
 
     def reclaim(self):
+        if self.audited is None:
+            self.audited = self.audit()
         self.left_running = self.left_running or processes_under(self.work)
         shutil.rmtree(self.work, ignore_errors=True)
         self.reclaimed = not self.work.exists()
@@ -298,16 +316,18 @@ class Place:
                              if None not in (after[name], self.cache_before[name]) else None for name in CACHES}
 
     def escapes(self):
-        """What changed in a default cache place outside the controlled roots since the place opened."""
-        now = snapshot(self.places)
-        found = []
-        for name, state in now.items():
-            before = self.before[name]["entries"]
-            for rel, value in sorted(state["entries"].items()):
-                if rel not in before:
-                    found.append(f"{name}: {Path(state['path']) / rel} is new")
-                elif before[rel] != value:
-                    found.append(f"{name}: {Path(state['path']) / rel} changed")
+        """Every file the stage's children wrote in its private HOME, named by the default place it is in: a tool
+        that did not use the controlled cache its variable names. Read as the place is reclaimed, or now."""
+        return self.audited if self.audited is not None else self.audit()
+
+    def audit(self):
+        before, found = self.before["HOME"]["entries"], []
+        for rel, value in sorted(snapshot({"HOME": self.home})["HOME"]["entries"].items()):
+            path = self.home / rel
+            if before.get(rel) == value or (path.is_dir() and not path.is_symlink() and any(path.iterdir())):
+                continue
+            tool = next((name for name, top in self.places.items() if within(path, top)), None)
+            found.append(f"{path} is new in the stage's private HOME" + (f", {tool}'s default place" if tool else ""))
         return found[:50]
 
     def residue(self):
@@ -317,8 +337,8 @@ class Place:
         return {"name": self.name, "work": str(self.work), "reclaimed": self.reclaimed, "commands": self.commands,
                 "left_running": self.left_running, "cache_growth_bytes": self.cache_growth,
                 "cache_before_bytes": self.cache_before,
-                "audit": {name: {"path": s["path"], "existed": s["exists"], "entries": len(s["entries"])}
-                          for name, s in self.before.items()}}
+                "audit": {"private_home": str(self.home), "entries_at_open": len(self.before["HOME"]["entries"]),
+                          "controlled_caches": {name: self.env[name] for name in CACHES}}}
 
 
 # ---------------------------------------------------------------- K16
