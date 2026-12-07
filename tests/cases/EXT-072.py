@@ -189,8 +189,13 @@ DECLARED = {
     "plugin/telegram/v0.1.0": "ffaef5665946604ea36168bb38a7a96c7f70982d84077c59b09f3aee40651d41",
     "plugin/web-fetch/v0.1.0": "99a447079aae5e27356f0c230f4e5c5d744137d2d63fb783c94d38cd04d7ec7b",
 }
-# Set in the runs slot_fixture starts, so they start no run of their own.
+# Set in the runs the fixtures start, so they start no run of their own.
 NESTED = "YUKI_EXT072_NESTED"
+# What a run must not start before the root lock's provenance holds: cargo, of any kind, and its toolchain.
+TOOLCHAIN = ("cargo", "rustc", "rustup")
+# The check of --out, by the name a nested run's assertions give it.
+OUT_SCAN = ("nothing this run wrote under --out is a crate or a target directory, so the repository scans find "
+            "the same whether --out is inside the repository or outside it")
 NO_SLOT = ("EXT-072 builds Rust, so it runs only in the host's K16 build slot: start it through the slot's holder "
            "(devrun on the Mac, or yuki-core's ci/check.py or ci/windows.py), which passes its lease in "
            "YUKI_V4_LEASE")
@@ -565,6 +570,42 @@ def gateway_set_fixture(checks, root, work):
                  (sorted(GATEWAYS), ["plugin/telegram/v0.2.0"], []), "gateway-identity")
 
 
+def candidate_fixture(checks, root, work):
+    """A repository may later hold legitimate unpublished candidates: telegram 0.2.0 under releases/ with a
+    qualification.json of its own, feishu 0.2.0 there without one but registered in catalog/verified.json, as
+    ci/publish-plugin.py needs before it prepares a tag. In such a tree the published-SHA check still reads
+    the pinned Releases' inputs alone, the gateway set lists the candidates as unpublished, and the gateway set
+    fixture still runs."""
+    tree = work / "candidates"
+    for tag in RECORDS:
+        folder = Path("releases", *tag.removeprefix("plugin/").split("/v"))
+        shutil.copytree(root / folder, tree / folder, ignore=shutil.ignore_patterns("._*"))
+    verified = json.loads((root / "catalog/verified.json").read_bytes())
+    verified["plugin/feishu/v0.2.0"] = verified["plugin/feishu/v0.1.0"]
+    (tree / "catalog").mkdir()
+    (tree / "catalog/verified.json").write_text(json.dumps(verified), encoding="utf-8")
+    for unit, qualified in (("telegram", True), ("feishu", False)):
+        folder = tree / "releases" / unit / "0.2.0"
+        shutil.copytree(tree / "releases" / unit / "0.1.0", folder)
+        manifest = folder / "plugin.toml"
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace('version = "0.1.0"', 'version = "0.2.0"', 1),
+                            encoding="utf-8")
+        if qualified:
+            (folder / "qualification.json").write_text(json.dumps({"inputs": {f"plugins/{unit}/Cargo.toml": "0" * 64}}),
+                                                       encoding="utf-8")
+    with checks.judged("the published inputs beside unpublished candidates", "published-sha"):
+        checks.equal("with unpublished candidates under releases/ and in catalog/verified.json, the published-SHA check "
+                     "reads the inputs of the pinned published Releases alone",
+                     {tag: digest_map(inputs) for tag, inputs in release_inputs(tree).items()}, DECLARED, "published-sha")
+    sub = Checks()
+    with sub.judged("the published gateway set fixture"):
+        gateway_set_fixture(sub, tree, work / "candidates-work")
+    found = gateway_release_section(sub, tree)
+    checks.equal("with unpublished candidates under releases/, the gateway set lists them as unpublished and its checks "
+                 "and fixture pass there", (found["found"], found["unpublished"], sub.failures()),
+                 (sorted(GATEWAYS), ["plugin/feishu/v0.2.0", "plugin/telegram/v0.2.0"], []), "gateway-identity")
+
+
 def receipt_fixture(checks, root):
     """The receipt check holds the card's numbers itself: a receipt written without the card's count, the
     published count or the ruling, or with an empty ruling, fails it."""
@@ -715,17 +756,40 @@ def graph_section(checks, root, cargo, outside):
     return meta, packages, shared
 
 
+def recording_toolchain(base):
+    """A cargo, rustc and rustup that only record each call, in a folder to put first on PATH, and the file the
+    calls go to: whatever starts one by name, in this process or a child, starts no real one."""
+    fake, calls = base / "bin", base / "toolchain-calls.txt"
+    fake.mkdir(parents=True)
+    for program in TOOLCHAIN:
+        (fake / program).write_text(f'#!/bin/sh\necho "{program} $*" >> "{calls}"\nexit 1\n', encoding="utf-8")
+        (fake / program).chmod(0o755)
+    return fake, calls
+
+
+def nested_run(root, work, label, *patches):
+    """run() from its entry, as ci/check.py starts it, with patches applied, into work/label: inside this run's
+    build slot, starting no run of its own, and downloading no published package, so its package check fails.
+    Returns its assertions and its members receipt."""
+    out = work / label
+    out.mkdir()
+
+    def no_package(tag, name):
+        raise RuntimeError("a nested run downloads no published package")
+    with contextlib.ExitStack() as stack:
+        for patch in [mock.patch.dict(os.environ, {NESTED: "1"}), mock.patch.dict(globals(), {"download": no_package}),
+                      *patches]:
+            stack.enter_context(patch)
+        with contextlib.suppress(AssertionError):
+            run(root, out)
+    return [json.loads((out / name).read_text(encoding="utf-8")) for name in ("assertions.json", "workspace-members.json")]
+
+
 def slot_fixture(checks, root, work):
     """ci/check.py EXT-072 started with no build slot, or with a token that holds none, is refused before its
     first cargo command: each such run finds a cargo that only records that it was called."""
-    if os.environ.get(NESTED):
-        return
     base = work / "no-slot"
-    fake, calls = base / "bin", base / "cargo-calls.txt"
-    fake.mkdir(parents=True)
-    for program in ("cargo", "rustc"):
-        (fake / program).write_text(f'#!/bin/sh\necho "{program} $*" >> "{calls}"\nexit 1\n', encoding="utf-8")
-        (fake / program).chmod(0o755)
+    fake, calls = recording_toolchain(base)
     outcomes = {}
     for label, token in {"no-slot": None, "forged-slot": "0" * 32}.items():
         env = {k: v for k, v in os.environ.items() if k != "YUKI_V4_LEASE"}
@@ -850,36 +914,47 @@ def provenance_fixture(checks, root):
                      [f"{first['name']} {value if field == 'version' else first['version']}"], "members")
 
 
-def gate_fixture(checks, root):
-    """A root lock that names a crate no baseline holds stops the run before it downloads a crate or cargo
-    fetches, resolves or builds anything: its receipt still names the crate, and the run fails. Every cargo or
-    rustc command the workspace checks would start, and every crate a build copy would download, is refused
-    here and recorded."""
+def gate_fixture(checks, root, work):
+    """ci/check.py EXT-072 with a root lock that names a crate no baseline holds starts no cargo, rustc or rustup,
+    for any command, fixtures included, and downloads no crate: from run()'s entry, every such start finds only a
+    recording in its place. Its receipt still names the crate, and its provenance check fails."""
     import handshake_cargo
     lock = toml(root / "Cargo.lock")
     first = next(p for p in lock["package"] if p.get("source"))
     changed = dict(lock, package=[dict(p, checksum="0" * 64) if p is first else p for p in lock["package"]])
-    read, run_, started = toml, subprocess.run, []
-
-    def refusing(command, *args, **kwargs):
-        if Path(command[0]).name in ("cargo", "rustc"):
-            started.append(" ".join(command[:2]))
-            raise RuntimeError("the fixture starts no cargo")
-        return run_(command, *args, **kwargs)
+    read, downloads = toml, []
+    fake, calls = recording_toolchain(work / "broken-lock-toolchain")
 
     def no_download(package):
-        started.append(f"download {package['name']} {package['version']}")
+        downloads.append(f"{package['name']} {package['version']}")
         raise RuntimeError("the fixture downloads no crate")
-    sub, report = Checks(), {"members": {}, "graph": {}}
-    with mock.patch.dict(globals(), {"toml": lambda path: changed if Path(path) == root / "Cargo.lock" else read(path)}), \
-            mock.patch.object(subprocess, "run", refusing), \
-            mock.patch.object(handshake_cargo, "registry_crate", no_download):
-        workspace_section(sub, root, Cargo(root, []), report)
-    unseen = (report["members"].get("lock") or {}).get("unseen")
-    checks.check("a root lock with a crate no baseline holds stops the run before any crate download, cargo fetch, "
-                 "metadata or build; its receipt names the crate and the run fails",
-                 not started and unseen == {"Cargo.lock": [f"{first['name']} {first['version']}"]} and sub.failures(),
-                 "members", {"started": started, "unseen": unseen, "failed": sub.failures()})
+    rows, receipt = nested_run(
+        root, work, "broken-lock",
+        mock.patch.dict(globals(), {"toml": lambda path: changed if Path(path) == root / "Cargo.lock" else read(path)}),
+        mock.patch.dict(os.environ, {"PATH": str(fake) + os.pathsep + os.environ.get("PATH", "")}),
+        mock.patch.object(handshake_cargo, "registry_crate", no_download))
+    started = calls.read_text(encoding="utf-8").splitlines() if calls.is_file() else []
+    unseen = (receipt.get("lock") or {}).get("unseen")
+    failed = [row["name"] for row in rows if not row["passed"]]
+    checks.check("ci/check.py EXT-072 with a root lock that names a crate no baseline holds starts no cargo of any "
+                 "kind, fixtures included, and downloads no crate; its receipt names the crate",
+                 not started and not downloads and unseen == {"Cargo.lock": [f"{first['name']} {first['version']}"]},
+                 "members", {"started": started, "downloads": downloads, "unseen": unseen, "failed": failed})
+
+
+def out_scan_fixture(checks, root, work):
+    """A build that writes a target directory under --out, as one does with CARGO_TARGET_DIR there, fails the
+    scan of --out: from run()'s entry, with the workspace's checks standing in for a build that makes it."""
+    target = work / "target-under-out" / "target"
+
+    def building(*args):
+        (Path(os.environ["CARGO_TARGET_DIR"]) / "ci").mkdir(parents=True)
+    rows, _ = nested_run(root, work, "target-under-out", mock.patch.dict(globals(), {"workspace_section": building}),
+                         mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}))
+    scan = [row for row in rows if row["name"] == OUT_SCAN]
+    checks.check("a build that makes a target directory under --out, through CARGO_TARGET_DIR there, fails the scan "
+                 "of --out", target.is_dir() and [row["passed"] for row in scan] == [False]
+                 and "'target'" in scan[0].get("detail", ""), detail={"target_made": target.is_dir(), "scan": scan})
 
 
 def fetch_fixture(checks, root):
@@ -1130,23 +1205,28 @@ def scannable(folder):
 
 def fixtures(checks, root, work, slot):
     """Every fixture that shows a check going red on the fault it guards against, each writing under work, the
-    run's private temporary folder, never under --out."""
+    run's private temporary folder, never under --out. A run a fixture starts starts none of its own."""
     private_target_fixture(checks, work)
-    slot_fixture(checks, root, work)
+    if not os.environ.get(NESTED):
+        slot_fixture(checks, root, work)
+        with checks.judged("a root lock whose provenance fails, from the run's entry", "members"):
+            gate_fixture(checks, root, work)
+        with checks.judged("a target directory under --out"):
+            out_scan_fixture(checks, root, work)
     with checks.judged("the core tools carried where git cannot run"):
         carried_fixture(checks, root, work, slot)
     with checks.judged("a build copy where cargo cannot take it alone"):
         staging_fixture(checks, root, work)
     with checks.judged("the root lock's provenance", "members"):
         provenance_fixture(checks, root)
-    with checks.judged("a root lock whose provenance fails", "members"):
-        gate_fixture(checks, root)
     with checks.judged("the case's fetch on a cache with only the host's crates", "members"):
         fetch_fixture(checks, root)
     with checks.judged("the gateway members' checks", "gateway-identity"):
         gateway_fixture(checks, root)
     with checks.judged("the published gateway set", "gateway-identity"):
         gateway_set_fixture(checks, root, work)
+    with checks.judged("unpublished candidates under releases/", "gateway-identity"):
+        candidate_fixture(checks, root, work)
     with checks.judged("the gateway receipt's check", "gateway-identity"):
         receipt_fixture(checks, root)
     with checks.judged("the members' test summary", "members"):
