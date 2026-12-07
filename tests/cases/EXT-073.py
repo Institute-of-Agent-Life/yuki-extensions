@@ -1158,7 +1158,7 @@ def packaging_fixture(checks, ctx, base):
         def build(unit, out, place, lock, build_python=None):
             code = "import sys; sys.exit(3)" if fails else "pass"
             place.run([sys.executable, "-I", "-c", code, str(out)], unit)
-            names = ["fixture_alpha-0.0.1-py3-none-any.whl", "fixture_alpha-0.0.1.tar.gz"] + ([leaves] if leaves else [])
+            names = ["fixture_alpha-0.0.1-py3-none-any.whl", "fixture_alpha-0.0.1.tar.gz", *filter(None, [leaves])]
             for name in names:
                 (Path(out) / name).parent.mkdir(parents=True, exist_ok=True)
                 (Path(out) / name).write_bytes(b"stand-in")

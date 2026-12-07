@@ -473,15 +473,21 @@ class Place:
 
     def reclaim(self):
         """The place removed, its private HOME audited first, once every process group it started is ended and seen
-        gone. The processes whose command line names the place are listed, a diagnosis, never ended."""
+        gone. The processes whose command line names the place are listed, a diagnosis, never ended. Refused when the
+        place cannot be removed, or is still there once it was."""
         if self.reclaimed:
             return
         if self.audited is None:
             self.audited = self.audit()
         self.end_groups()
         self.naming = processes_under(self.work)
-        shutil.rmtree(self.work, ignore_errors=True)
-        self.reclaimed = not self.work.exists()
+        try:
+            shutil.rmtree(self.work)
+        except OSError as error:
+            raise Refused(f"the {self.name} stage's place {self.work} cannot be removed: {error}") from None
+        if self.work.exists():
+            raise Refused(f"the {self.name} stage's place {self.work} is still there after it was removed")
+        self.reclaimed = True
         after = self.cache_bytes()
         self.cache_growth = {name: (after[name] - self.cache_before[name])
                              if None not in (after[name], self.cache_before[name]) else None for name in CACHES}

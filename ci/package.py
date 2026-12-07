@@ -96,7 +96,7 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
                 raise
             finally:
                 transcripts.extend(place.commands)
-                place.reclaim()
+                place.reclaim()  # Refused when the place is not removed: no manifest then
             if place.escapes():
                 raise language_runner.Refused(f"the build of {ident} wrote where it must not: "
                                               + "; ".join(place.escapes()))
@@ -143,6 +143,10 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
                 shutil.copy2(inside(path, notice), dest)
             shutil.copy2(path / "Cargo.lock", output / "Cargo.lock")
             shutil.copy2(path / "rust-toolchain.toml", output / "rust-toolchain.toml")
+    # The whole final package root, scanned as the language runner scans the packages it keeps.
+    if left := language_runner.leftovers(output):
+        raise language_runner.Refused(f"the final package root of {ident} holds dependencies or caches: "
+                                      + ", ".join(left))
     artifacts = {p.relative_to(output).as_posix(): sha256(p) for p in sorted(output.rglob("*"))
                  if p.is_file() and p.name != ".gitignore"
                  and not any(part.startswith("._") for part in p.relative_to(output).parts)}
