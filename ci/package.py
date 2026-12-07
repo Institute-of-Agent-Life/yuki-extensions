@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 from contextlib import ExitStack
@@ -17,6 +18,10 @@ from contextlib import ExitStack
 from handshake_cargo import vendor_sdk
 from rust_cache import build_root, plan as cache_plan, project_directory
 from units import inside, load_catalog, packaged, validate_unit, workspace_sdk
+
+if str(Path(__file__).with_name("v4")) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).with_name("v4")))
+import language_runner  # noqa: E402
 
 
 def sha256(path: Path) -> str:
@@ -69,12 +74,26 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
         return build_source(root, unit, output)
     build_path = path
     env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "VIRTUAL_ENV"}}
+    transcripts = []
     with ExitStack() as stack:
         if unit["ecosystem"] == "python":
-            commands = [
-                ["uv", "lock", "--check", "--offline"],
-                ["uv", "build", "--no-sources", "--out-dir", str(output)],
-            ]
+            # The language runner's path: its locked build environment, with the interpreter named on every uv
+            # command, so no .python-version above the unit chooses another, and without the shell's Python setup.
+            lock = language_runner.load_lock()
+            env = {k: v for k, v in env.items() if k not in lock["stripped_env"]}
+
+            def run(argv, cwd):
+                command = [str(a) for a in argv]
+                result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True)
+                transcripts.append({"command": command, "exit_code": result.returncode,
+                                    "stdout": result.stdout, "stderr": result.stderr})
+                if result.returncode:
+                    (output / "build-failure.json").write_text(json.dumps(transcripts, indent=2), encoding="utf-8")
+                    raise RuntimeError(f"build failed: {command}; see {output / 'build-failure.json'}")
+                return transcripts[-1]
+            work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="yuki-python-build-")))
+            language_runner.python_wheel(path, output, work, run, lock)
+            commands = []
         else:
             target = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="yuki-rust-build-")))
             build_path = target / "unit"
@@ -93,7 +112,6 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
                         ["cargo", "fetch", "--locked"],
                         ["cargo", "test", "--locked", "--offline", "--target-dir", str(target)],
                         ["cargo", "build", "--locked", "--release", "--target-dir", str(target)]]
-        transcripts = []
         for command in commands:
             if command[:2] == ["cargo", "fetch"]:  # the host the first command, rustc -vV, named
                 command = [*command, "--target", re.search(r"^host: (\S+)$", transcripts[0]["stdout"], re.M)[1]]

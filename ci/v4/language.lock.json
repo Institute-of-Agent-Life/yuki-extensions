@@ -1,0 +1,96 @@
+{
+  "format": 1,
+  "scope": "the toolchains, pins and places ci/v4/language_runner.py builds and checks the Python units and the admin-web static front end with",
+  "python": {
+    "implementation": "cpython",
+    "version": "3.12",
+    "uv": "0.12.0",
+    "build_closure": "ci/tooling.lock.json"
+  },
+  "node": {
+    "version": "22.17.1",
+    "npm": "10.9.2"
+  },
+  "rust": {
+    "version": "1.96.0"
+  },
+  "server_runtimes": [
+    "Rust 1.96.0",
+    "CPython 3.12"
+  ],
+  "sdk": {
+    "python": {
+      "package": "yuki-plugin-sdk",
+      "path": "compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl",
+      "release_lock": "compat/stable-1.4/source.lock.json",
+      "asset": "python-sdk"
+    },
+    "handshake": {
+      "path": "compat/stable-1.4/handshake.ndjson",
+      "sha256": "5275ee7b90b6af4221693f92ea9c1b4fb1d1b306c2b6ebb85947273dba0bcfa3",
+      "source": "sdk/handshake.ndjson of the plugin-base-v1.4.0 release asset yuki-plugin-base-1.4.0-support.zip (SHA-256 2697d2d605a0ac1a6817b3ef86bfa429e7c4070e0e95151788c27fb2d8775968), as that zip's sdk/support-manifest.json lists it; the SDK wheel comes from the same zip"
+    }
+  },
+  "static": {
+    "unit": "plugins/admin-web/frontend",
+    "sources": [
+      "package.json",
+      "package-lock.json",
+      "tsconfig.json",
+      "src",
+      "public"
+    ],
+    "dist": "dist"
+  },
+  "planned_bytes": {
+    "note": "the most a stage may add to the host, so budget.precheck keeps a stage that would cross H from starting; set above EXT-073's Mac probes: python 3 MB, the connector's installed environment 305 MB with 314 MB of uv cache, the static front end 24 MB of node_modules with 20 MB of npm cache",
+    "python": 67108864,
+    "python-connector": 805306368,
+    "static-web": 134217728
+  },
+  "stripped_env": [
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX"
+  ],
+  "contained_env": [
+    "UV_PROJECT_ENVIRONMENT",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_TOOL_DIR",
+    "PIP_TARGET",
+    "PIP_PREFIX",
+    "npm_config_prefix"
+  ],
+  "stage_env": {
+    "UV_PYTHON_DOWNLOADS": "never",
+    "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    "npm_config_update_notifier": "false",
+    "npm_config_fund": "false",
+    "npm_config_audit": "false"
+  },
+  "default_places": {
+    "macos": {
+      "uv": ".cache/uv",
+      "uv-data": ".local/share/uv",
+      "pip": "Library/Caches/pip",
+      "npm": ".npm",
+      "node-gyp": "Library/Caches/node-gyp",
+      "electron": "Library/Caches/electron",
+      "electron-builder": "Library/Caches/electron-builder",
+      "playwright": "Library/Caches/ms-playwright"
+    },
+    "linux": {
+      "uv": ".cache/uv",
+      "uv-data": ".local/share/uv",
+      "pip": ".cache/pip",
+      "npm": ".npm",
+      "node-gyp": ".cache/node-gyp",
+      "electron": ".cache/electron",
+      "electron-builder": ".cache/electron-builder",
+      "playwright": ".cache/ms-playwright"
+    }
+  }
+}

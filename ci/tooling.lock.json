@@ -1,5 +1,5 @@
 {
-  "scope": "Windows-only build/test bootstrap; no application runtime dependency",
+  "scope": "build/test tooling: uv for the Windows bootstrap, and the hatchling closure every Python build environment of ci/v4/language_runner.py installs by hash; no application runtime dependency",
   "packages": {
     "uv": {
       "version": "0.12.0",

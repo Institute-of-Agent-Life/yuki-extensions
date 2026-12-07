@@ -1,10 +1,14 @@
-"""Drive two independent SDK processes over stdio and record observed frames."""
+"""Drive two independent SDK processes over stdio and record observed frames. stdout carries frames only: a line
+that is not a JSON-RPC frame, before the handshake or after it, fails the wire."""
 import asyncio
 import copy
 import json
 
 
-async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env):
+async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env, optional=("ext002.optional",),
+                    inspect=None):
+    """optional: the optional features the consumer offers. inspect, when given, gets each side's process ID once
+    both have sent their first frame, and may refuse the run by raising."""
     processes = {}
     transcript = []
 
@@ -12,8 +16,15 @@ async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env):
         line = await processes[sender].stdout.readline()
         if not line:
             raise RuntimeError(f"{sender} exited before sending its frame")
-        transcript.append({"from": sender, "line": line.decode().rstrip("\r\n")})
-        return json.loads(line)
+        text = line.decode(errors="replace").rstrip("\r\n")
+        transcript.append({"from": sender, "line": text})
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            frame = None
+        if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+            raise RuntimeError(f"{sender} wrote a line on stdout that is not a JSON-RPC frame: {text[:200]!r}")
+        return frame
 
     async def send(target, frame, origin):
         line = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
@@ -28,6 +39,8 @@ async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env):
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         inbound = await read("producer_peer")
         outbound = await read("consumer")
+        if inspect is not None:
+            inspect({label: process.pid for label, process in processes.items()})
         if inbound["id"] != outbound["id"] or {inbound["method"], outbound["method"]} != {"initialize"}:
             raise AssertionError("expected interleaved initialize requests with the same RPC id")
         # The first responses travel while the other direction still has an outstanding request.
@@ -46,7 +59,7 @@ async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env):
         assert agreed["manifest_revision"] == binding["manifest_revision"]
         assert agreed["version"] == {"major": 1, "minor": 0}
         assert agreed["method_revisions"] == [{"name": "initialize", "revision": index["methods"]["initialize"]["revision"]}]
-        assert outbound["params"]["optional_features"] == ["ext002.optional"]
+        assert outbound["params"]["optional_features"] == list(optional)
 
         outcomes = {}
         for target in processes:
@@ -84,6 +97,11 @@ async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env):
         for proc in processes.values():
             if await proc.wait() != 0:
                 raise RuntimeError("peer failed: " + (await proc.stderr.read()).decode())
+        for label, proc in processes.items():
+            rest = (await proc.stdout.read()).decode(errors="replace").strip()
+            if rest:
+                raise RuntimeError(f"{label} wrote a line on stdout that is not a JSON-RPC frame after its last "
+                                   f"frame: {rest[:200]!r}")
         accepted = json.loads(await processes["consumer"].stderr.read())
         assert accepted == {"id": outbound["id"], "accepted": agreed}
         return {"transcript": transcript, "consumer_receipt": accepted, "faults": outcomes,

@@ -1,0 +1,175 @@
+{
+  "format": 1,
+  "scope": "the Phase 0 cold and warm footprints CORE-061, EXT-072 and DESK-001 measured, as their merged evidence states them; tests/cases/EXT-073.py adds its own stages at run time and writes the merge as phase0-calibration.json",
+  "evidence_root": "{operator}: the operator's evidence folder on the Mac, kept out of the repositories; each file is named with its SHA-256",
+  "policy": {
+    "repo": "yuki-core",
+    "path": "ci/v4/budget-policy.json",
+    "commit": "be3a47e11e6ee85f18cfa141be0c2f233e32955a",
+    "sha256": "d5b5c208504f5c941779c5baf970e6ef66530e79989a73010fbdb4b8279fd075",
+    "roots_sha256": "c195a67671956327593a0fb2cb4fb23a26c8aaa2ff719090af4bd0b79b6011f0",
+    "unchanged_at": "be53e33bcebd5a840603b58cbf62b97b49d12e2a"
+  },
+  "cards": {
+    "CORE-061": {
+      "repo": "yuki-core",
+      "pr": 161,
+      "merge": "b8d8eaab8c1caefbfdbe17c057fce11ca981300f",
+      "head": "c5a83c3699f19f44ee6ac8cb0fa74e6d75829a79",
+      "evidence_commit": "f8048485cbff82b569a5adffe92e271a01af7eed",
+      "measures": "core_target: yuki-core's ci and release builds, cold (every build generation emptied first, the cargo home kept) then warm",
+      "hosts": {
+        "mac": {
+          "os": "macos",
+          "arch": "arm64",
+          "status": "measured",
+          "evidence": [
+            {"file": "{operator}/core-061/green-r6-02/cold-warm-footprint.json", "sha256": "1a01193e5c3814ac0e9c38db1ba4d44f707187c1290989d33536348c872263fb"},
+            {"file": "{operator}/core-061/green-r6-02/k16-stage.json", "sha256": "f6a73a5bad99413f2e5cf8ceacf004401664a8f4889adb37448066860b923779"}
+          ],
+          "runs": {
+            "cold": {"pre_stage": 1147006976, "peak_observed": 2606370816, "post_cleanup": 2606370816, "seconds": 518.6},
+            "warm": {"pre_stage": 2606370816, "peak_observed": 2609180672, "post_cleanup": 2606370816, "seconds": 15.2},
+            "whole_run": {"pre_stage": 1147006976, "peak_observed": 2661384192, "post_stage": 2606370816, "post_cleanup": 2606370816}
+          },
+          "categories": {
+            "core_target": {"cold_peak": 1481031680, "after": 1459802112},
+            "cargo_home": {"peak": 458469376}
+          }
+        },
+        "hjw-linux": {
+          "os": "linux",
+          "arch": "x86_64",
+          "status": "measured",
+          "evidence": [
+            {"file": "{operator}/core-061/hjw-r6-linux/cold-warm-footprint.json", "sha256": "7791814741e25c03b8932c4a468c0e363ed63672bb2134972aac4afabbe0ccb6"},
+            {"file": "{operator}/core-061/hjw-r6-linux/k16-stage.json", "sha256": "8064493fa6e3eb159896f047d907d73132f841ae32b56cff4feb52bc8685bcd6"}
+          ],
+          "runs": {
+            "cold": {"pre_stage": 603615232, "peak_observed": 2116521984, "post_cleanup": 2089615360, "seconds": 750.2},
+            "warm": {"pre_stage": 2089615360, "peak_observed": 2110164992, "post_cleanup": 2089644032, "seconds": 13.6},
+            "whole_run": {"pre_stage": 89145344, "peak_observed": 2141241344, "post_stage": 2090086400, "post_cleanup": 2003566592}
+          },
+          "categories": {
+            "core_target": {"cold_peak": 1512935424, "after": 1485963264},
+            "cargo_home": {"peak": 458473472}
+          }
+        },
+        "hjw-windows": {
+          "os": "windows",
+          "arch": "x86_64",
+          "status": "dropped",
+          "why": "the owner dropped Windows on 2026-12-07; the run is named for reference and calibrates nothing",
+          "evidence": [
+            {"file": "{operator}/core-061/hjw-r6-windows/cold-warm-footprint.json", "sha256": "72329771bd6e0ea5a9bba67e219c68a97f9a7a0c2247a7bb3ba04652720f5177"}
+          ]
+        }
+      },
+      "pending": []
+    },
+    "EXT-072": {
+      "repo": "yuki-extensions",
+      "pr": 125,
+      "merge": "013e799acb5c7448ed8f0a2665759cc0e9b29cec",
+      "head": "a2c4a25bb74be16be44126a9979a65bd2c044fce",
+      "measures": "ext_target: the extensions workspace's retained Rust units, cold then warm in one slot turn",
+      "hosts": {
+        "mac": {
+          "os": "macos",
+          "arch": "arm64",
+          "status": "measured",
+          "evidence": [
+            {"file": "{operator}/ext-072/e/records/green-01.json", "sha256": "b3456728adc0a7b3e0261db15fd618948009944741e82617e41c6b2911b2970b"},
+            {"file": "{operator}/ext-072/e/warm-samples.jsonl", "sha256": "b426e18a7a73cfe01706f66708a1f1067e05fc956569ffcd54e215ea236084dc"}
+          ],
+          "runs": {
+            "cold_then_warm": {"pre_stage": 1202606080, "peak_observed": 1832910848, "post_stage": 1749557248, "post_cleanup": 1749557248},
+            "warm_samples": {"pre_stage": 1749557248, "peak_observed": 1749635072, "post_cleanup": 1749557248}
+          },
+          "categories": {
+            "ext_target": {"kept_after": 546951168}
+          }
+        },
+        "hjw-linux": {
+          "os": "linux",
+          "arch": "x86_64",
+          "status": "measured",
+          "evidence": [
+            {"file": "{operator}/ext-072/hjw/lin-02/k16-stage.json", "sha256": "cab211cbddc280fb3e6ba56655c64f32fe58063f23a48355a058f15f8b258d25"}
+          ],
+          "runs": {
+            "cold": {"pre_stage": 2238201856, "peak_observed": 3049787392, "post_stage": 3049787392, "post_cleanup": 2396098560}
+          },
+          "finding": "yuki-core's target, about 1.9 GB from the CORE-065 and CORE-068 runs, stayed resident in hjw's Linux env root while the extensions workspace built cold: the peak passed W by 365 MB and came within 171 MB of H"
+        }
+      },
+      "pending": []
+    },
+    "DESK-001": {
+      "repo": "Yuki-Desktop",
+      "pr": 104,
+      "merge": "d9c25d35117ad1b725b812753edd31be634b8b0c",
+      "head": "590ab36986b290297b48b018ba3c99b0e7901ca7",
+      "measures": "desktop_build: npm ci and npm run build cold then warm, one electron-builder --dir round and one dmg probe on the Mac",
+      "hosts": {
+        "mac": {
+          "os": "macos",
+          "arch": "arm64",
+          "status": "measured",
+          "evidence": [
+            {"file": "{operator}/desk-001/green-b5-01/desktop-cold-warm-build.json", "sha256": "2160fbaf6622ef70b29cb8d2d64da6c07571b61d10785410e4b9c2c250e7c6d1"}
+          ],
+          "runs": {
+            "cold": {"pre_stage": 1146454016, "peak_observed": 2102071296, "post_stage": 2019692544, "post_cleanup": 1795342336, "seconds": 75.108},
+            "warm": {"pre_stage": 1795342336, "peak_observed": 1797234688, "post_stage": 1797234688, "post_cleanup": 1795342336, "seconds": 11.353},
+            "package_dir": {"pre_stage": 1795342336, "peak_observed": 2397143040, "post_stage": 2397143040, "post_cleanup": 1611001856, "seconds": 66.105},
+            "dmg_probe": {"pre_stage": 1611001856, "peak_observed": 2247102464, "post_stage": 2247102464, "post_cleanup": 1146454016, "seconds": 11.288}
+          },
+          "categories": {
+            "desktop_build": {"node_modules": 631586816, "dist_dir": 464551936, "above_start_package_dir": 1250689024, "above_start_dmg_probe": 1100648448},
+            "shared_cache_and_temp": {"npm_cache_cold": 154427392, "node_gyp_cold": 61702144}
+          }
+        },
+        "hjw-linux": {
+          "os": "linux",
+          "arch": "x86_64",
+          "status": "measured",
+          "evidence": [
+            {"file": "{operator}/desk-001/hjw-b5-linux2/desktop-cold-warm-build.json", "sha256": "9873b7e8a7cff074ad8231db081964a4a11670bbb24f66f7977d036fe9515f4d"},
+            {"file": "{operator}/desk-001/hjw-b5-linux2/k16-stage.json", "sha256": "0a034cf775fdf6f5ef00524b173cf63a0078fe9f515f0afab85f0ff6c5b64693"}
+          ],
+          "runs": {
+            "cold": {"pre_stage": 74395648, "peak_observed": 1045073920, "post_stage": 987959296, "post_cleanup": 755871744, "seconds": 164.594},
+            "warm": {"pre_stage": 755871744, "peak_observed": 757764096, "post_stage": 757764096, "post_cleanup": 74395648, "seconds": 1098.199},
+            "whole_run": {"pre_stage": 63426560, "peak_observed": 1008320512, "post_stage": 74645504, "post_cleanup": 59158528}
+          },
+          "categories": {
+            "desktop_build": {"node_modules": 664174592},
+            "shared_cache_and_temp": {"npm_cache_cold": 168407040, "node_gyp_cold": 55721984}
+          },
+          "note": "the case's own cold peak (1,045,073,920) and the outer stage's (1,008,320,512) are different observations of the same run; neither is added to the other"
+        },
+        "hjw-windows": {
+          "os": "windows",
+          "arch": "x86_64",
+          "status": "dropped",
+          "why": "the owner dropped Windows on 2026-12-07; the run is named for reference and calibrates nothing",
+          "evidence": [
+            {"file": "{operator}/desk-001/hjw-b6-windows/desktop-cold-warm-build.json", "sha256": "e73b0d02dce3e8537e50b7c71f71c056ca2841931af70283b4d7ecc85bd82d54"}
+          ]
+        }
+      },
+      "pending": [
+        {"what": "the full installer of every OS and arch, signed and notarized, with the Connector runtime", "owner": "DESK-005", "status": "pending", "why": "DESK-001 packaged the shell alone (--dir and one dmg probe); the Connector and deploy packages are DESK-005's"},
+        {"what": "the E2E peaks", "owner": "DESK-005", "status": "pending", "why": "no E2E stage has run under K16 yet"}
+      ]
+    }
+  },
+  "switch": {
+    "rule": "taskbook K16 5.3: one active slot per host for core, extensions and desktop; before a stage of one repository takes the slot, reclaim the other repositories' rebuildable intermediates, keeping the global latest set and every unique evidence",
+    "findings": [
+      {"host": "hjw-linux", "card": "EXT-072", "peak_observed": 3049787392, "evidence": "{operator}/ext-072/hjw/lin-02/k16-stage.json", "sha256": "cab211cbddc280fb3e6ba56655c64f32fe58063f23a48355a058f15f8b258d25", "why": "yuki-core's target stayed resident while the extensions workspace built cold; the runner reclaims only when its projection exceeds H"},
+      {"host": "hjw-linux", "card": "CORE-068", "peak_observed": 2467811328, "evidence": "{operator}/core-068/hjw/lin-03/k16-stage.json", "sha256": "f3e37d67f0b078f8476095f4058e1247a5752f6ccfde7be0c3d6ac68bbdf52a5", "why": "the extensions workspace target from EXT-072's Linux run stayed resident; the same build peaked at 2,045,456,384 before it (lin-02, 240900bd…)"}
+    ]
+  }
+}

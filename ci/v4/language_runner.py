@@ -1,0 +1,844 @@
+"""One verification and packaging path for this repository's Python units and its static web front end.
+
+Python: a unit's wheel and sdist come from `uv build --no-sources --no-build-isolation`, with the interpreter named
+on every uv command, in a build environment holding only the hatchling closure ci/tooling.lock.json pins by
+SHA-256. A worker runs from an environment of its own, installed by hash from the unit's uv.lock and then its own
+wheel, and is checked over stdio against the published SDK's peer. Static web: npm installs the front end's lock
+into a copy of its sources, the build writes dist, the dist is stamped with the sources it came from, and the
+copy, node_modules with it, is removed before the stage ends.
+
+Each stage works in a Place: a new folder under the controlled TMPDIR, an environment checked against yuki-core's
+K16 policy, the platform's default cache places audited before and after, and the units it builds checked for
+anything it left in them. run_stage() runs a stage between yuki-core's K16 observations. yuki-core's budget
+module, where a function needs it, arrives as an argument; ci/package.py builds Python units through
+python_wheel() and needs none of it.
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import traceback
+import uuid
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+LOCK = Path(__file__).with_name("language.lock.json")
+STAMP = ".yuki-dist.json"
+# The three repositories' shared caches, the policy's shared_cache_and_temp with the temporaries beside a stage.
+CACHES = ("CARGO_HOME", "UV_CACHE_DIR", "PIP_CACHE_DIR", "npm_config_cache", "ELECTRON_CACHE", "ELECTRON_BUILDER_CACHE",
+          "PLAYWRIGHT_BROWSERS_PATH")
+# What a packaging output or a stage's place must not hold once it is done: installed dependencies and package caches.
+DEPENDENCIES = {"node_modules", ".venv", "site-packages", ".npm", "_cacache", ".pnpm-store", "__pypackages__"}
+
+
+class Refused(Exception):
+    """What the path will not take, and why."""
+
+
+class CommandFailed(Refused):
+    def __init__(self, record):
+        self.record = record
+        tail = (record["stderr"] or record["stdout"]).strip()[-1500:]
+        super().__init__(f"{' '.join(record['command'][:4])} exited {record['exit_code']}: {tail}")
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def load_lock(path=LOCK):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def scripts_dir(env_dir):
+    return Path(env_dir) / ("Scripts" if os.name == "nt" else "bin")
+
+
+def env_python(env_dir):
+    return scripts_dir(env_dir) / ("python.exe" if os.name == "nt" else "python")
+
+
+# ---------------------------------------------------------------- toolchains
+
+
+_FOUND = {}
+
+
+def identity(python):
+    """An interpreter's implementation and release, as it reports them."""
+    done = subprocess.run([str(python), "-I", "-c", "import json, platform, sys; "
+                           "print(json.dumps([sys.implementation.name, platform.python_version()]))"],
+                          capture_output=True, text=True, timeout=60)
+    return tuple(json.loads(done.stdout)) if done.returncode == 0 else (None, None)
+
+
+def interpreter(lock):
+    """The CPython the lock pins, which every uv command of the path names, so no .python-version above a unit, as
+    one in a home folder above the controlled TMPDIR, can choose another: this process's interpreter when it is
+    that CPython, else the one uv finds for exactly that request, without downloading one."""
+    want, implementation = lock["python"]["version"], lock["python"]["implementation"]
+    if sys.implementation.name == implementation and "{}.{}".format(*sys.version_info[:2]) == want:
+        return Path(sys.executable)
+    if (implementation, want) not in _FOUND:
+        done = subprocess.run(["uv", "python", "find", "--no-project", f"{implementation}@{want}"],
+                              env=dict(os.environ, UV_PYTHON_DOWNLOADS="never"), capture_output=True, text=True)
+        found = Path(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
+        name, release = identity(found) if found else (None, None)
+        if name != implementation or not (release or "").startswith(want + "."):
+            raise Refused(f"the language path runs on CPython {want}; this process is {sys.implementation.name} "
+                          f"{platform.python_version()} and uv finds none: {done.stderr.strip()[-300:]}")
+        _FOUND[(implementation, want)] = found
+    return _FOUND[(implementation, want)]
+
+
+def toolchains(lock, env, need=("python", "uv", "node", "npm")):
+    """Each tool the path uses, as found on env's PATH: its path, the file it resolves to and that file's SHA-256, its
+    version and the version the lock pins."""
+    locked = {"python": lock["python"]["version"], "uv": lock["python"]["uv"], "node": lock["node"]["version"],
+              "npm": lock["node"]["npm"]}
+    found = {}
+    for name in need:
+        entry = {"locked": locked[name], "path": None, "real": None, "sha256": None, "version": None}
+        if name == "python":
+            try:
+                path = interpreter(lock)
+            except Refused as refused:
+                path, entry["refused"] = None, str(refused)
+            implementation, release = identity(path) if path else (None, None)
+            entry.update(version=".".join(release.split(".")[:2]) if release else None, release=release,
+                         implementation=implementation)
+            entry["matches"] = implementation == lock["python"]["implementation"] and entry["version"] == locked[name]
+        else:
+            path = shutil.which(name, path=env.get("PATH"))
+            if path:
+                done = subprocess.run([path, "--version"], env=env, capture_output=True, text=True, timeout=60)
+                text = (done.stdout or done.stderr).strip()
+                match = re.search(r"(\d+\.\d+\.\d+)", text)
+                entry["version"] = match[1] if match else text
+            entry["matches"] = entry["version"] == locked[name]
+        if path:
+            real = Path(path).resolve()
+            entry.update(path=str(path), real=str(real), sha256=sha256(real))
+        found[name] = entry
+    return found
+
+
+def require(found):
+    wrong = {name: (t["version"], t["locked"]) for name, t in found.items() if not t["matches"]}
+    if wrong:
+        raise Refused("toolchains other than the lock pins: " + ", ".join(
+            f"{name} {have or 'missing'} (pinned {want})" for name, (have, want) in wrong.items()))
+    return found
+
+
+# ---------------------------------------------------------------- stage places
+
+
+def default_places(home, env=None, lock=None):
+    """The platform's default cache and download places under home, where a tool that ignores the controlled
+    variables would write."""
+    lock = lock or load_lock()
+    key = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
+    places = {name: Path(home) / relative for name, relative in lock["default_places"][key].items()}
+    xdg = (env or {}).get("XDG_CACHE_HOME")
+    if xdg and key == "linux":
+        for name, relative in lock["default_places"][key].items():
+            if relative.startswith(".cache/"):
+                places[name + " (XDG_CACHE_HOME)"] = Path(xdg) / relative[len(".cache/"):]
+    return places
+
+
+def snapshot(places):
+    """Every entry under each place that exists, by path, with its size and modification time."""
+    found = {}
+    for name, top in places.items():
+        entries = {}
+        if top.exists():
+            for folder, dirs, files in os.walk(top):
+                for item in dirs + files:
+                    path = Path(folder) / item
+                    try:
+                        st = path.lstat()
+                        entries[str(path.relative_to(top))] = (st.st_size if item in files else 0, st.st_mtime_ns)
+                    except OSError:
+                        entries[str(path.relative_to(top))] = "unreadable"
+        found[name] = {"path": str(top), "exists": top.exists(), "entries": entries}
+    return found
+
+
+def within(path, top):
+    path, top = Path(path).resolve(), Path(top).resolve()
+    return path == top or top in path.parents
+
+
+def untracked(root, scope):
+    """The ignored and untracked paths git lists under scope in root, or, where git cannot list them, every
+    dependency or build folder found there by name."""
+    if not scope:
+        return set()
+    done = subprocess.run(["git", "-C", str(root), "status", "--porcelain=v1", "--ignored=traditional",
+                           "--untracked-files=normal", "--", *scope], capture_output=True, text=True)
+    if done.returncode == 0:
+        return {line[3:] for line in done.stdout.splitlines() if line[:2] in ("??", "!!")}
+    found = set()
+    for unit in scope:
+        for folder, dirs, _ in os.walk(Path(root) / unit):
+            for item in [d for d in dirs if d in DEPENDENCIES | {"dist", "build", "__pycache__"}]:
+                found.add(str((Path(folder) / item).relative_to(root)) + "/")
+                dirs.remove(item)
+    return found
+
+
+def group_gone(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def processes_under(path):
+    """The processes whose command line names path: what a stage started there and left running."""
+    done = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+    found = []
+    for line in done.stdout.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if str(path) in args and pid.isdigit() and int(pid) != os.getpid():
+            found.append(f"{pid} {args[:300]}")
+    return found
+
+
+class Place:
+    """One stage's place: a new folder under the controlled TMPDIR, the environment its tools get, and what the
+    stage must not change outside it. Refused when env sends a cache, a temporary folder, a venv or an npm prefix
+    outside the host's controlled environment."""
+
+    def __init__(self, budget, cfg, policy, lock, name, env, root=ROOT, scope=(), home=None):
+        problems = budget.check_env(env, policy, cfg["controlled_root"], cfg["env_root"])
+        for variable in lock["contained_env"]:
+            value = env.get(variable)
+            if value and not within(value, cfg["env_root"]):
+                problems.append(f"{variable} resolves outside the controlled environment: {Path(value).resolve()}")
+        if problems:
+            raise Refused(f"the {name} stage's environment leaves the controlled roots: " + "; ".join(problems))
+        self.budget, self.name, self.lock = budget, name, lock
+        self.root, self.scope = Path(root), tuple(scope)
+        self.home = Path(home) if home else Path(env.get("HOME") or Path.home())
+        self.work = Path(tempfile.mkdtemp(prefix=f"yuki-{name}-", dir=env["TMPDIR"])).resolve()
+        self.env = {k: v for k, v in env.items() if k not in lock["stripped_env"]}
+        self.env.update(lock["stage_env"])
+        # npm reads no user configuration: its cache, registry and scripts are the lock's and the policy's.
+        self.env["npm_config_userconfig"] = str(self.work / ".npmrc")
+        if home:
+            self.env["HOME"] = str(self.home)
+        self.commands, self.reclaimed, self.left_running = [], False, []
+        self.meter = None  # run_stage's, while the stage runs
+        self.places = default_places(self.home, self.env, lock)
+        self.before = snapshot(self.places)
+        self.residue_before = untracked(self.root, self.scope)
+        self.cache_before = self.cache_bytes()
+        self.cache_growth = None
+
+    def cache_bytes(self):
+        found = {}
+        for name in CACHES:
+            top = Path(self.env[name])
+            total = self.budget.walk([top]) if top.exists() else {"logical": 0, "allocated": 0, "unreadable": []}
+            found[name] = None if total["unreadable"] else max(total["logical"], total["allocated"])
+        return found
+
+    def run(self, argv, cwd, timeout=1800, check=True):
+        """argv in its own process group, with the place's environment; the group must be empty once it exits."""
+        command = [str(a) for a in argv]
+        start = time.perf_counter()
+        process = subprocess.Popen(command, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate()
+        empty = group_gone(process.pid)
+        if not empty:
+            os.killpg(process.pid, signal.SIGKILL)
+        record = {"command": command, "cwd": str(cwd), "exit_code": process.returncode,
+                  "seconds": round(time.perf_counter() - start, 3), "group_empty": empty,
+                  "stdout": stdout[-3000:], "stderr": stderr[-3000:]}
+        self.commands.append(record)
+        if (check and process.returncode) or not empty:
+            raise CommandFailed(record if empty else dict(record, stderr=record["stderr"] + "\nleft its group running"))
+        return dict(record, stdout=stdout, stderr=stderr)
+
+    def observe(self, label):
+        """One more K16 observation, at a moment the stage knows its output is largest (npm's node_modules, a whole
+        environment), since a stage of seconds can fall between the sampler's observations."""
+        if self.meter is not None:
+            self.meter()
+            self.meter.rows[-1]["mark"] = label
+
+    def reclaim(self):
+        self.left_running = self.left_running or processes_under(self.work)
+        shutil.rmtree(self.work, ignore_errors=True)
+        self.reclaimed = not self.work.exists()
+        after = self.cache_bytes()
+        self.cache_growth = {name: (after[name] - self.cache_before[name])
+                             if None not in (after[name], self.cache_before[name]) else None for name in CACHES}
+
+    def escapes(self):
+        """What changed in a default cache place outside the controlled roots since the place opened."""
+        now = snapshot(self.places)
+        found = []
+        for name, state in now.items():
+            before = self.before[name]["entries"]
+            for rel, value in sorted(state["entries"].items()):
+                if rel not in before:
+                    found.append(f"{name}: {Path(state['path']) / rel} is new")
+                elif before[rel] != value:
+                    found.append(f"{name}: {Path(state['path']) / rel} changed")
+        return found[:50]
+
+    def residue(self):
+        return sorted(untracked(self.root, self.scope) - self.residue_before)
+
+    def describe(self):
+        return {"name": self.name, "work": str(self.work), "reclaimed": self.reclaimed, "commands": self.commands,
+                "left_running": self.left_running, "cache_growth_bytes": self.cache_growth,
+                "cache_before_bytes": self.cache_before,
+                "audit": {name: {"path": s["path"], "existed": s["exists"], "entries": len(s["entries"])}
+                          for name, s in self.before.items()}}
+
+
+# ---------------------------------------------------------------- K16
+
+
+class Meter:
+    """The host's K16 total as yuki-core's budget observes it, with the stage's categories walked at the same
+    moments. Refused for a host configuration that leaves out a repository the host's roots register, and for a
+    host that cannot be measured: nothing is counted as zero."""
+
+    def __init__(self, budget, cfg, roots):
+        registered = roots["hosts"][cfg["name"]]["repos"]
+        missing = sorted(set(registered) - set(cfg["repos"]))
+        if missing:
+            raise Refused(f"the measurement of {cfg['name']} leaves out the registered repositories "
+                          f"{', '.join(missing)}; the host total counts all three")
+        self.budget, self.cfg, self.rows, self.categories = budget, cfg, [], {}
+
+    def watch(self, categories):
+        self.categories = categories
+
+    def __call__(self):
+        try:
+            total = self.budget.observe_host(self.cfg)
+        except OSError as error:
+            raise Refused(f"the host cannot be measured: {error}") from None
+        row = {"host": total, "categories": {}}
+        for name, paths in self.categories.items():
+            existing = [p for p in (paths() if callable(paths) else paths) if os.path.lexists(p)]
+            found = self.budget.walk(existing)
+            if found["unreadable"]:
+                raise Refused(f"{name} cannot be measured: {found['unreadable'][0]}")
+            row["categories"][name] = max(found["logical"], found["allocated"])
+        self.rows.append(row)
+        return total
+
+
+def judge(record, policy, category, escapes=(), residue=(), left_running=()):
+    """The stage's verdict: it fails on an observation over H, a missing measurement, a failed step, an escape, a
+    residue or a process left running; a category over its soft guidance is a warning and never a failure."""
+    soft = {}
+    for name, entry in policy["categories"].items():
+        peaks = [row["categories"][name] for row in record.get("categories", []) if name in row["categories"]]
+        if peaks:
+            soft[name] = {"peak": max(peaks), "guidance": entry["soft_guidance_bytes"],
+                          "over": max(peaks) > entry["soft_guidance_bytes"]}
+    warnings = [f"{name} peaked at {v['peak']} bytes, over its soft guidance of {v['guidance']}"
+                for name, v in soft.items() if v["over"]]
+    peak = record.get("peak_with_marks", record.get("peak_observed"))
+    if peak is not None and peak > policy["warning_bytes"]:
+        warnings.append(f"the host peaked at {peak} bytes, over W {policy['warning_bytes']}")
+    problems = [*record["problems"], *escapes, *residue, *(f"left running: {p}" for p in left_running)]
+    return {"status": "fail" if record["status"] != "pass" or problems else "pass", "category": category,
+            "soft": soft, "warnings": warnings, "problems": problems}
+
+
+def run_stage(budget, policy, place, work, meter, category, interval=1.0, planned=None):
+    """work(place) as one K16 stage: budget.stage observes the host before, during and after it, every interval
+    seconds so a stage of a few seconds is seen while it runs, the place is reclaimed as its cleanup, and the
+    record gains the categories walked at each observation, the place's audit and the verdict. With planned, the
+    bytes the stage may add at most, budget.precheck first refuses a stage that would take the host over H, and it
+    never starts. Returns the record and what work returned, None when it failed or did not start."""
+    if planned is not None:
+        try:
+            checked = budget.precheck(meter.cfg, planned, policy, out=place.work / "precheck.json")
+        except budget.Refused as refused:
+            place.reclaim()
+            record = {"stage": place.name, "status": "fail", "problems": refused.args[0]["problems"],
+                      "precheck": refused.args[0], "observations": [], "peak_observed": None,
+                      "escapes": [], "residue": [], "categories": [], "place": place.describe()}
+            record["verdict"] = judge(record, policy, category)
+            return record, None
+
+    def others():
+        tmp = Path(place.env["TMPDIR"])
+        return [p for p in tmp.iterdir() if p.resolve() != place.work] if tmp.is_dir() else []
+    meter.watch({category: [place.work], "shared_cache_and_temp": lambda: [
+        *(place.env[name] for name in CACHES), *others()]})
+    start, result = len(meter.rows), {}
+    place.meter = meter
+
+    def body():
+        try:
+            result["value"] = work(place)
+        except BaseException:
+            result["traceback"] = traceback.format_exc()[-4000:]
+            raise
+        finally:
+            place.left_running = processes_under(place.work)
+    began = time.perf_counter()
+    try:
+        record = budget.stage(place.name, body, meter, policy, cleanup=place.reclaim, interval=interval)
+    finally:
+        meter.watch({})
+        place.meter = None
+        if not place.reclaimed:
+            place.reclaim()
+    record["seconds"] = round(time.perf_counter() - began, 3)
+    if planned is not None:
+        record["precheck"] = checked
+    record["categories"] = meter.rows[start:]
+    # budget.stage's peak_observed counts its own observations; the marks are observations of the same stage.
+    record["marks"] = [{"mark": row["mark"], "host": row["host"]} for row in record["categories"] if "mark" in row]
+    totals = [record["peak_observed"], *(m["host"] for m in record["marks"])]
+    record["peak_with_marks"] = max(totals) if None not in totals else None
+    record["escapes"], record["residue"] = place.escapes(), place.residue()
+    record["place"] = place.describe()
+    if "traceback" in result:
+        record["traceback"] = result["traceback"]
+    record["verdict"] = judge(record, policy, category, record["escapes"], record["residue"], place.left_running)
+    return record, result.get("value")
+
+
+# ---------------------------------------------------------------- Python
+
+
+def build_closure(lock, root=ROOT):
+    """The build backend's packages, by version and SHA-256, as ci/tooling.lock.json pins them."""
+    packages = json.loads((root / lock["python"]["build_closure"]).read_text(encoding="utf-8"))["packages"]
+    return {name: {"version": p["version"], "sha256": p["sha256"]} for name, p in packages.items() if name != "uv"}
+
+
+def build_env(directory, run, lock):
+    """A build environment holding the hatchling closure alone, installed by hash; its interpreter."""
+    directory = Path(directory)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    requirements = directory.parent / f"{directory.name}.requirements.txt"
+    requirements.write_text("".join(f"{name}=={p['version']} --hash=sha256:{p['sha256']}\n"
+                                    for name, p in sorted(build_closure(lock).items())), encoding="utf-8")
+    run(["uv", "venv", "--python", interpreter(lock), str(directory)], directory.parent)
+    run(["uv", "pip", "install", "--python", env_python(directory), "--require-hashes", "-r", requirements],
+        directory.parent)
+    return env_python(directory)
+
+
+def python_wheel(unit, out, work, run, lock, build_python=None):
+    """The unit's wheel and sdist in out: its lock checked offline, then built from its own sources in the locked
+    build environment, which is made in work when none is given."""
+    unit, out = Path(unit), Path(out)
+    if build_python is None:
+        build_python = build_env(Path(tempfile.mkdtemp(prefix="build-env-", dir=work)), run, lock)
+    run(["uv", "lock", "--check", "--offline", "--python", interpreter(lock)], unit)
+    run(["uv", "build", "--no-sources", "--no-build-isolation", "--python", build_python, "--out-dir", out], unit)
+    wheels, sdists = sorted(out.glob("*.whl")), sorted(out.glob("*.tar.gz"))
+    if len(wheels) != 1 or len(sdists) != 1:
+        raise Refused(f"uv build left {len(wheels)} wheels and {len(sdists)} sdists in its output, not one of each")
+    return {"wheel": wheels[0], "sdist": sdists[0]}
+
+
+def sdk_check(unit, lock, root=ROOT):
+    """The SDK wheel the unit's uv source names, against the release that published it: its bytes, and the hash the
+    unit's uv.lock records for it, must both be the release's python-sdk asset."""
+    unit = Path(unit)
+    spec = lock["sdk"]["python"]
+    release = json.loads((root / spec["release_lock"]).read_text(encoding="utf-8"))
+    pinned = release["assets"][spec["asset"]]["sha256"]
+    project = tomllib.loads((unit / "pyproject.toml").read_text(encoding="utf-8"))
+    source = project.get("tool", {}).get("uv", {}).get("sources", {}).get(spec["package"], {})
+    if "path" not in source:
+        raise Refused(f"the unit names no path source for {spec['package']}, so its SDK is not the vendored release")
+    wheel = (unit / source["path"]).resolve()
+    actual = sha256(wheel) if wheel.is_file() else None
+    if actual != pinned:
+        raise Refused(f"the SDK wheel {wheel.name} has SHA-256 {actual}, not the {release['tag']} release's {pinned}")
+    lock_text = (unit / "uv.lock").read_text(encoding="utf-8")
+    entry = next((p for p in tomllib.loads(lock_text)["package"] if p["name"] == spec["package"]), None)
+    recorded = [w["hash"].removeprefix("sha256:") for w in (entry or {}).get("wheels", [])]
+    if recorded != [pinned]:
+        raise Refused(f"uv.lock pins {spec['package']} at {recorded}, not the {release['tag']} release's {pinned}")
+    return {"wheel": wheel.name, "sha256": actual, "uv_lock_sha256": recorded[0], "release": release["tag"],
+            "release_sha256": pinned}
+
+
+class Worker:
+    def __init__(self, unit, program, module, env_dir, wheel, binding):
+        self.unit, self.program, self.module, self.env_dir, self.wheel = unit, program, module, env_dir, wheel
+        self.python = env_python(env_dir)
+        self.argv = [str(scripts_dir(env_dir) / program)]
+        self.binding = binding
+
+    def describe(self):
+        return {"program": self.program, "module": self.module, "wheel": self.wheel.name,
+                "wheel_sha256": sha256(self.wheel), "argv": self.argv}
+
+
+def install_env(unit, directory, run, lock, offline):
+    """An environment of its own with the unit's locked dependencies, by hash; its interpreter."""
+    directory = Path(directory)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    requirements = directory.parent / f"{directory.name}.requirements.txt"
+    run(["uv", "venv", "--python", interpreter(lock), str(directory)], directory.parent)
+    run(["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--python", interpreter(lock),
+         "--output-file", requirements], unit)
+    index = ["--no-index"] if offline else []
+    run(["uv", "pip", "install", "--python", env_python(directory), "--require-hashes", *index, "-r", requirements],
+        unit)
+    return env_python(directory)
+
+
+def worker(unit, wheel, directory, run, lock):
+    """The unit's worker installed in an environment of its own: plugin.toml's program must be a console script of
+    the unit's pyproject.toml whose module the unit's own wheel holds. Its dependencies come by hash from uv.lock,
+    with no index, so the SDK can only be the vendored release wheel."""
+    unit, wheel = Path(unit), Path(wheel)
+    plugin = tomllib.loads((unit / "plugin.toml").read_text(encoding="utf-8"))
+    program = plugin.get("program")
+    scripts = tomllib.loads((unit / "pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get(
+        "scripts", {})
+    if not program or program not in scripts:
+        raise Refused(f"plugin.toml's program {program!r} is no console script of the unit, so the unit's wheel "
+                      "starts no worker")
+    module = scripts[program].partition(":")[0]
+    names = set(zipfile.ZipFile(wheel).namelist())
+    path = module.replace(".", "/")
+    if f"{path}.py" not in names and f"{path}/__init__.py" not in names:
+        raise Refused(f"the console script {program} runs {module}, which the unit's own wheel {wheel.name} does not "
+                      "hold: the worker would be another package's, or none")
+    python = install_env(unit, directory, run, lock, offline=True)
+    run(["uv", "pip", "install", "--python", python, "--no-deps", "--no-index", wheel], unit)
+    binding = {"namespace": f"{plugin['id']}.plugin", "manifest_revision": f"{plugin['id']}-r1",
+               "grants": list(plugin.get("grants", [])), "declarations": []}
+    return Worker(unit, program, module, Path(directory), wheel, binding)
+
+
+def install_check(unit, wheel, directory, run, lock, smoke):
+    """The unit's wheel installed alone, with its locked dependencies by hash, and started: smoke's result."""
+    python = install_env(unit, directory, run, lock, offline=False)
+    run(["uv", "pip", "install", "--python", python, "--no-deps", "--no-index", wheel], unit)
+    done = run([python, "-I", *smoke], Path(directory).parent, check=False)
+    return {"exit_code": done["exit_code"], "stdout": done["stdout"][-2000:], "stderr": done["stderr"][-2000:],
+            "wheel": Path(wheel).name}
+
+
+def executable(pid):
+    """The file a running process executes."""
+    if sys.platform == "darwin":
+        import ctypes
+        buffer = ctypes.create_string_buffer(4096)
+        size = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buffer, ctypes.sizeof(buffer))
+        if size <= 0:
+            raise Refused(f"the executable of process {pid} cannot be read")
+        return buffer.value.decode()
+    return os.readlink(f"/proc/{pid}/exe")
+
+
+def reference_executable(python, env):
+    """What a process of the run environment's interpreter executes, as executable() reads it."""
+    process = subprocess.Popen([str(python), "-I", "-c", "import sys; sys.stdin.read()"], env=env,
+                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return executable(process.pid)
+    finally:
+        process.kill()
+        process.wait()
+
+
+def verify_stdio(worker, env, cwd, binding=None):
+    """The worker against the published SDK's own peer over stdio: both initiate and agree, each answers every deny
+    fault with its code, the worker's process is the run environment's CPython, and a restart works both ways."""
+    from handshake_wire import crosswire
+    binding = binding or worker.binding
+    cwd = Path(cwd)
+    binding_file = cwd / f"binding-{uuid.uuid4().hex[:8]}.json"
+    binding_file.write_text(json.dumps(binding), encoding="utf-8")
+    contract = json.loads(subprocess.run(
+        [str(worker.python), "-I", "-c", "import json; from yuki_plugin_sdk.generated import CONTRACT; "
+         "print(json.dumps(CONTRACT))"], env=env, capture_output=True, text=True, check=True).stdout)
+    index = {"schema_revision": contract["schema_revision"], "methods": contract["methods"]}
+    errors = contract["errors"]
+    consumer = [*worker.argv, str(binding_file)]
+    host = [str(worker.python), "-I", "-m", "yuki_plugin_sdk.peer", "--binding", str(binding_file), "--initiate"]
+    expected = reference_executable(worker.python, env)
+    identity = json.loads(subprocess.run(
+        [str(worker.python), "-I", "-c", "import json, platform, sys; print(json.dumps({'implementation': "
+         "sys.implementation.name, 'version': platform.python_version()}))"], env=env, capture_output=True,
+        text=True, check=True).stdout)
+    seen = {}
+
+    def inspect(pids):
+        actual = executable(pids["consumer"])
+        seen.update(actual=actual, expected=expected)
+        if not os.path.exists(actual) or not os.path.samefile(actual, expected):
+            raise Refused(f"the worker's process runs {actual}, not the run environment's CPython "
+                          f"{identity['version']} ({expected})")
+
+    def wire(**extra):
+        try:
+            return asyncio.run(asyncio.wait_for(crosswire(consumer, host, cwd, binding, index, errors, env,
+                                                          optional=[], **extra), timeout=60))
+        except Refused:
+            raise
+        except Exception as error:  # what the wire saw is the refusal
+            raise Refused(f"{type(error).__name__}: {error}") from None
+    first = wire(inspect=inspect)
+    agreed = first["consumer_receipt"]["accepted"]
+    deny = {}
+    for side, label in (("consumer", "worker"), ("producer_peer", "host")):
+        deny[label] = {}
+        for reason, response in first["faults"][side].items():
+            if reason == "optional_fields":
+                deny[label][reason] = {"code": "agreed" if response.get("result") == agreed else response,
+                                       "expected": "agreed"}
+            else:
+                deny[label][reason] = {"code": response.get("error", {}).get("code"), "expected": errors[reason]}
+    restart = {}
+    for label, killed in (("worker_killed", "consumer"), ("host_killed", "producer_peer")):
+        outcome = asyncio.run(asyncio.wait_for(interrupted(consumer, host, cwd, env, killed), timeout=60))
+        again = wire()
+        outcome["fresh_agreement_same"] = again["consumer_receipt"]["accepted"] == agreed
+        restart[label] = outcome
+    lines = [t["line"] for t in first["transcript"] if t.get("from") == "consumer"]
+    hosts = [t["line"] for t in first["transcript"] if t.get("from") == "producer_peer"]
+    return {"executable": {**identity, "path": seen.get("actual"), "expected": expected,
+                           "same_as_run_env": seen.get("actual") is not None},
+            "normal": {"agreed": True, "receipt_matches": first["consumer_receipt"] == {"id": 1, "accepted": agreed},
+                       "worker_request": lines[0], "host_request": hosts[0], "agreement": agreed},
+            "deny": deny, "restart": restart, "binding": binding}
+
+
+async def interrupted(consumer, host, cwd, env, killed):
+    """Both sides start and send their requests, each gets the other's, and one side dies before the other's request
+    is answered: the survivor must exit non-zero, saying a request is pending, once its stdin closes."""
+    processes = {}
+    try:
+        for label, command in (("consumer", consumer), ("producer_peer", host)):
+            processes[label] = await asyncio.create_subprocess_exec(
+                *map(str, command), cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        requests = {label: await p.stdout.readline() for label, p in processes.items()}
+        for label, other in (("consumer", "producer_peer"), ("producer_peer", "consumer")):
+            processes[other].stdin.write(requests[label])
+            await processes[other].stdin.drain()
+        # The host answers the worker's request; that answer is never delivered.
+        await processes["producer_peer"].stdout.readline()
+        await processes["consumer"].stdout.readline()
+        processes[killed].kill()
+        await processes[killed].wait()
+        survivor = processes["producer_peer" if killed == "consumer" else "consumer"]
+        survivor.stdin.close()
+        code = await asyncio.wait_for(survivor.wait(), timeout=20)
+        stderr = (await survivor.stderr.read()).decode(errors="replace")
+        return {"killed": "worker" if killed == "consumer" else "host", "survivor_exit": code,
+                "pending_reported": "pending" in stderr.lower(), "survivor_stderr": stderr.strip()[-400:]}
+    finally:
+        for process in processes.values():
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+
+# ---------------------------------------------------------------- static web
+
+
+def static_sources(unit, lock):
+    """The front end's source files the dist is built from, by path relative to the unit, with their SHA-256."""
+    unit, found = Path(unit), {}
+    for entry in lock["static"]["sources"]:
+        path = unit / entry
+        if path.is_file():
+            found[entry] = sha256(path)
+        elif path.is_dir():
+            for file in sorted(p for p in path.rglob("*") if p.is_file() and not p.name.startswith("._")):
+                found[file.relative_to(unit).as_posix()] = sha256(file)
+        else:
+            raise Refused(f"the front end's source {entry} is missing")
+    return found
+
+
+def dist_files(dist):
+    return {p.relative_to(dist).as_posix(): sha256(p) for p in sorted(Path(dist).rglob("*"))
+            if p.is_file() and p.name != STAMP}
+
+
+def leftovers(*tops):
+    """Installed dependencies or package caches under tops, outermost first."""
+    found = []
+    for top in map(Path, tops):
+        for folder, dirs, files in os.walk(top):
+            for item in [d for d in dirs if d in DEPENDENCIES]:
+                found.append(str((Path(folder) / item).relative_to(top)))
+                dirs.remove(item)
+            if "pyvenv.cfg" in files:
+                found.append(str((Path(folder) / "pyvenv.cfg").relative_to(top)))
+    return sorted(found)
+
+
+def static_dist(unit, out, place, lock):
+    """The front end's dist in out: npm installs its lock into a copy of its sources in the place, the build writes
+    dist there, the dist is stamped with the sources and the toolchain, and the copy, node_modules with it, is
+    removed. Refused when the toolchain is not the lock's or anything of the install is left."""
+    tools = require(toolchains(lock, place.env, need=("node", "npm")))
+    sources = static_sources(unit, lock)
+    copy = place.work / "source"
+    for relative in sources:
+        (copy / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(Path(unit) / relative, copy / relative)
+    place.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], copy)
+    place.observe("node_modules installed")
+    modules = copy / "node_modules"
+    total = place.budget.walk([modules])
+    typescript = json.loads((modules / "typescript/package.json").read_text(encoding="utf-8"))["version"]
+    place.run(["npm", "run", "build"], copy)
+    place.observe("dist built")
+    dist = copy / lock["static"]["dist"]
+    stamp = {"unit": lock["static"]["unit"], "sources": sources, "files": dist_files(dist),
+             "source_sha256": hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest(),
+             "toolchain": {"node": tools["node"]["version"], "npm": tools["npm"]["version"],
+                           "typescript": typescript}}
+    (dist / STAMP).write_text(json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(dist), str(out))
+    shutil.rmtree(copy)
+    left = leftovers(place.work)
+    if left:
+        raise Refused("packaging left dependencies behind: " + ", ".join(left))
+    return {"dist": out, "files": stamp["files"], "node_modules_bytes": max(total["logical"], total["allocated"]),
+            "left": left, "toolchain": stamp["toolchain"], "source_sha256": stamp["source_sha256"]}
+
+
+def verify_dist(dist, unit, lock):
+    """A dist's stamp, when the dist is what its stamp says and its sources are still the unit's; Refused when the
+    dist has no stamp, changed after it, or is older than its source."""
+    dist = Path(dist)
+    if not (dist / STAMP).is_file():
+        raise Refused(f"the dist has no {STAMP}: the source it was built from cannot be shown")
+    stamp = json.loads((dist / STAMP).read_text(encoding="utf-8"))
+    files = dist_files(dist)
+    if files != stamp["files"]:
+        changed = sorted(set(files) ^ set(stamp["files"]) | {k for k in files if stamp["files"].get(k) != files[k]})
+        raise Refused("the dist changed after its stamp was written: " + ", ".join(changed))
+    sources = static_sources(unit, lock)
+    if sources != stamp["sources"]:
+        changed = sorted(set(sources) ^ set(stamp["sources"]) |
+                         {k for k in sources if stamp["sources"].get(k) != sources[k]})
+        raise Refused("the dist is stale: its source changed since it was built: " + ", ".join(changed))
+    return stamp
+
+
+# ---------------------------------------------------------------- server runtimes
+
+
+SKIP = {".git", "node_modules", "target", "dist", ".venv", "__pycache__"}
+
+
+def manifests(root, name):
+    for folder, dirs, files in os.walk(root):
+        rel = Path(folder).relative_to(root)
+        dirs[:] = [d for d in dirs if d not in SKIP and not d.startswith("._") and
+                   not (rel == Path(".") and d in ("artifacts", "releases"))]
+        if name in files:
+            yield Path(folder) / name
+
+
+def server_runtimes(root, lock):
+    """Every plugin program and Python entry point by the runtime it runs on, every package.json, the catalog's
+    ecosystems and any Node base image: a server runtime other than Rust 1.96.0 and CPython 3.12 is a problem."""
+    root = Path(root)
+    entries, problems = [], []
+    rust = lock["rust"]["version"]
+    for manifest in sorted(manifests(root, "plugin.toml")):
+        folder, rel = manifest.parent, manifest.parent.relative_to(root).as_posix()
+        plugin = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        program, entry = plugin.get("program"), {"path": rel, "program": plugin.get("program")}
+        if (folder / "package.json").exists():
+            problems.append(f"{rel}: a plugin folder holds a Node package")
+        if program and (folder / "Cargo.toml").is_file():
+            cargo = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))
+            names = [b["name"] for b in cargo.get("bin", [])] or [cargo.get("package", {}).get("name")]
+            toolchain = folder / "rust-toolchain.toml"
+            channel = tomllib.loads(toolchain.read_text(encoding="utf-8")).get("toolchain", {}).get("channel") \
+                if toolchain.is_file() else None
+            entry.update(runtime="rust", toolchain=channel)
+            if program not in names or channel != rust:
+                problems.append(f"{rel}: program {program} is not a Rust {rust} binary of its crate "
+                                f"({names}, {channel})")
+        elif program and (folder / "pyproject.toml").is_file():
+            project = tomllib.loads((folder / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
+            spec = project.get("requires-python", "")
+            entry.update(runtime="cpython", requires_python=spec)
+            if program not in project.get("scripts", {}) or not re.search(r"(>=|==|~=)\s*3\.12\b", spec):
+                problems.append(f"{rel}: program {program} is not a CPython 3.12 console script ({spec!r})")
+        elif not program and plugin.get("entrypoint"):
+            module = plugin["entrypoint"].partition(":")[0].replace(".", "/")
+            entry.update(runtime="cpython-in-process")
+            if not ((folder / f"{module}.py").is_file() or (folder / module / "__init__.py").is_file()):
+                problems.append(f"{rel}: entry point {plugin['entrypoint']} is no Python module of the plugin")
+        else:
+            entry.update(runtime=None)
+            problems.append(f"{rel}: program {program!r} runs on neither Rust {rust} nor CPython 3.12")
+        entries.append(entry)
+    allowed_unit = lock["static"]["unit"]
+    packages = []
+    for manifest in sorted(manifests(root, "package.json")):
+        rel = manifest.relative_to(root).as_posix()
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        allowed = (rel == f"{allowed_unit}/package.json" and data.get("private") is True and
+                   set(data.get("scripts", {})) == {"build"} and not data.get("dependencies") and
+                   set(data.get("devDependencies", {})) <= {"typescript"} and
+                   not {"main", "bin", "exports", "module", "browser"} & set(data))
+        packages.append({"path": rel, "allowed": allowed, "scripts": sorted(data.get("scripts", {})),
+                         "dependencies": sorted(data.get("dependencies", {})),
+                         "devDependencies": sorted(data.get("devDependencies", {}))})
+        if not allowed:
+            problems.append(f"{rel}: a package.json other than the static front end's build")
+    ecosystems = {}
+    for manifest in sorted((root / "catalog").glob("*.json")) if (root / "catalog").is_dir() else []:
+        if manifest.name == "verified.json" or manifest.name.startswith("._"):
+            continue
+        unit = json.loads(manifest.read_text(encoding="utf-8"))
+        ecosystems.setdefault(unit.get("ecosystem"), []).append(unit.get("unit_id"))
+    images = []
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP and not (Path(folder) == root and d in ("artifacts",))]
+        for name in files:
+            if name.startswith("Dockerfile") or name.startswith("Containerfile"):
+                text = (Path(folder) / name).read_text(encoding="utf-8", errors="replace")
+                for line in text.splitlines():
+                    if re.match(r"\s*(FROM|ARG)\b", line, re.I) and re.search(r"(^|[\s=/])(node|nodejs)[:@]", line):
+                        images.append(f"{(Path(folder) / name).relative_to(root).as_posix()}: {line.strip()}")
+    problems += [f"a Node base image: {line}" for line in images]
+    return {"programs": entries, "package_json": packages, "ecosystems": ecosystems, "node_images": images,
+            "problems": problems}
