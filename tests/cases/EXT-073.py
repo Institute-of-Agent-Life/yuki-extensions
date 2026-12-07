@@ -187,11 +187,10 @@ def static_stage(ctx):
 
 
 def stage_checks(checks, ctx, name, record, value):
-    h = ctx.policy["hard_limit_bytes"]
-    checks.check(f"the {name} stage passes K16: every observation within H, nothing missing, its record valid",
-                 record["status"] == "pass" and not ctx.budget.validate(record, ctx.policy) and
-                 record["peak_observed"] is not None and record["peak_with_marks"] <= h,
-                 detail={k: record.get(k) for k in ("problems", "peak_observed", "peak_with_marks", "status")},
+    checks.check(f"the {name} stage passes K16 by its one verdict: every observation of the host, its own marks "
+                 "included, within H, nothing missing, its record valid", record["verdict"]["status"] == "pass",
+                 detail={"verdict": record["verdict"]["problems"],
+                         **{k: record.get(k) for k in ("peak_observed", "peak_with_marks", "status")}},
                  observed={k: record.get(k) for k in ("pre_stage", "peak_observed", "peak_with_marks", "post_stage",
                                                       "post_cleanup")})
     checks.check(f"the {name} stage's place is gone after it, and its build environments with it",
@@ -957,8 +956,13 @@ def calibration_problems(receipts):
     return problems
 
 
+# The stages whose numbers calibrate the policy; a receipt is measured only when all three passed whole.
+FORMAL = ("python", "python-connector", "static-web")
+
+
 def own_receipt(ctx):
-    """This run's own stages, as the other cards' receipts state theirs."""
+    """This run's own stages, as the other cards' receipts state theirs: measured only when the Python, connector
+    and static web stages each passed K16 by its verdict and every check of its section passed."""
     runs = {}
     for name, record in ctx.stages.items():
         if name == "fixtures":
@@ -975,8 +979,10 @@ def own_receipt(ctx):
                                                 if rows else None},
                       "cache_before_bytes": record["place"].get("cache_before_bytes"),
                       "cache_growth_bytes": record["place"].get("cache_growth_bytes")}
-    return {"status": "measured" if runs and all(r["status"] == "pass" for r in runs.values()) else "failed",
-            "host": ctx.cfg["name"], "os": ctx.context["os"], "arch": ctx.context["arch"], "runs": runs}
+    whole = getattr(ctx, "whole", {})
+    passed = set(runs) >= set(FORMAL) and all(runs[n]["status"] == "pass" and whole.get(n) for n in FORMAL)
+    return {"status": "measured" if passed else "failed", "host": ctx.cfg["name"], "os": ctx.context["os"],
+            "arch": ctx.context["arch"], "runs": runs}
 
 
 def calibration_section(checks, ctx):
@@ -1033,15 +1039,16 @@ def run(root, output):
         with checks.judged("the language locks", "sdk-hash"):
             locks_section(checks, ctx)
         with checks.judged("the host measurement", "desktop-total"):
-            ctx.meter = ctx.lr.Meter(budget, ctx.cfg, ctx.roots)
+            # The output folder is where the final packages are kept: on the Mac it lies outside every measured
+            # root, so each observation counts it; on hjw it is the run's own, under the controlled root.
+            ctx.meter = ctx.lr.Meter(budget, ctx.cfg, tools.workspace, ctx.lock,
+                                     own=(root, Path(ctx.env["TMPDIR"])), accounted=(output,))
+            checks.check("every checkout of the three repositories this host holds, and this run's own checkout and "
+                         "temporary folder, lies in a root the host's total measures; the run's output is in one, or "
+                         "counted in each observation", bool(ctx.meter.coverage) and all(ctx.meter.coverage.values()),
+                         "desktop-total", detail=ctx.meter.coverage, observed=ctx.meter.coverage)
             ctx.place = lambda name, **kw: ctx.lr.Place(budget, ctx.cfg, ctx.policy, ctx.lock, name,
                                                         kw.pop("env", ctx.env), root=kw.pop("root", root), **kw)
-        coverage, error = attempt(lambda: ctx.lr.Meter(budget, ctx.cfg, tools.workspace, ctx.lock, own=(
-            root, Path(ctx.env["TMPDIR"])), accounted=(output,)).coverage)
-        checks.check("every checkout of the three repositories this host holds, and this run's own checkout and "
-                     "temporary folder, lies in a root the host's total measures; the run's output is in one, or "
-                     "counted in each observation", bool(coverage) and all(coverage.values()), "desktop-total",
-                     detail=coverage or error, observed=coverage)
         start = len(checks.rows)
         with checks.judged("the Python stage", "real-worker"):
             record, value = python_stage(ctx)

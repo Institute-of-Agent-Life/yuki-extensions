@@ -1,6 +1,11 @@
 {
   "format": 1,
   "scope": "the toolchains, pins and places ci/v4/language_runner.py builds and checks the Python units and the admin-web static front end with",
+  "repositories": {
+    "core": "yuki-core",
+    "extensions": "yuki-extensions",
+    "desktop": "Yuki-Desktop"
+  },
   "python": {
     "implementation": "cpython",
     "version": "3.12",

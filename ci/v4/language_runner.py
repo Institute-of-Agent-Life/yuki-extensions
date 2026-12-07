@@ -344,17 +344,57 @@ class Place:
 # ---------------------------------------------------------------- K16
 
 
-class Meter:
-    """The host's K16 total as yuki-core's budget observes it, with the stage's categories walked at the same
-    moments. Refused for a host configuration that leaves out a repository the host's roots register, and for a
-    host that cannot be measured: nothing is counted as zero."""
+def measuring_roots(budget, cfg):
+    """What budget.observe_host(cfg) walks, as (label, path): each measured root this side reaches, and each
+    registered repository with its linked worktrees, as git lists them."""
+    found = [(f"the measured root {top}", Path(top)) for top in cfg["measured"] if not top.startswith("wsl://")]
+    for name, repo in cfg["repos"].items():
+        trees = budget.inventory.worktrees(repo) if (Path(repo) / ".git").exists() else None
+        if trees is None:
+            raise Refused(f"git cannot read the registered repository {name} at {repo}")
+        found.append((f"the registered repository {name}", Path(repo)))
+        found += [(f"a linked worktree of the registered repository {name}", Path(w["worktree"])) for w in trees]
+    return found
 
-    def __init__(self, budget, cfg, roots):
-        registered = roots["hosts"][cfg["name"]]["repos"]
-        missing = sorted(set(registered) - set(cfg["repos"]))
-        if missing:
-            raise Refused(f"the measurement of {cfg['name']} leaves out the registered repositories "
-                          f"{', '.join(missing)}; the host total counts all three")
+
+def checkouts(budget, workspace, lock):
+    """Each checkout of the three repositories in workspace, with its linked worktrees, as git finds them: where
+    their build output lies, whatever a host configuration registers. None where no workspace is known, as in a
+    snapshot, whose repository runs from a folder under the controlled root."""
+    found = {}
+    for name in lock["repositories"].values() if workspace else ():
+        main = Path(workspace) / name
+        if (main / ".git").exists():
+            trees = budget.inventory.worktrees(main)
+            if trees is None:
+                raise Refused(f"git cannot read the {name} checkout at {main}")
+            found[name] = [main, *(Path(w["worktree"]) for w in trees)]
+    return found
+
+
+class Meter:
+    """The host's K16 total as yuki-core's budget observes it, with every folder the run writes outside the roots
+    that total measures counted in each observation, and the stage's categories walked at the same moments.
+
+    Which root covers each checkout of the three repositories is found from git in the workspace, never from the
+    host configuration the total is made from. A checkout no root covers is refused, as is any of own, the run's own
+    places, and a host that cannot be measured: nothing is counted as zero."""
+
+    def __init__(self, budget, cfg, workspace, lock, own=(), accounted=()):
+        roots = measuring_roots(budget, cfg)
+
+        def covering(path):
+            return next((label for label, top in roots if within(path, top)), None)
+        self.coverage = {f"the {name} checkout {path}": covering(path)
+                         for name, paths in checkouts(budget, workspace, lock).items() for path in paths}
+        self.coverage.update({f"this run's {path}": covering(path) for path in own})
+        uncovered = [what for what, root in self.coverage.items() if root is None]
+        if uncovered:
+            raise Refused(f"{', '.join(uncovered)} lies in no root {cfg['name']}'s K16 total measures, so its build "
+                          "output would not count in the three repositories' total")
+        self.accounted = [Path(p) for p in accounted if covering(p) is None]
+        self.coverage.update({f"this run's output {p}": covering(p) or "counted in each observation, outside every "
+                              "root the host's total measures" for p in accounted})
         self.budget, self.cfg, self.rows, self.categories = budget, cfg, [], {}
 
     def watch(self, categories):
@@ -365,7 +405,15 @@ class Meter:
             total = self.budget.observe_host(self.cfg)
         except OSError as error:
             raise Refused(f"the host cannot be measured: {error}") from None
-        row = {"host": total, "categories": {}}
+        apart = {}
+        for path in self.accounted:
+            found = self.budget.walk([path]) if os.path.lexists(path) else {"logical": 0, "allocated": 0,
+                                                                            "unreadable": []}
+            if found["unreadable"]:
+                raise Refused(f"{path} cannot be measured: {found['unreadable'][0]}")
+            apart[str(path)] = max(found["logical"], found["allocated"])
+        total += sum(apart.values())
+        row = {"host": total, "outside_measured_roots": apart, "categories": {}}
         for name, paths in self.categories.items():
             existing = [p for p in (paths() if callable(paths) else paths) if os.path.lexists(p)]
             found = self.budget.walk(existing)
@@ -376,9 +424,11 @@ class Meter:
         return total
 
 
-def judge(record, policy, category, escapes=(), residue=(), left_running=()):
-    """The stage's verdict: it fails on an observation over H, a missing measurement, a failed step, an escape, a
-    residue or a process left running; a category over its soft guidance is a warning and never a failure."""
+def judge(record, policy, category, escapes=(), residue=(), left_running=(), invalid=()):
+    """The stage's one verdict, from every observation of the host, budget.stage's and the stage's own marks alike:
+    it fails on any of them over H, a missing measurement, a record that is not evidence of its status, a failed
+    step, an escape, a residue or a process left running; a category over its soft guidance is a warning and never
+    a failure."""
     soft = {}
     for name, entry in policy["categories"].items():
         peaks = [row["categories"][name] for row in record.get("categories", []) if name in row["categories"]]
@@ -390,7 +440,12 @@ def judge(record, policy, category, escapes=(), residue=(), left_running=()):
     peak = record.get("peak_with_marks", record.get("peak_observed"))
     if peak is not None and peak > policy["warning_bytes"]:
         warnings.append(f"the host peaked at {peak} bytes, over W {policy['warning_bytes']}")
-    problems = [*record["problems"], *escapes, *residue, *(f"left running: {p}" for p in left_running)]
+    h = policy["hard_limit_bytes"]
+    observed = [o.get("bytes") for o in record.get("observations", [])] + [m["host"] for m in record.get("marks", [])]
+    over = [f"an observation of the host is over H: {v} > {h}" for v in observed if isinstance(v, int) and v > h]
+    unmeasured = [] if peak is not None and observed else ["the host was not observed"]
+    problems = [*record["problems"], *over, *unmeasured, *(f"the record is not evidence: {p}" for p in invalid),
+                *escapes, *residue, *(f"left running: {p}" for p in left_running)]
     return {"status": "fail" if record["status"] != "pass" or problems else "pass", "category": category,
             "soft": soft, "warnings": warnings, "problems": problems}
 
@@ -403,7 +458,7 @@ def run_stage(budget, policy, place, work, meter, category, interval=1.0, planne
     never starts. Returns the record and what work returned, None when it failed or did not start."""
     if planned is not None:
         try:
-            checked = budget.precheck(meter.cfg, planned, policy, out=place.work / "precheck.json")
+            checked = budget.precheck(meter.cfg, planned, policy, out=place.work / "precheck.json", measure=meter)
         except budget.Refused as refused:
             place.reclaim()
             record = {"stage": place.name, "status": "fail", "problems": refused.args[0]["problems"],
@@ -448,7 +503,8 @@ def run_stage(budget, policy, place, work, meter, category, interval=1.0, planne
     record["place"] = place.describe()
     if "traceback" in result:
         record["traceback"] = result["traceback"]
-    record["verdict"] = judge(record, policy, category, record["escapes"], record["residue"], place.left_running)
+    record["verdict"] = judge(record, policy, category, record["escapes"], record["residue"], place.left_running,
+                              budget.validate(record, policy))
     return record, result.get("value")
 
 
