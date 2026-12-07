@@ -1154,31 +1154,43 @@ def packaging_fixture(checks, ctx, base):
     token = ctx.env["YUKI_V4_LEASE"]
     public_id = "lease-" + sha(token.encode())[:12]
 
-    def wheel(fails=False):
+    def wheel(fails=False, leaves=None):
         def build(unit, out, place, lock, build_python=None):
             code = "import sys; sys.exit(3)" if fails else "pass"
             place.run([sys.executable, "-I", "-c", code, str(out)], unit)
-            for name in ("fixture_alpha-0.0.1-py3-none-any.whl", "fixture_alpha-0.0.1.tar.gz"):
+            names = ["fixture_alpha-0.0.1-py3-none-any.whl", "fixture_alpha-0.0.1.tar.gz"] + ([leaves] if leaves else [])
+            for name in names:
+                (Path(out) / name).parent.mkdir(parents=True, exist_ok=True)
                 (Path(out) / name).write_bytes(b"stand-in")
             return {"wheel": Path(out) / "fixture_alpha-0.0.1-py3-none-any.whl",
                     "sdist": Path(out) / "fixture_alpha-0.0.1.tar.gz"}
         return build
 
-    def build(label, stand_in):
+    def build(label, stand_in, keeps=False):
         top = base / "runs" / token / label
         repo = fixture_repo(top / "repo")
         (repo / "plugins/alpha/uv.lock").write_text("version = 1\n", encoding="utf-8")
         out = top / "out"
-        with mock.patch.object(lr, "python_wheel", stand_in):
+        places, formal = [], lr.formal_place
+
+        def held(*args, **kwargs):
+            places.append(formal(*args, **kwargs))
+            return places[-1]
+        with mock.patch.object(lr, "python_wheel", stand_in), mock.patch.object(lr, "formal_place", held), \
+                mock.patch.object(lr.shutil, "rmtree", (lambda *a, **k: None) if keeps else lr.shutil.rmtree):
             state, why = refusal(lr, lambda: package.build(repo, "alpha", out))
+        for place in places:  # what the build could not remove, removed here
+            shutil.rmtree(place.work, ignore_errors=True)
         written = {name: (out / name).read_text(encoding="utf-8") for name in
                    ("package-manifest.json", "build-failure.json") if (out / name).is_file()}
         return {"outcome": state if state == "accepted" else [state, str(why)[:600]],
                 "written": {name: {"token": token in text, "public_id": public_id in text}
                             for name, text in written.items()}}
     found = {}
-    for label, stand_in in (("built", wheel()), ("failed", wheel(fails=True))):
-        found[label], error = attempt(lambda: build(label, stand_in))
+    for label, stand_in, keeps in (("built", wheel(), False), ("failed", wheel(fails=True), False),
+                                   ("node_modules beside the wheel", wheel(leaves="node_modules/extra.js"), False),
+                                   ("a place that cannot be removed", wheel(), True)):
+        found[label], error = attempt(lambda: build(label.replace(" ", "-"), stand_in, keeps))
         found[label] = found[label] or error
     built, failed = found["built"], found["failed"]
     checks.check("ci/package.py's success manifest and its build failure, for a unit and an output folder under "
@@ -1189,6 +1201,17 @@ def packaging_fixture(checks, ctx, base):
                  isinstance(failed, dict) and failed["outcome"][0] == "refused" and
                  failed["written"].get("build-failure.json") == {"token": False, "public_id": True},
                  "escape", detail=found)
+    left = found["node_modules beside the wheel"]
+    checks.check("ci/package.py scans its whole final package root, as the case's packaging does, before it writes a "
+                 "manifest: node_modules beside the wheel and the sdist is refused, naming it, and no manifest is "
+                 "written", isinstance(left, dict) and left["outcome"][0] == "refused" and
+                 "node_modules" in left["outcome"][1] and "package-manifest.json" not in left["written"], "leftover",
+                 detail=found)
+    kept = found["a place that cannot be removed"]
+    checks.check("ci/package.py writes no success manifest for a build whose place cannot be removed: the removal "
+                 "is confirmed first, and its failure is the build's error",
+                 isinstance(kept, dict) and kept["outcome"][0] == "refused" and "removed" in kept["outcome"][1] and
+                 "package-manifest.json" not in kept["written"], "leftover", detail=found)
 
     def unslotted(label, lease):
         # ci/package.py run by hand: no lease, or a token shaped as one that holds no slot. Every build command is
