@@ -457,8 +457,7 @@ class Place:
         """One more K16 observation, at a moment the stage knows its output is largest (npm's node_modules, a whole
         environment), since a stage of seconds can fall between the sampler's observations."""
         if self.meter is not None:
-            self.meter()
-            self.meter.rows[-1]["mark"] = label
+            self.meter(mark=label)
 
     def end_groups(self):
         """Every process group the stage started and has not seen empty, ended and waited out, grandchildren with
@@ -593,7 +592,10 @@ class Meter:
     def watch(self, categories):
         self.categories = categories
 
-    def __call__(self):
+    def __call__(self, mark=None):
+        """The host's total now, recorded as one row with the categories walked at the same moment and with mark,
+        the stage's name for this moment when the stage asked for it: written together, so no other observation can
+        come between the row and its mark."""
         try:
             total = self.budget.observe_host(self.cfg)
         except OSError as error:
@@ -607,6 +609,8 @@ class Meter:
             apart[str(path)] = max(found["logical"], found["allocated"])
         total += sum(apart.values())
         row = {"host": total, "outside_measured_roots": apart, "categories": {}}
+        if mark:
+            row["mark"] = mark
         for name, paths in self.categories.items():
             existing = [p for p in (paths() if callable(paths) else paths) if os.path.lexists(p)]
             found = self.budget.walk(existing)
@@ -618,8 +622,8 @@ class Meter:
 
 
 def judge(record, policy, category, escapes=(), residue=(), left_running=(), invalid=()):
-    """The stage's one verdict, from every observation of the host, budget.stage's and the stage's own marks alike:
-    it fails on any of them over H, a missing measurement, a record that is not evidence of its status, a failed
+    """The stage's one verdict, from every observation of the host, budget.stage's and every row the stage's meter
+    recorded, marked or not: it fails on any of them over H, a missing measurement, a record that is not evidence of its status, a failed
     step, an escape, a residue or a process left running; a category over its soft guidance is a warning and never
     a failure."""
     soft = {}
@@ -634,7 +638,8 @@ def judge(record, policy, category, escapes=(), residue=(), left_running=(), inv
     if peak is not None and peak > policy["warning_bytes"]:
         warnings.append(f"the host peaked at {peak} bytes, over W {policy['warning_bytes']}")
     h = policy["hard_limit_bytes"]
-    observed = [o.get("bytes") for o in record.get("observations", [])] + [m["host"] for m in record.get("marks", [])]
+    observed = [o.get("bytes") for o in record.get("observations", [])] + \
+        [row.get("host") for row in record.get("categories", [])]
     over = [f"an observation of the host is over H: {v} > {h}" for v in observed if isinstance(v, int) and v > h]
     unmeasured = [] if peak is not None and observed else ["the host was not observed"]
     problems = [*record["problems"], *over, *unmeasured, *(f"the record is not evidence: {p}" for p in invalid),
@@ -688,9 +693,10 @@ def run_stage(budget, policy, place, work, meter, category, interval=1.0, planne
     if planned is not None:
         record["precheck"] = checked
     record["categories"] = meter.rows[start:]
-    # budget.stage's peak_observed counts its own observations; the marks are observations of the same stage.
+    # budget.stage's peak_observed counts its own observations; every row the meter recorded while the stage ran,
+    # the stage's own marked ones included, is an observation of the same stage.
     record["marks"] = [{"mark": row["mark"], "host": row["host"]} for row in record["categories"] if "mark" in row]
-    totals = [record["peak_observed"], *(m["host"] for m in record["marks"])]
+    totals = [record["peak_observed"], *(row["host"] for row in record["categories"])]
     record["peak_with_marks"] = max(totals) if None not in totals else None
     record["escapes"], record["residue"] = place.escapes(), place.residue()
     record["place"] = place.describe()
