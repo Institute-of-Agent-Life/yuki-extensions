@@ -12,6 +12,8 @@ Every check runs, and the run fails at the end with each check that failed, so a
 failing condition rather than the first."""
 
 import contextlib
+import copy
+import errno
 import hashlib
 import io
 import json
@@ -23,6 +25,7 @@ import tarfile
 import tempfile
 import tomllib
 from pathlib import Path
+from unittest import mock
 
 CARD = "EXT-072"
 # The six retained units, by path, with their package names.
@@ -128,6 +131,58 @@ GATEWAYS = {
                              "grants": ["gateway.inbound", "gateway.media", "gateway.send", "gateway.recall",
                                         "media.open", "forget.owner"]},
 }
+# The card names three published gateway packages; this repository has published two.
+GATEWAYS_NAMED = 3
+THIRD_GATEWAY = {"package": "the third published gateway package the card names",
+                 "status": "pending",
+                 "reason": "no other Release this repository published states a gateway grant in its plugin.toml, "
+                           "so which package the card means, and where it is published, is not confirmed here"}
+# The member tests that hold each gateway's scope (the bot or app a route belongs to) and its native
+# message ID, by the name cargo test prints.
+GATEWAY_TESTS = {
+    "plugin/telegram/v0.1.0": {
+        "scope": ["social::tests::recall_keeps_the_original_bot_and_native_message"],
+        "native ID": ["social::tests::recall_keeps_the_original_bot_and_native_message",
+                      "social::tests::binds_the_original_reply_only_to_the_first_part"]},
+    "plugin/feishu/v0.1.0": {
+        "scope": ["segments::tests::quote_precedes_topic_and_recipient_type_comes_from_scope"],
+        "native ID": ["ingress::tests::thread_routes_preserve_the_original_root_message",
+                      "mentions::tests::native_id_and_label_are_escaped_only_in_original_ranges"]},
+}
+# The immutable locks every registry crate of the workspace must come from, by source, name, version and
+# checksum, each with its SHA-256 as this card found it at 80c5a9e: the signed Release locks, the five
+# plugins' own locks, contracts.lock, and tools/yuki-setup's lock as it was before this card, never as it
+# edits it. That one is read from git at 80c5a9e, or where a snapshot carries no git, from the copy in
+# tests/fixtures/EXT-072, which holds the same bytes.
+SETUP_BASE = "tools/yuki-setup/Cargo.lock@80c5a9e"
+SETUP_COPY = "tests/fixtures/EXT-072/yuki-setup-80c5a9e.Cargo.lock"
+BASELINE_LOCKS = {
+    "releases/feishu/0.1.0/Cargo.lock": "ab79d69eb71d92f7494289450353828ba1d01daf3fc9fb11391a680aee8168ff",
+    "releases/memory-maintenance/0.1.0/Cargo.lock": "974b6b8076ca57efd55a54bc12b17ac9138db30750ece8b0b4f5edd363ceca28",
+    "releases/participation/0.1.0/Cargo.lock": "ff69d2120eaedad67700d6d6b336c183fb4d31de65dbb92e0bbd18f57241dd3b",
+    "releases/participation/0.2.0/Cargo.lock": "b13c0a22697fa2ba3c4d6b34cbf12e1b90f530553e2190aaa3b0c763c39b49b5",
+    "releases/telegram/0.1.0/Cargo.lock": "ce3e844dbdc18ebbafb6c8e3ed55b9f8bd3359e2028335cf489c189bf68b0a00",
+    "releases/web-fetch/0.1.0/Cargo.lock": "021fb3daa1e66799df2d070d5db966e61b084c9f2b28e32f9a86c1911d3eeb9c",
+    "plugins/telegram/Cargo.lock": "feaa3157b6ba45ff04fef392f32c7295d73152a79c1ace443d7b48f34c829ef4",
+    "plugins/feishu/Cargo.lock": "a9e98761db0c5bd5aa940572e5ac83d985c411e78a8d730a998f97076fab301e",
+    "plugins/web-fetch/Cargo.lock": "50449b151af0f64775417f4652ae182d449978daaa70c96256fdb79767814f0b",
+    "plugins/participation/Cargo.lock": "e3ba16bd1473f73e592ec854e2ca1dcebe966f4fa543217a66bb82cfe3972df1",
+    "plugins/memory-maintenance/Cargo.lock": "0b4c63246725f06eba68d0b1a589dd4af9ca3fbf19b84b4e356ffb20367e95cd",
+    "contracts.lock": "201aaf9791cb3f051fe9732748984f267c6a3a0baa20426f23c298391ae1241a",
+    SETUP_BASE: "710f9170e90e0174c5f6d0811435ce471f09b332842adadb959077ecba7b1f5e",
+}
+# Each published Release's inputs as its manifest (catalog/verified.json, or the Release's
+# qualification.json) declares them, path and SHA-256, as the SHA-256 of that map at 80c5a9e.
+DECLARED = {
+    "plugin/feishu/v0.1.0": "3924e6f631c4f82b96a244fe0b3d9c4e7daa6054d030e7c3243510ee6ca42a13",
+    "plugin/memory-maintenance/v0.1.0": "3c0c8b8e93a51477fc40e1f30860bd93e1f20956b2ac00f08498c4c8b72bf1c9",
+    "plugin/participation/v0.1.0": "4f977577f512ae1b3cdc06bc8c36fc7b97e006d5b26e88a03064659ae3479238",
+    "plugin/participation/v0.2.0": "bc8dc87fde92d50353980c103d1ccb4ce71cd0988249278ae73c3d765d32a291",
+    "plugin/telegram/v0.1.0": "ffaef5665946604ea36168bb38a7a96c7f70982d84077c59b09f3aee40651d41",
+    "plugin/web-fetch/v0.1.0": "99a447079aae5e27356f0c230f4e5c5d744137d2d63fb783c94d38cd04d7ec7b",
+}
+# Set in the runs slot_fixture starts, so they start no run of their own.
+NESTED = "YUKI_EXT072_NESTED"
 
 
 class Checks:
@@ -219,13 +274,31 @@ def private_targets(root, members):
 
 def private_target_fixture(checks, base):
     tree = base / "private-target"
-    planted = ["plugins/telegram/target/CACHEDIR.TAG", "tools/yuki-setup/src/nested/target/.rustc_info.json"]
-    for path in [*planted, "plugins/feishu/src/targets.rs", "plugins/web-fetch/src/main.rs"]:
+    planted = ["plugins/telegram/target/CACHEDIR.TAG", "tools/yuki-setup/src/nested/target/.rustc_info.json",
+               "plugins/participation/._scratch/target/CACHEDIR.TAG"]
+    for path in [*planted, "plugins/feishu/src/targets.rs", "plugins/web-fetch/src/main.rs",
+                 "plugins/memory-maintenance/src/sealed/lib.rs"]:
         (tree / path).parent.mkdir(parents=True, exist_ok=True)
         (tree / path).write_bytes(b"fixture\n")
-    checks.equal("a target planted in a member, at its top or deep in its sources, is found; a file named "
-                 "like one is not", private_targets(tree, MEMBERS),
-                 ["plugins/telegram/target", "tools/yuki-setup/src/nested/target"], "private-target")
+    checks.equal("a target planted in a member, at its top, deep in its sources or under a ._ folder, is found; "
+                 "a file named like one is not", private_targets(tree, MEMBERS),
+                 ["plugins/participation/._scratch/target", "plugins/telegram/target",
+                  "tools/yuki-setup/src/nested/target"], "private-target")
+    # A folder the scan cannot list, as a permission error reports it on any platform and any user.
+    sealed, scandir = tree / "plugins/memory-maintenance/src/sealed", os.scandir
+
+    def refusing(path="."):
+        if Path(path) == sealed:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return scandir(path)
+    error = None
+    with mock.patch("os.scandir", refusing):
+        try:
+            private_targets(tree, MEMBERS)
+        except OSError as raised:
+            error = raised
+    checks.check("a member's folder the scan cannot read fails the scan, naming the folder", error is not None
+                 and "plugins/memory-maintenance/src/sealed" in str(error), "private-target", error)
 
 
 # ---------------------------------------------------------------- published packages
@@ -295,6 +368,16 @@ def published_fixture(checks, root, inputs):
         found = published_drift(root, inputs, records, files)
         checks.equal(f"a published {what} with one byte changed is found as drift of its Release alone", found, expected,
                      "published-sha")
+    declared = copy.deepcopy(inputs)
+    declared["plugin/feishu/v0.1.0"]["releases/feishu/0.1.0/Cargo.lock"] = "0" * 64
+    checks.equal("a published Release whose manifest declares another SHA-256 for one input is found as drift of "
+                 "its Release alone", published_drift(root, declared), {"plugin/feishu/v0.1.0": ["declared inputs"]},
+                 "published-sha")
+    with checks.judged("a published package that differs from its record", "published-sha"):
+        stated = {"plugin/web-fetch/v0.1.0": {"kept.zip": sha(b"kept"), "changed.zip": sha(b"original")}}
+        checks.equal("a published package whose bytes differ from the SHA-256 its record states is found, alone",
+                     archive_drift(stated, lambda tag, name: b"kept" if name == "kept.zip" else b"changed", {}),
+                     {"plugin/web-fetch/v0.1.0": ["changed.zip"]}, "published-sha")
 
 
 def published_section(checks, root, phase0):
@@ -322,6 +405,13 @@ def published_section(checks, root, phase0):
                          "published-sha")
     checks.equal("no published Release's record, release inputs or release profile moved: every published package "
                  "keeps its SHA-256 and the tuple it was built from", published_drift(root, inputs), {}, "published-sha")
+    with checks.judged("the published packages, downloaded", "published-sha"):
+        observed = {}
+        drift = archive_drift({tag: parity[tag]["packages"] for tag in parity}, download, observed)
+        for tag, rows in observed.items():
+            parity[tag]["downloaded"] = rows
+        checks.equal("each published package, downloaded from its Release, has the SHA-256 its record states",
+                     drift, {}, "published-sha")
     published_fixture(checks, root, inputs)
     return parity
 
@@ -482,6 +572,66 @@ def graph_section(checks, root, cargo, outside):
     return meta, packages, shared
 
 
+def slot_fixture(checks, root, work):
+    """ci/check.py EXT-072 started with no build slot, or with a token that holds none, is refused before its
+    first cargo command: each such run finds a cargo that only records that it was called."""
+    if os.environ.get(NESTED):
+        return
+    base = work / "no-slot"
+    fake, calls = base / "bin", base / "cargo-calls.txt"
+    fake.mkdir(parents=True)
+    for program in ("cargo", "rustc"):
+        (fake / program).write_text(f'#!/bin/sh\necho "{program} $*" >> "{calls}"\nexit 1\n', encoding="utf-8")
+        (fake / program).chmod(0o755)
+    outcomes = {}
+    for label, token in {"no-slot": None, "forged-slot": "0" * 32}.items():
+        env = {k: v for k, v in os.environ.items() if k != "YUKI_V4_LEASE"}
+        env.update({NESTED: "1", "PATH": str(fake) + os.pathsep + env.get("PATH", ""),
+                    **({"YUKI_V4_LEASE": token} if token else {})})
+        out = base / label
+        done = subprocess.run([sys.executable, str(root / "ci/check.py"), CARD, "--out", str(out)], cwd=root, env=env,
+                              capture_output=True, text=True, timeout=3600)
+        failure = (out / "failure.txt").read_text(encoding="utf-8").strip() if (out / "failure.txt").is_file() else ""
+        outcomes[label] = {"exit_code": done.returncode, "refusal": failure.splitlines()[-1:],
+                           "cargo_calls": calls.read_text(encoding="utf-8").splitlines() if calls.is_file() else []}
+        calls.unlink(missing_ok=True)
+    checks.check("ci/check.py EXT-072 started with no build slot, or with a token that holds none, is refused before "
+                 "its first cargo command, saying so", all(
+                     o["exit_code"] and not o["cargo_calls"] and "build slot" in "".join(o["refusal"])
+                     for o in outcomes.values()), detail=outcomes)
+
+
+def staging_fixture(checks, root, work):
+    """ci/package.py refuses a build copy that Cargo would take into the workspace around it, before it
+    builds anything: here a temporary folder inside a workspace that does not exclude it."""
+    sys.path.insert(0, str(root / "ci"))
+    from package import build
+    fixture = work / "staging"
+    unit = fixture / "plugins/demo"
+    unit.mkdir(parents=True)
+    (fixture / "catalog").mkdir()
+    (fixture / "scratch").mkdir()
+    files = {"Cargo.toml": '[workspace]\nresolver = "3"\nmembers = ["plugins/demo"]\n',
+             "plugins/demo/Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n',
+             "plugins/demo/Cargo.lock": 'version = 4\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\n',
+             "plugins/demo/rust-toolchain.toml": '[toolchain]\nchannel = "1.96.0"\nprofile = "minimal"\n',
+             "plugins/demo/LICENSE": "Test-only fixture.\n",
+             "catalog/demo.json": json.dumps({"unit_id": "demo", "kind": "plugin", "path": "plugins/demo",
+                                              "ecosystem": "rust", "version": "0.1.0", "tag_prefix": "demo/v",
+                                              "license": "MIT", "notices": ["LICENSE"],
+                                              "source": {"kind": "test-only-original"}})}
+    for path, text in files.items():
+        (fixture / path).write_text(text, encoding="utf-8")
+    error = None
+    with mock.patch.object(tempfile, "tempdir", str(fixture / "scratch")):
+        try:
+            build(fixture, "demo", work / "staging-out")
+        except Exception as raised:
+            error = raised
+    checks.check("ci/package.py refuses a build copy Cargo would take into the workspace around it, before any build",
+                 isinstance(error, ValueError) and "own workspace" in str(error), detail=f"{type(error).__name__}: {error}")
+
+
 def alone_section(checks, root, cargo):
     """Each member, checked and copied out of the workspace as ci/package.py stages it, still resolves from
     its own manifest and lock: the workspace builds the unit, and its release unit still builds alone."""
@@ -505,6 +655,23 @@ def alone_section(checks, root, cargo):
                 failed[member] = done.stderr[-600:] or "its copy resolved inside another workspace"
     checks.equal("each member, checked and copied alone out of the workspace as ci/package.py builds it, still "
                  "resolves from its own manifest and lock", failed, {})
+
+
+def provenance_fixture(checks, root):
+    """The root lock is judged against the pinned baselines alone, by source, name, version and checksum: a
+    crate that differs from every baseline in any one of them is found."""
+    baseline = registry_baseline(root)
+    checks.equal("the root lock's crates are judged against immutable baselines alone: the signed Release locks, "
+                 "the five plugins' own locks and contracts.lock at their pinned SHA-256, and tools/yuki-setup's "
+                 "lock as it was at 80c5a9e, never as this card edits it",
+                 sorted(baseline["locks"]), sorted(BASELINE_LOCKS), "members")
+    lock = toml(root / "Cargo.lock")
+    first = next(p for p in lock["package"] if p.get("source"))
+    for field, value in {"source": "registry+https://example.invalid/index", "checksum": "0" * 64,
+                         "version": "999.0.0"}.items():
+        changed = {"package": [dict(p, **{field: value}) if p is first else p for p in lock["package"]]}
+        checks.equal(f"a root lock crate whose {field} no baseline holds is found", unseen_crates(changed, baseline),
+                     [f"{first['name']} {value if field == 'version' else first['version']}"], "members")
 
 
 def lock_section(checks, root):
@@ -556,6 +723,34 @@ def build_section(checks, root, cargo, packages):
         t["exit_code"] == 0 and not t["failed"] and t["results"] for t in tests.values()), "members",
         {m: (t["exit_code"], t["failed"]) for m, t in tests.items()})
     return artifacts, programs, tests, units
+
+
+def gateway_fixture(checks, root):
+    """A member's identity check goes red on a packaged manifest that names another program, and its test
+    check on a run without the named tests, however their names look."""
+    tag = "plugin/telegram/v0.1.0"
+
+    def renamed(path):
+        data = (root / path).read_bytes()
+        return data.replace(b'program = "yuki-telegram"', b'program = "yuki-telegram-renamed"') \
+            if path == "plugins/telegram/plugin.toml" else data
+    checks.equal("a gateway member whose packaged manifest names another program than its published one is found",
+                 sorted(gateway_identity(root, tag, {"yuki-telegram": {"yuki-telegram"}}, renamed)), ["program"],
+                 "gateway-identity")
+    run = {"passed": ["social::tests::scope_chat_and_native_words_alone"], "failed": []}
+    checks.equal("a gateway member whose run lacks its named scope and native-ID tests is found, though other "
+                 "tests share their words", named_tests(run, GATEWAY_TESTS[tag]),
+                 {"missing": sorted({n for names in GATEWAY_TESTS[tag].values() for n in names}), "failed": []},
+                 "gateway-identity")
+
+
+def tests_fixture(checks):
+    """A member whose Rust tests ran none is listed apart, never counted as one whose tests pass."""
+    none = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    runs = {m: {"exit_code": 0, "passed": [], "failed": [], "results": [none]} for m in MEMBERS}
+    summary = member_tests(runs)
+    checks.equal("members whose Rust tests ran none are listed apart, and none counts as a member that ran tests",
+                 (summary["ran"], summary["ran_none"]), ({}, list(MEMBERS)), "members")
 
 
 def gateway_member_section(checks, root, programs, tests):
@@ -648,10 +843,25 @@ def run(root, output):
     graph = {"card": CARD, "status": "not measured: the workspace graph could not be read"}
     try:
         private_target_fixture(checks, work)
+        slot_fixture(checks, root, work)
+        with checks.judged("a build copy inside another workspace"):
+            staging_fixture(checks, root, work)
+        with checks.judged("the root lock's provenance", "members"):
+            provenance_fixture(checks, root)
+        with checks.judged("the gateway members' checks", "gateway-identity"):
+            gateway_fixture(checks, root)
+        with checks.judged("the members' test summary", "members"):
+            tests_fixture(checks)
         with checks.judged("the published packages' pins", "published-sha"):
             parity["releases"] = published_section(checks, root, phase0)
         with checks.judged("the published gateway packages' identity", "gateway-identity"):
             parity["gateways"] = gateway_release_section(checks, root)
+        with checks.judged("the gateway receipt", "gateway-identity"):
+            gateways = parity["gateways"]
+            checks.equal("the gateway receipt lists the two published gateway packages found and, as pending with its "
+                         "reason, the third the card names", (len(gateways["found"]), gateways["named"],
+                                                             gateways["pending"]),
+                         (2, GATEWAYS_NAMED, [THIRD_GATEWAY]), "gateway-identity")
         found = private_targets(root, MEMBERS)
         checks.equal("no member holds a private target directory, at any depth", found, [], "private-target")
         own_views(checks, root, cargo)
