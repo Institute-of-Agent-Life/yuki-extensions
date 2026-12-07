@@ -767,18 +767,19 @@ def recording_toolchain(base):
     return fake, calls
 
 
-def nested_run(root, work, label, *patches):
+def nested_run(root, work, label, slot, *patches):
     """run() from its entry, as ci/check.py starts it, with patches applied, into work/label: inside this run's
-    build slot, starting no run of its own, and downloading no published package, so its package check fails.
-    Returns its assertions and its members receipt."""
+    build slot, which it inherits as this run verified it (the core tools load once a process), starting no run
+    of its own, and downloading no published package, so its package check fails. Returns its assertions and
+    its members receipt."""
     out = work / label
     out.mkdir()
 
     def no_package(tag, name):
         raise RuntimeError("a nested run downloads no published package")
     with contextlib.ExitStack() as stack:
-        for patch in [mock.patch.dict(os.environ, {NESTED: "1"}), mock.patch.dict(globals(), {"download": no_package}),
-                      *patches]:
+        for patch in [mock.patch.dict(os.environ, {NESTED: "1"}),
+                      mock.patch.dict(globals(), {"download": no_package, "held_slot": lambda _: slot}), *patches]:
             stack.enter_context(patch)
         with contextlib.suppress(AssertionError):
             run(root, out)
@@ -914,7 +915,7 @@ def provenance_fixture(checks, root):
                      [f"{first['name']} {value if field == 'version' else first['version']}"], "members")
 
 
-def gate_fixture(checks, root, work):
+def gate_fixture(checks, root, work, slot):
     """ci/check.py EXT-072 with a root lock that names a crate no baseline holds starts no cargo, rustc or rustup,
     for any command, fixtures included, and downloads no crate: from run()'s entry, every such start finds only a
     recording in its place. Its receipt still names the crate, and its provenance check fails."""
@@ -929,7 +930,7 @@ def gate_fixture(checks, root, work):
         downloads.append(f"{package['name']} {package['version']}")
         raise RuntimeError("the fixture downloads no crate")
     rows, receipt = nested_run(
-        root, work, "broken-lock",
+        root, work, "broken-lock", slot,
         mock.patch.dict(globals(), {"toml": lambda path: changed if Path(path) == root / "Cargo.lock" else read(path)}),
         mock.patch.dict(os.environ, {"PATH": str(fake) + os.pathsep + os.environ.get("PATH", "")}),
         mock.patch.object(handshake_cargo, "registry_crate", no_download))
@@ -942,14 +943,15 @@ def gate_fixture(checks, root, work):
                  "members", {"started": started, "downloads": downloads, "unseen": unseen, "failed": failed})
 
 
-def out_scan_fixture(checks, root, work):
+def out_scan_fixture(checks, root, work, slot):
     """A build that writes a target directory under --out, as one does with CARGO_TARGET_DIR there, fails the
     scan of --out: from run()'s entry, with the workspace's checks standing in for a build that makes it."""
     target = work / "target-under-out" / "target"
 
     def building(*args):
         (Path(os.environ["CARGO_TARGET_DIR"]) / "ci").mkdir(parents=True)
-    rows, _ = nested_run(root, work, "target-under-out", mock.patch.dict(globals(), {"workspace_section": building}),
+    rows, _ = nested_run(root, work, "target-under-out", slot,
+                         mock.patch.dict(globals(), {"workspace_section": building}),
                          mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}))
     scan = [row for row in rows if row["name"] == OUT_SCAN]
     checks.check("a build that makes a target directory under --out, through CARGO_TARGET_DIR there, fails the scan "
@@ -1210,9 +1212,9 @@ def fixtures(checks, root, work, slot):
     if not os.environ.get(NESTED):
         slot_fixture(checks, root, work)
         with checks.judged("a root lock whose provenance fails, from the run's entry", "members"):
-            gate_fixture(checks, root, work)
+            gate_fixture(checks, root, work, slot)
         with checks.judged("a target directory under --out"):
-            out_scan_fixture(checks, root, work)
+            out_scan_fixture(checks, root, work, slot)
     with checks.judged("the core tools carried where git cannot run"):
         carried_fixture(checks, root, work, slot)
     with checks.judged("a build copy where cargo cannot take it alone"):
