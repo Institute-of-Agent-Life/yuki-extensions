@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -44,9 +45,12 @@ def stage(root: Path, unit: dict, build_path: Path, env: dict) -> None:
         vendor_sdk(crate, build_path, build_path / "Cargo.lock")
     found = subprocess.run(["cargo", "locate-project", "--workspace", "--message-format", "plain"],
                            cwd=build_path, env=env, text=True, capture_output=True)
-    if found.returncode or Path(found.stdout.strip()).resolve() != manifest.resolve():
-        raise ValueError(f"cargo does not take the build copy of {unit['unit_id']} as its own workspace: "
-                         + (found.stderr.strip() or found.stdout.strip()))
+    if found.returncode:  # cargo could not read the copy: a failure, not a verdict on its workspace
+        raise RuntimeError(f"cargo locate-project failed in the build copy of {unit['unit_id']}: "
+                           + found.stderr.strip())
+    if Path(found.stdout.strip()).resolve() != manifest.resolve():
+        raise ValueError(f"cargo takes the build copy of {unit['unit_id']} into the workspace at "
+                         f"{found.stdout.strip()}, not as its own workspace")
 
 
 def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = None) -> dict:
@@ -84,12 +88,15 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
             stage(root, unit, build_path, env)
             commands = [["rustc", "--version", "--verbose"],
                         ["cargo", "--version"],
-                        # The unit's verified lock fills a cold cache, so its tests can run offline.
+                        # The unit's verified lock fills a cold cache for the target this build makes, so its
+                        # tests run offline, also where a cache holds only that target's crates.
                         ["cargo", "fetch", "--locked"],
                         ["cargo", "test", "--locked", "--offline", "--target-dir", str(target)],
                         ["cargo", "build", "--locked", "--release", "--target-dir", str(target)]]
         transcripts = []
         for command in commands:
+            if command[:2] == ["cargo", "fetch"]:  # the host the first command, rustc -vV, named
+                command = [*command, "--target", re.search(r"^host: (\S+)$", transcripts[0]["stdout"], re.M)[1]]
             command_env = env
             if test_evidence is not None and command[:2] == ["cargo", "test"]:
                 command_env = {**env, "YUKI_UNIT_TEST_EVIDENCE": str(test_evidence)}
