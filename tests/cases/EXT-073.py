@@ -1558,6 +1558,17 @@ CLAIMS = {
         lambda r: r["cards"]["DESK-001"]["hosts"]["hjw-linux"].pop("policy_sha256"), "policy"),
     "a card whose measured commit is its PR head": (lambda r: r["cards"]["CORE-061"].__setitem__(
         "measured_commit", r["cards"]["CORE-061"]["pr_head"]), "measured"),
+    "a measured stage without its post_stage": (lambda r: first_stage(r["cards"]["DESK-001"]["hosts"]["mac"]).pop(
+        "post_stage"), "post_stage"),
+    # Astra's: the Mac's measurement copied under hjw's Linux host, its evidence and platform as they were.
+    "a host measured on another host's platform": (lambda r: r["cards"]["EXT-072"]["hosts"].__setitem__(
+        "hjw-linux", copy.deepcopy(r["cards"]["EXT-072"]["hosts"]["mac"])), "platform"),
+    "a category its card does not own": (lambda r: (r["cards"]["EXT-072"]["owns"].append("core_target"),
+                                                    r["cards"]["EXT-072"]["hosts"]["mac"]["categories"].__setitem__(
+        "core_target", r["cards"]["EXT-072"]["hosts"]["mac"]["categories"]["ext_target"])), "owner"),
+    "a category on a host both measured and pending": (lambda r: r["cards"]["DESK-001"]["pending"].append(
+        {"what": "desktop_build on mac", "owner": "DESK-001", "status": "pending", "why": "a fixture's claim"}),
+        "both"),
 }
 
 
