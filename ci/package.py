@@ -77,22 +77,22 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
     transcripts = []
     with ExitStack() as stack:
         if unit["ecosystem"] == "python":
-            # The language runner's path: its locked build environment, with the interpreter named on every uv
-            # command, so no .python-version above the unit chooses another, and without the shell's Python setup.
-            lock = language_runner.load_lock()
-            env = {k: v for k, v in env.items() if k not in lock["stripped_env"]}
-
-            def run(argv, cwd):
-                command = [str(a) for a in argv]
-                result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True)
-                transcripts.append({"command": command, "exit_code": result.returncode,
-                                    "stdout": result.stdout, "stderr": result.stderr})
-                if result.returncode:
-                    (output / "build-failure.json").write_text(json.dumps(transcripts, indent=2), encoding="utf-8")
-                    raise RuntimeError(f"build failed: {command}; see {output / 'build-failure.json'}")
-                return transcripts[-1]
-            work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="yuki-python-build-")))
-            language_runner.python_wheel(path, output, work, run, lock)
+            # The language runner's path, in a place under the precheck every EXT-073 stage passes: this process's
+            # environment refused when a cache, temporary folder or venv leaves the controlled roots, a HOME and XDG
+            # roots of the build's own, the toolchain the lock pins, its locked build environment, and the
+            # interpreter named on every uv command, so no .python-version above the unit chooses another.
+            place = language_runner.formal_place(f"package-{ident}", root=root, scope=(unit["path"],))
+            try:
+                language_runner.python_wheel(path, output, place, place.lock)
+            except language_runner.CommandFailed:
+                (output / "build-failure.json").write_text(json.dumps(place.commands, indent=2), encoding="utf-8")
+                raise
+            finally:
+                transcripts.extend(place.commands)
+                place.reclaim()
+            if place.escapes():
+                raise language_runner.Refused(f"the build of {ident} wrote where it must not: "
+                                              + "; ".join(place.escapes()))
             commands = []
         else:
             target = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="yuki-rust-build-")))

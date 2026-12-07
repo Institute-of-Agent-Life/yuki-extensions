@@ -95,7 +95,7 @@ def shown(outcomes):
 def locks_section(checks, ctx):
     lr, root = ctx.lr, ctx.root
     lock = ctx.lock = lr.load_lock()
-    found = ctx.toolchains = lr.toolchains(lock, ctx.env)
+    found = ctx.toolchains = lr.toolchains(lock, ctx.env, cfg=ctx.cfg)
     checks.check("the toolchains this run finds are the versions the language lock pins: CPython 3.12, uv, and "
                  "Node with its npm", all(t["version"] == t["locked"] for t in found.values()) and
                  set(found) == {"python", "uv", "node", "npm"},
@@ -145,8 +145,8 @@ def python_stage(ctx):
     def work(place):
         build = lr.build_env(place.work / "build-env", place.run, ctx.lock)
         held = installed(place, build)
-        wheels = {unit: lr.python_wheel(root / unit, place.work / "dist" / unit, place.work, place.run, ctx.lock,
-                                        build_python=build) for unit in (CONNECTOR, TEMPLATE)}
+        wheels = {unit: lr.python_wheel(root / unit, place.work / "dist" / unit, place, ctx.lock, build_python=build)
+                  for unit in (CONNECTOR, TEMPLATE)}
         worker = lr.worker(root / TEMPLATE, wheels[TEMPLATE]["wheel"], place.work / "run-env", place.run, ctx.lock)
         place.observe("wheels built, worker installed")
         wire = lr.verify_stdio(worker, place.env, place.work)
@@ -193,15 +193,9 @@ def static_stage(ctx):
 
 
 def keep(ctx, package_root, name, items):
-    """items, by the name each keeps, copied into package_root/name: the run's final packages."""
-    target = Path(package_root) / name
-    target.mkdir(parents=True, exist_ok=True)
-    for kept, source in items.items():
-        if Path(source).is_dir():
-            shutil.copytree(source, target / kept)
-        else:
-            shutil.copy2(source, target / kept)
-    return target
+    """items, by the name each keeps, copied into package_root/name, the run's final packages, by the runner's
+    packaging step, which scans the whole package root once they are there."""
+    return ctx.lr.package(package_root, name, items)
 
 
 def installed(place, python):
@@ -336,7 +330,7 @@ def variant(ctx, place, build, base, name, edit, binding=None):
     unit = template_copy(ctx, base, name, edit)
 
     def path():
-        wheel = lr.python_wheel(unit, unit.parent / "dist", unit.parent, place.run, ctx.lock, build_python=build)
+        wheel = lr.python_wheel(unit, unit.parent / "dist", place, ctx.lock, build_python=build)
         worker = lr.worker(unit, wheel["wheel"], unit.parent / "run-env", place.run, ctx.lock)
         return lr.verify_stdio(worker, place.env, unit.parent, binding=binding)
     return refusal(lr, path)
@@ -704,8 +698,8 @@ def escape_fixtures(checks, ctx, base):
     checks.check("a stage's children get a HOME, XDG roots and npm and pip configuration of the stage's own, under its "
                  "place in the controlled TMPDIR", bool(given) and set(given) == set(json.loads(SEEN_KEYS)) and
                  all(given.values()), "download", detail=got or error)
-    checks.check("a Playwright, Electron, electron-builder or legacy electron-download download into the place the tool "
-                 "itself computes from HOME is found, by the path it wrote, inside the stage's accounted place",
+    checks.check("a Playwright, Electron, electron-builder or legacy electron-download download into the place the "
+                 "tool itself computes from HOME is found, by the path it wrote, inside the stage's accounted place",
                  all(got.get(k, {}).get("inside the place") and any(got[k]["landed"] in e for e in got[k]["escapes"])
                      for k in TOOLS_LANDING), "download", detail=got or error)
     checks.check("another program writing in the user's own home while a stage runs is not the stage's escape",
@@ -1045,11 +1039,12 @@ class Stop(Exception):
 
 
 def recorder(real, seen):
-    """subprocess as a module sees it, with every command but a version probe and the process listing recorded,
-    with its environment, and stopped before it runs: nothing of a fixture's that should be refused ever runs."""
+    """subprocess as a module sees it, with every build command, uv's, npm's, Node's or Cargo's, recorded with its
+    environment and stopped before it runs; the reads the path makes for itself, version probes among them, run.
+    Nothing of a fixture's that should be refused ever builds."""
     def probe(argv):
         argv = [str(a) for a in (argv if isinstance(argv, (list, tuple)) else [argv])]
-        return argv[-1:] == ["--version"] or argv[:1] == ["ps"]
+        return Path(argv[0]).name not in ("uv", "npm", "node", "cargo") or argv[-1:] == ["--version"]
 
     def stopped(argv, **kwargs):
         env = kwargs.get("env") or os.environ

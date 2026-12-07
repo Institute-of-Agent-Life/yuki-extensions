@@ -10,8 +10,8 @@ copy, node_modules with it, is removed before the stage ends.
 Each stage works in a Place: a new folder under the controlled TMPDIR, an environment checked against yuki-core's
 K16 policy, a HOME and XDG roots of the stage's own in that folder, audited after the stage, and the units it builds
 checked for anything it left in them. run_stage() runs a stage between yuki-core's K16 observations. yuki-core's budget
-module, where a function needs it, arrives as an argument; ci/package.py builds Python units through
-python_wheel() and needs none of it.
+module, where a function needs it, arrives as an argument. ci/package.py builds Python units through python_wheel()
+in a formal_place(): the same environment and toolchain precheck, with yuki-core's K16 tools loaded for it.
 """
 
 import asyncio
@@ -102,9 +102,47 @@ def interpreter(lock):
     return _FOUND[(implementation, want)]
 
 
-def toolchains(lock, env, need=("python", "uv", "node", "npm")):
+def platform_key():
+    """This platform as the language lock names it: macos-arm64, linux-x86_64, linux-arm64."""
+    system = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
+    machine = platform.machine().lower()
+    machine = {"amd64": "x86_64", "aarch64": "arm64"}.get(machine, machine)
+    return f"{system}-{machine}"
+
+
+def registered_toolchains(cfg):
+    """The toolchain folders yuki-core's roots put first on this platform's PATH: where the operator installs them."""
+    if not cfg:
+        return []
+    return [Path(p) for p in cfg["platforms"].get(cfg["platform"], {}).get("path_prepend", [])]
+
+
+def approve(found, lock, cfg):
+    """Marks Node approved when the file it resolves to lies in a toolchain folder this host's roots register, or has
+    a SHA-256 the language lock approves for this platform, and npm approved when it is the npm-cli.js beside that
+    Node, with the lock's digest where the lock names one. A version string approves nothing."""
+    approvals = lock["node"].get("approved", {}).get(platform_key(), {})
+    node, npm = found.get("node"), found.get("npm")
+    if node is not None:
+        folders = [str(f) for f in registered_toolchains(cfg) if node["real"] and within(node["real"], f)]
+        digest = node["sha256"] is not None and node["sha256"] == approvals.get("node_sha256")
+        node.update(approved=bool(folders or digest), approved_by=(
+            f"the registered toolchain folder {folders[0]}" if folders else
+            f"the SHA-256 the language lock approves for {platform_key()}" if digest else None))
+    if npm is not None:
+        beside = None
+        if node is not None and node.get("approved"):
+            beside = str(Path(node["real"]).parent.parent / "lib/node_modules/npm/bin/npm-cli.js")
+        digest = approvals.get("npm_sha256")
+        npm.update(approved=bool(beside and npm["real"] == beside and (digest is None or npm["sha256"] == digest)),
+                   approved_by=f"the npm-cli.js beside the approved node, {beside}" if beside else None)
+    return found
+
+
+def toolchains(lock, env, need=("python", "uv", "node", "npm"), cfg=None):
     """Each tool the path uses, as found on env's PATH: its path, the file it resolves to and that file's SHA-256, its
-    version and the version the lock pins."""
+    version and the version the lock pins, and for Node and npm whether the lock or this host's roots, cfg, approve
+    the very file."""
     locked = {"python": lock["python"]["version"], "uv": lock["python"]["uv"], "node": lock["node"]["version"],
               "npm": lock["node"]["npm"]}
     found = {}
@@ -131,7 +169,7 @@ def toolchains(lock, env, need=("python", "uv", "node", "npm")):
             real = Path(path).resolve()
             entry.update(path=str(path), real=str(real), sha256=sha256(real))
         found[name] = entry
-    return found
+    return approve(found, lock, cfg)
 
 
 def require(found):
@@ -139,6 +177,11 @@ def require(found):
     if wrong:
         raise Refused("toolchains other than the lock pins: " + ", ".join(
             f"{name} {have or 'missing'} (pinned {want})" for name, (have, want) in wrong.items()))
+    unapproved = [f"{name} at {t['real']} (SHA-256 {t['sha256']})" for name, t in found.items()
+                  if "approved" in t and not t["approved"]]
+    if unapproved:
+        raise Refused("toolchains neither this host's registered toolchain nor approved by the language lock: "
+                      + ", ".join(unapproved) + "; a version string approves nothing")
     return found
 
 
@@ -277,7 +320,7 @@ class Place:
                 problems.append(f"{variable} resolves outside the controlled environment: {Path(value).resolve()}")
         if problems:
             raise Refused(f"the {name} stage's environment leaves the controlled roots: " + "; ".join(problems))
-        self.budget, self.name, self.lock = budget, name, lock
+        self.budget, self.cfg, self.name, self.lock = budget, cfg, name, lock
         self.root, self.scope = Path(root), tuple(scope)
         self.work = Path(tempfile.mkdtemp(prefix=f"yuki-{name}-", dir=env["TMPDIR"])).resolve()
         self.env = {k: v for k, v in env.items() if k not in lock["stripped_env"]}
@@ -327,6 +370,10 @@ class Place:
         if (check and process.returncode) or not empty:
             raise CommandFailed(record if empty else dict(record, stderr=record["stderr"] + "\nleft its group running"))
         return dict(record, stdout=stdout, stderr=stderr)
+
+    def require(self, need):
+        """The tools need names, as this place's PATH finds them, refused unless the lock pins and approves them."""
+        return require(toolchains(self.lock, self.env, need, self.cfg))
 
     def observe(self, label):
         """One more K16 observation, at a moment the stage knows its output is largest (npm's node_modules, a whole
@@ -388,6 +435,17 @@ class Place:
 
 
 # ---------------------------------------------------------------- K16
+
+
+def formal_place(name, root=ROOT, scope=(), env=None):
+    """A Place for a build outside a case, as ci/package.py makes: yuki-core's K16 tools for this process, this
+    host's roots and policy, and this process's environment, under the precheck every stage passes."""
+    from case_kit import core
+    tools = core()
+    budget = tools.budget
+    cfg = budget.host(budget.load_roots(), None, tools.workspace)
+    return Place(budget, cfg, budget.load_policy(), load_lock(), name, dict(os.environ if env is None else env),
+                 root=root, scope=scope)
 
 
 def measuring_roots(budget, cfg):
@@ -563,8 +621,13 @@ def build_closure(lock, root=ROOT):
     return {name: {"version": p["version"], "sha256": p["sha256"]} for name, p in packages.items() if name != "uv"}
 
 
+def normalised(name):
+    return name.lower().replace("_", "-").replace(".", "-")
+
+
 def build_env(directory, run, lock):
-    """A build environment holding the hatchling closure alone, installed by hash; its interpreter."""
+    """A build environment holding the hatchling closure alone, installed by hash; its interpreter. Refused when what
+    uv lists installed there is not that closure, by name and version: a package more or less is not the lock's."""
     directory = Path(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     requirements = directory.parent / f"{directory.name}.requirements.txt"
@@ -573,17 +636,37 @@ def build_env(directory, run, lock):
     run(["uv", "venv", "--python", interpreter(lock), str(directory)], directory.parent)
     run(["uv", "pip", "install", "--python", env_python(directory), "--require-hashes", "-r", requirements],
         directory.parent)
+    listed = run(["uv", "pip", "list", "--python", env_python(directory), "--format", "json"], directory.parent)
+    held = {normalised(p["name"]): p["version"] for p in json.loads(listed["stdout"])}
+    want = {normalised(name): p["version"] for name, p in build_closure(lock).items()}
+    if held != want:
+        raise Refused("the build environment is not the closure the lock pins: " + ", ".join(
+            f"{name} {held.get(name, 'absent')} (pinned {want.get(name, 'nothing')})"
+            for name in sorted(set(held) | set(want)) if held.get(name) != want.get(name)))
     return env_python(directory)
 
 
-def python_wheel(unit, out, work, run, lock, build_python=None):
-    """The unit's wheel and sdist in out: its lock checked offline, then built from its own sources in the locked
-    build environment, which is made in work when none is given."""
+def names_sdk(unit, lock):
+    """Whether the unit depends on the plugin SDK, whose wheel must then be the release's."""
+    project = tomllib.loads((Path(unit) / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
+    wanted = normalised(lock["sdk"]["python"]["package"])
+    return any(normalised(re.split(r"[\s<>=!~;\[@(]", d, maxsplit=1)[0]) == wanted
+               for d in project.get("dependencies", []))
+
+
+def python_wheel(unit, out, place, lock, build_python=None):
+    """The unit's wheel and sdist in out, in place: the toolchain checked, the SDK wheel checked against its release
+    when the unit depends on it, the lock checked offline, then built from the unit's own sources in the locked build
+    environment, which is made in the place when none is given."""
     unit, out = Path(unit), Path(out)
+    place.require(("python", "uv"))
+    if names_sdk(unit, lock):
+        sdk_check(unit, lock)
     if build_python is None:
-        build_python = build_env(Path(tempfile.mkdtemp(prefix="build-env-", dir=work)), run, lock)
-    run(["uv", "lock", "--check", "--offline", "--python", interpreter(lock)], unit)
-    run(["uv", "build", "--no-sources", "--no-build-isolation", "--python", build_python, "--out-dir", out], unit)
+        build_python = build_env(Path(tempfile.mkdtemp(prefix="build-env-", dir=place.work)), place.run, lock)
+    place.run(["uv", "lock", "--check", "--offline", "--python", interpreter(lock)], unit)
+    place.run(["uv", "build", "--no-sources", "--no-build-isolation", "--python", build_python, "--out-dir", out],
+              unit)
     wheels, sdists = sorted(out.glob("*.whl")), sorted(out.glob("*.tar.gz"))
     if len(wheels) != 1 or len(sdists) != 1:
         raise Refused(f"uv build left {len(wheels)} wheels and {len(sdists)} sdists in its output, not one of each")
@@ -643,7 +726,8 @@ def install_env(unit, directory, run, lock, offline):
 def worker(unit, wheel, directory, run, lock):
     """The unit's worker installed in an environment of its own: plugin.toml's program must be a console script of
     the unit's pyproject.toml whose module the unit's own wheel holds. Its dependencies come by hash from uv.lock,
-    with no index, so the SDK can only be the vendored release wheel."""
+    with no index, so the SDK can only be the vendored release wheel, which is checked against its release before
+    anything installs: a mismatch stops the stage there."""
     unit, wheel = Path(unit), Path(wheel)
     plugin = tomllib.loads((unit / "plugin.toml").read_text(encoding="utf-8"))
     program = plugin.get("program")
@@ -658,6 +742,7 @@ def worker(unit, wheel, directory, run, lock):
     if f"{path}.py" not in names and f"{path}/__init__.py" not in names:
         raise Refused(f"the console script {program} runs {module}, which the unit's own wheel {wheel.name} does not "
                       "hold: the worker would be another package's, or none")
+    sdk_check(unit, lock)  # the release's digest, before anything is installed
     python = install_env(unit, directory, run, lock, offline=True)
     run(["uv", "pip", "install", "--python", python, "--no-deps", "--no-index", wheel], unit)
     binding = {"namespace": f"{plugin['id']}.plugin", "manifest_revision": f"{plugin['id']}-r1",
@@ -839,11 +924,27 @@ def leftovers(*tops):
     return sorted(found)
 
 
+def package(package_root, name, items):
+    """items, by the name each keeps, copied into package_root/name, the final packages; then the whole package root
+    scanned, so nothing installed or cached sits beside what is kept. Refused, naming what it found."""
+    target = Path(package_root) / name
+    target.mkdir(parents=True, exist_ok=True)
+    for kept, source in items.items():
+        if Path(source).is_dir():
+            shutil.copytree(source, target / kept)
+        else:
+            shutil.copy2(source, target / kept)
+    left = leftovers(package_root)
+    if left:
+        raise Refused(f"the final package root {package_root} holds dependencies or caches: " + ", ".join(left))
+    return target
+
+
 def static_dist(unit, out, place, lock):
     """The front end's dist in out: npm installs its lock into a copy of its sources in the place, the build writes
     dist there, the dist is stamped with the sources and the toolchain, and the copy, node_modules with it, is
     removed. Refused when the toolchain is not the lock's or anything of the install is left."""
-    tools = require(toolchains(lock, place.env, need=("node", "npm")))
+    tools = place.require(("node", "npm"))
     sources = static_sources(unit, lock)
     copy = place.work / "source"
     for relative in sources:
