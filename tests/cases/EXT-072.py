@@ -782,6 +782,15 @@ def lock_section(checks, root):
     return lock, baseline, unseen, differ
 
 
+def test_run(stdout, exit_code):
+    """What one cargo test run printed: each test passed or failed, by its full path, and its result lines."""
+    found = [re.fullmatch(r"test (.+?)(?: - should panic)? \.\.\. (ok|FAILED)", line) for line in stdout.splitlines()]
+    return {"exit_code": exit_code,
+            "passed": sorted(m[1] for m in found if m and m[2] == "ok"),
+            "failed": sorted(m[1] for m in found if m and m[2] == "FAILED"),
+            "results": [line for line in stdout.splitlines() if line.startswith("test result:")]}
+
+
 def build_section(checks, root, cargo, packages):
     """A ci build of the workspace into the shared target, and every member's own tests there."""
     built = cargo("build", "--workspace", "--profile", "ci", "--locked", "--offline", "--message-format", "json")
@@ -800,11 +809,7 @@ def build_section(checks, root, cargo, packages):
     tests = {}
     for member, name in MEMBERS.items():
         done = cargo("test", "-p", name, "--profile", "ci", "--locked", "--offline", "--no-fail-fast", check=False)
-        lines = done.stdout.splitlines()
-        tests[member] = {"exit_code": done.returncode,
-                         "passed": sorted(l[5:-6] for l in lines if l.startswith("test ") and l.endswith(" ... ok")),
-                         "failed": sorted(l[5:-10] for l in lines if l.startswith("test ") and l.endswith(" ... FAILED")),
-                         "results": [l for l in lines if l.startswith("test result:")]}
+        tests[member] = test_run(done.stdout, done.returncode)
     summary = member_tests(tests)
     checks.check("every member's own Rust tests pass in the shared target; those that ran none are listed apart",
                  summary["ok"], "members", {m: (t["exit_code"], t["failed"]) for m, t in tests.items()},
