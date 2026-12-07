@@ -36,6 +36,8 @@ import uuid
 import zipfile
 from pathlib import Path
 
+from case_kit import lease_places, public
+
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = Path(__file__).with_name("language.lock.json")
 STAMP = ".yuki-dist.json"
@@ -338,6 +340,7 @@ class Place:
             raise Refused(f"the {name} stage's environment leaves the controlled roots: " + "; ".join(problems))
         self.budget, self.cfg, self.name, self.lock = budget, cfg, name, lock
         self.root, self.scope = Path(root), tuple(scope)
+        self.lease = lease_places(env)
         self.work = Path(tempfile.mkdtemp(prefix=f"yuki-{name}-", dir=env["TMPDIR"])).resolve()
         self.env = {k: v for k, v in env.items() if k not in lock["stripped_env"] and k not in carrying}
         self.env.update(lock["stage_env"])
@@ -362,7 +365,9 @@ class Place:
 
     def run(self, argv, cwd, timeout=1800, check=True):
         """argv in its own process group, with the place's environment; the group must be empty once it exits.
-        Whatever ends the wait, a timeout, Ctrl-C or another exception, the group is ended and seen gone first."""
+        Whatever ends the wait, a timeout, Ctrl-C or another exception, the group is ended and seen gone first. The
+        record the place keeps, and a failure's, name the run's lease by its public ID, in the command, its working
+        folder and its output alike; what this returns is the command's own output."""
         command = [str(a) for a in argv]
         start = time.perf_counter()
         process = subprocess.Popen(command, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -384,9 +389,10 @@ class Place:
         record = {"command": command, "cwd": str(cwd), "exit_code": process.returncode,
                   "seconds": round(time.perf_counter() - start, 3), "group_empty": empty,
                   "stdout": stdout[-3000:], "stderr": stderr[-3000:]}
-        self.commands.append(record)
+        kept = public(record, self.lease)
+        self.commands.append(kept)
         if (check and process.returncode) or not empty:
-            raise CommandFailed(record if empty else dict(record, stderr=record["stderr"] + "\nleft its group running"))
+            raise CommandFailed(kept if empty else dict(kept, stderr=kept["stderr"] + "\nleft its group running"))
         return dict(record, stdout=stdout, stderr=stderr)
 
     def toolchains(self, need=("python", "uv", "node", "npm")):

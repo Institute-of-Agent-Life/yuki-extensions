@@ -23,11 +23,26 @@ def redact(text: str) -> str:
     return text.replace(token, "lease-" + hashlib.sha256(token.encode()).hexdigest()[:12]) if token else text
 
 
-def holding_token(out: Path) -> list[str]:
-    """The files under out whose bytes still hold the lease token."""
+def withheld(out: Path) -> list[str]:
+    """The files under out that held the lease token, in their bytes or their path, each rewritten in place with the
+    run's public ID and renamed to its redacted name: no raw file holding the token stays in what is bundled from
+    out. Their redacted paths, relative to out."""
     token = os.environ.get("YUKI_V4_LEASE")
-    return sorted(p.relative_to(out).as_posix() for p in out.rglob("*")
-                  if token and p.is_file() and token.encode() in p.read_bytes())
+    if not token:
+        return []
+    found = set()
+    for folder, dirs, files in os.walk(out, topdown=False):
+        for name in files:
+            path = Path(folder) / name
+            if not path.is_symlink() and token.encode() in (data := path.read_bytes()):
+                path.write_bytes(data.replace(token.encode(), redact(token).encode()))
+                found.add(path)
+        for name in files + dirs:
+            if token in name:
+                path = Path(folder) / name
+                path.rename(path.with_name(redact(name)))
+                found.add(path)
+    return sorted(redact(p.relative_to(out).as_posix()) for p in found)
 
 
 def main() -> int:
@@ -58,10 +73,11 @@ def main() -> int:
         status = "FAIL"
         (args.out / "failure.txt").write_text(redact(traceback.format_exc()), encoding="utf-8")
         print(redact(traceback.format_exc()), end="", file=sys.stderr)
-    if leaked := holding_token(args.out):
+    if leaked := withheld(args.out):
         status = "FAIL"
         with (args.out / "failure.txt").open("a", encoding="utf-8") as failure:
-            failure.write("the K16 lease token is in evidence files: " + ", ".join(leaked) + "\n")
+            failure.write("the K16 lease token was in evidence files, now rewritten with the run's public ID: "
+                          + ", ".join(leaked) + "\n")
     snapshot = os.environ.get("YUKI_SOURCE_SNAPSHOT_SHA256")
     git = shutil.which("git") if not snapshot else None
     commit = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, text=True, capture_output=True) if git else None

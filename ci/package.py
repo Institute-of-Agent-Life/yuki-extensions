@@ -22,10 +22,17 @@ from units import inside, load_catalog, packaged, validate_unit, workspace_sdk
 if str(Path(__file__).with_name("v4")) not in sys.path:
     sys.path.insert(0, str(Path(__file__).with_name("v4")))
 import language_runner  # noqa: E402
+from case_kit import lease_places, public  # noqa: E402
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record(path: Path, value) -> None:
+    """value written as JSON with the K16 lease token this process holds named by its public run ID: on hjw the token
+    names the run's folder, so a command, its working folder or its output can carry it."""
+    path.write_text(json.dumps(public(value, lease_places()), indent=2) + "\n", encoding="utf-8")
 
 
 def stage(root: Path, unit: dict, build_path: Path, env: dict) -> None:
@@ -85,7 +92,7 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
             try:
                 language_runner.python_wheel(path, output, place, place.lock)
             except language_runner.CommandFailed:
-                (output / "build-failure.json").write_text(json.dumps(place.commands, indent=2), encoding="utf-8")
+                record(output / "build-failure.json", place.commands)
                 raise
             finally:
                 transcripts.extend(place.commands)
@@ -122,7 +129,7 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
             transcripts.append({"command": command, "exit_code": result.returncode,
                                 "stdout": result.stdout, "stderr": result.stderr})
             if result.returncode:
-                (output / "build-failure.json").write_text(json.dumps(transcripts, indent=2), encoding="utf-8")
+                record(output / "build-failure.json", transcripts)
                 raise RuntimeError(f"build failed: {command}; see {output / 'build-failure.json'}")
         if unit["ecosystem"] == "rust":
             metadata = __import__("tomllib").loads((path / "Cargo.toml").read_text(encoding="utf-8"))
@@ -143,8 +150,8 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
               "published": False, "manifest_sha256": sha256(path / ("pyproject.toml" if unit["ecosystem"] == "python" else "Cargo.toml")),
               "lock_sha256": sha256(path / ("uv.lock" if unit["ecosystem"] == "python" else "Cargo.lock")),
               "source": unit["source"], "license": unit["license"], "artifacts": artifacts, "commands": transcripts}
-    (output / "package-manifest.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    return result
+    record(output / "package-manifest.json", result)
+    return public(result, lease_places())
 
 
 def main():
