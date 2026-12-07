@@ -1050,11 +1050,25 @@ class Scripted:
     def watch(self, categories):
         pass
 
-    def __call__(self):
+    def __call__(self, mark=None):
         value = self.value
         if self.armed and threading.get_ident() == self.owner:
             value, self.armed = self.mark, False
-        self.rows.append({"host": value, "categories": {}})
+        self.rows.append({"host": value, "categories": {}, **({"mark": mark} if mark else {})})
+        return value
+
+
+class Raced(Scripted):
+    """As Scripted, with the sampler's observation landing between the stage's own one and whatever the stage does
+    next: once the stage's own observation returns, its row is no longer the last."""
+
+    def __call__(self, mark=None):
+        own = self.armed and threading.get_ident() == self.owner
+        value = super().__call__(mark)
+        if own:
+            sampler = threading.Thread(target=super().__call__)
+            sampler.start()
+            sampler.join()
         return value
 
 
@@ -1070,6 +1084,19 @@ def verdict_fixture(checks, ctx, base):
             place.observe("the stage's largest moment")
         record, _ = lr.run_stage(ctx.budget, ctx.policy, ctx.place("verdict"), work, meter, category="python_build",
                                  interval=0.05)
+        raced = Raced(ctx.cfg, h // 2, h + 1)
+
+        def raced_work(place):
+            raced.armed = True
+            place.observe("the stage's largest moment")
+        race, _ = lr.run_stage(ctx.budget, ctx.policy, ctx.place("verdict-raced"), raced_work, raced,
+                               category="python_build", interval=0.05)
+        # Astra's record: the stage's row over H unmarked, the sampler's row after it marked.
+        direct = lr.judge({"status": "pass", "problems": [], "observations": [{"at": "during", "bytes": h // 2}],
+                           "peak_observed": h // 2, "peak_with_marks": h // 2,
+                           "categories": [{"host": h + 1, "categories": {}},
+                                          {"host": 123, "mark": "node_modules installed", "categories": {}}],
+                           "marks": [{"mark": "node_modules installed", "host": 123}]}, ctx.policy, "python_build")
         real = {name: ctx.stages[name] for name in ("python", "python-connector", "static-web")}
         failed = json.loads(json.dumps(real["static-web"]))
         failed["verdict"]["status"] = "fail"
@@ -1081,13 +1108,24 @@ def verdict_fixture(checks, ctx, base):
                                          context=ctx.context)
             receipts[label] = own_receipt(view)["status"]
         return {"timed_peak": record["peak_observed"], "peak_with_marks": record["peak_with_marks"],
-                "verdict": record["verdict"], "receipts": receipts}
+                "verdict": record["verdict"], "receipts": receipts,
+                "raced": {"timed_peak": race["peak_observed"], "peak_with_marks": race["peak_with_marks"],
+                          "rows": [(row["host"], row.get("mark")) for row in race["categories"]],
+                          "verdict": race["verdict"]["status"]},
+                "direct": direct["status"]}
     outcome, error = attempt(compute)
     outcome = outcome or {}
     h = ctx.policy["hard_limit_bytes"]
     checks.check("a stage whose own extra observation is over H fails by its one verdict, though every timed "
                  "observation is within H", bool(outcome) and outcome["timed_peak"] <= h and
                  outcome["verdict"]["status"] == "fail", "soft-guidance", detail=outcome or error)
+    raced = outcome.get("raced", {})
+    checks.check("a stage's own observation over H fails it even when the sampler observes between that observation "
+                 "and its mark: the mark is written with the observation, and the peak and the verdict come from every "
+                 "row the stage observed, marked or not", bool(raced) and raced["timed_peak"] <= h and
+                 (h + 1, "the stage's largest moment") in raced["rows"] and raced["peak_with_marks"] == h + 1 and
+                 raced["verdict"] == "fail" and outcome["direct"] == "fail", "soft-guidance",
+                 detail=outcome or error)
     checks.check("this run's receipt is measured only when the Python, connector and static web stages all passed "
                  "whole", outcome.get("receipts") == {"the connector stage alone": "failed",
                                                       "one of the three failed": "failed",
