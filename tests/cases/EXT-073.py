@@ -23,6 +23,7 @@ import threading
 import time
 import types
 import uuid
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -114,6 +115,10 @@ def locks_section(checks, ctx):
     npm_lock = json.loads(blob(root, FRONTEND + "/package-lock.json"))
     packages = {path: entry for path, entry in npm_lock["packages"].items() if path}
     desktop = json.loads(blob(root, "compat/desktop/source.lock"))["typescript"]
+    checks.equal("the language lock approves the Node it runs by this host's registered toolchain path or by its "
+                 "SHA-256, and npm by the npm-cli.js beside it", {name: found[name].get("approved") for name in
+                                                                 ("node", "npm")}, {"node": True, "npm": True},
+                 "node-server", detail={name: found[name] for name in ("node", "npm")})
     checks.check("the static front end's npm lock holds TypeScript alone, at the version and registry integrity "
                  "Yuki-Desktop's lock pins", list(packages) == ["node_modules/typescript"] and
                  {k: packages["node_modules/typescript"].get(k) for k in ("version", "integrity")} ==
@@ -139,6 +144,7 @@ def python_stage(ctx):
 
     def work(place):
         build = lr.build_env(place.work / "build-env", place.run, ctx.lock)
+        held = installed(place, build)
         wheels = {unit: lr.python_wheel(root / unit, place.work / "dist" / unit, place.work, place.run, ctx.lock,
                                         build_python=build) for unit in (CONNECTOR, TEMPLATE)}
         worker = lr.worker(root / TEMPLATE, wheels[TEMPLATE]["wheel"], place.work / "run-env", place.run, ctx.lock)
@@ -147,12 +153,11 @@ def python_stage(ctx):
         parity = lr.verify_stdio(worker, place.env, place.work, binding=FIXTURE_BINDING)
         packages = ctx.output / "packages"
         for unit, built in wheels.items():
-            (packages / unit).mkdir(parents=True, exist_ok=True)
-            for kind in ("wheel", "sdist"):
-                shutil.copy2(built[kind], packages / unit / built[kind].name)
+            keep(ctx, packages, unit, {built[kind].name: built[kind] for kind in ("wheel", "sdist")})
         return {"wheels": {unit: {kind: {"name": built[kind].name, "sha256": sha(built[kind].read_bytes())}
                                   for kind in ("wheel", "sdist")} for unit, built in wheels.items()},
                 "worker": worker.describe(), "wire": wire, "parity": parity, "build_env": str(build),
+                "build_env_packages": held,
                 "connector_wheel": str(packages / CONNECTOR / wheels[CONNECTOR]["wheel"].name)}
     return lr.run_stage(ctx.budget, ctx.policy, ctx.place("python", scope=(TEMPLATE, CONNECTOR)), work, ctx.meter,
                         category="python_build", planned=ctx.lock["planned_bytes"]["python"])
@@ -179,13 +184,43 @@ def static_stage(ctx):
 
     def work(place):
         built = lr.static_dist(root / FRONTEND, place.work / "dist" / "admin-web-frontend", place, ctx.lock)
-        kept = ctx.output / "packages" / "admin-web-frontend" / "dist"
-        shutil.copytree(built["dist"], kept)
-        built["kept"] = str(kept)
+        keep(ctx, ctx.output / "packages", "admin-web-frontend", {"dist": built["dist"]})
+        built["kept"] = str(ctx.output / "packages" / "admin-web-frontend" / "dist")
         built["dist"] = str(built["dist"])
         return built
     return lr.run_stage(ctx.budget, ctx.policy, ctx.place("static-web", scope=(FRONTEND,)), work, ctx.meter,
                         category="web_build", planned=ctx.lock["planned_bytes"]["static-web"])
+
+
+def keep(ctx, package_root, name, items):
+    """items, by the name each keeps, copied into package_root/name: the run's final packages."""
+    target = Path(package_root) / name
+    target.mkdir(parents=True, exist_ok=True)
+    for kept, source in items.items():
+        if Path(source).is_dir():
+            shutil.copytree(source, target / kept)
+        else:
+            shutil.copy2(source, target / kept)
+    return target
+
+
+def installed(place, python):
+    """The packages an environment holds, by normalised name, with their versions, as uv lists them."""
+    done = place.run(["uv", "pip", "list", "--python", python, "--format", "json"], place.work)
+    return {normalised(p["name"]): p["version"] for p in json.loads(done["stdout"])}
+
+
+def normalised(name):
+    return name.lower().replace("_", "-").replace(".", "-")
+
+
+def closure_problems(held, closure):
+    """How an environment's packages differ from the build closure the lock pins, by name and version."""
+    want = {normalised(name): pin["version"] for name, pin in closure.items()}
+    return ([f"{name} {held[name]} is installed but not in the closure" for name in sorted(set(held) - set(want))] +
+            [f"{name} {want[name]} is in the closure but not installed" for name in sorted(set(want) - set(held))] +
+            [f"{name} is {held[name]}, not the closure's {want[name]}" for name in sorted(set(want) & set(held))
+             if held[name] != want[name]])
 
 
 def stage_checks(checks, ctx, name, record, value):
@@ -214,6 +249,10 @@ def stage_checks(checks, ctx, name, record, value):
 
 
 def python_checks(checks, ctx, value):
+    held, closure = value["build_env_packages"], ctx.lr.build_closure(ctx.lock)
+    checks.equal("the Python build environment holds the hatchling closure ci/tooling.lock.json pins and nothing "
+                 "else, each package at its pinned version, as uv lists what is installed",
+                 closure_problems(held, closure), [], detail={"installed": held, "closure": closure})
     wire = value["wire"]
     checks.check("the template's worker is CPython 3.12 from the run environment, started by the unit's own console "
                  "script", wire["executable"]["implementation"] == "cpython" and
@@ -297,7 +336,6 @@ def variant(ctx, place, build, base, name, edit, binding=None):
     unit = template_copy(ctx, base, name, edit)
 
     def path():
-        lr.sdk_check(unit, ctx.lock)
         wheel = lr.python_wheel(unit, unit.parent / "dist", unit.parent, place.run, ctx.lock, build_python=build)
         worker = lr.worker(unit, wheel["wheel"], unit.parent / "run-env", place.run, ctx.lock)
         return lr.verify_stdio(worker, place.env, unit.parent, binding=binding)
@@ -331,6 +369,18 @@ def remove(relative):
 def tamper_sdk(unit, repo):
     wheel = repo / SDK_WHEEL
     wheel.write_bytes(wheel.read_bytes() + b"\0")
+
+
+def rezip_sdk(unit, repo):
+    """The SDK wheel changed by its zip comment alone, every member as the release's, and uv.lock relocked to the
+    changed wheel's hash: only the release's digest tells it apart."""
+    wheel = repo / SDK_WHEEL
+    pin = json.loads(blob(ROOT, RELEASE_LOCK))["assets"]["python-sdk"]["sha256"]
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.comment = b"ext-073 fixture: members unchanged"
+    text = (unit / "uv.lock").read_text(encoding="utf-8")
+    assert pin in text, "the template's uv.lock no longer names the release's SDK hash"
+    (unit / "uv.lock").write_text(text.replace(pin, sha(wheel.read_bytes())), encoding="utf-8")
 
 
 def relock_sdk(unit, repo):
@@ -408,6 +458,7 @@ def worker_fixtures(checks, ctx, place, base):
             "the SDK's own peer as the worker": script("yuki_plugin_sdk.peer:main"),
             "SDK wheel tampered": tamper_sdk,
             "uv.lock pins another SDK hash": relock_sdk,
+            "the SDK wheel's zip comment changed, uv.lock relocked to it": rezip_sdk,
             "a log line before the handshake": module("loud", LOG_FIRST),
             "a JSON log line before the handshake": module("loud", JSON_LOG_FIRST),
             "a log line after the handshake": module("loud", LOG_AFTER),
@@ -417,8 +468,12 @@ def worker_fixtures(checks, ctx, place, base):
                 program="process.stdout.write(" + request + " + '\\n'); process.stdin.on('data', () => {}); "
                         "process.stdin.on('end', () => process.exit(0));")),
         }
-        return {name: variant(ctx, place, build, base / "workers", f"case-{index}", edit)
-                for index, (name, edit) in enumerate(cases.items())}
+        found = {name: variant(ctx, place, build, base / "workers", f"case-{index}", edit)
+                 for index, (name, edit) in enumerate(cases.items())}
+        rezipped = list(cases).index("the SDK wheel's zip comment changed, uv.lock relocked to it")
+        installs["rezipped"] = (base / "workers" / f"case-{rezipped}" / TEMPLATE).parent.joinpath("run-env").exists()
+        return found
+    installs = {}
     outcomes, error = attempt(compute)
     outcomes = outcomes or {}
     seen = shown(outcomes) or error
@@ -438,6 +493,10 @@ def worker_fixtures(checks, ctx, place, base):
                  refused("SDK wheel tampered", "sha-256"), "sdk-hash", detail=seen)
     checks.check("a uv.lock pinning the SDK wheel at another hash than the release is refused",
                  refused("uv.lock pins another SDK hash", "uv.lock"), "sdk-hash", detail=seen)
+    checks.check("an SDK wheel changed by its zip comment alone, with uv.lock relocked to it, is refused by the "
+                 "release's digest on the formal path, before the worker's environment is made",
+                 refused("the SDK wheel's zip comment changed, uv.lock relocked to it", "sha-256", "release") and
+                 installs.get("rezipped") is False, "sdk-hash", detail={"outcomes": seen, "installs": installs})
     for name in ("a log line before the handshake", "a JSON log line before the handshake",
                  "a log line after the handshake"):
         checks.check(f"a worker writing {name} on stdout is refused", refused(name, "stdout", "frame"), "stdio-log",
@@ -484,6 +543,12 @@ def dist_fixtures(checks, ctx, base):
             (output / relative).write_text("{}\n", encoding="utf-8")
             left[label] = lr.leftovers(output)
         left["the real stage's output"] = lr.leftovers(dist)
+        sibling = base / "package-root"
+        (sibling / "admin-web-frontend/node_modules/typescript").mkdir(parents=True)
+        (sibling / "admin-web-frontend/node_modules/typescript/package.json").write_text("{}\n", encoding="utf-8")
+        outcomes["node_modules beside the dist in the final package root"] = refusal(
+            lr, lambda: keep(ctx, sibling, "admin-web-frontend", {"dist": dist}))
+        left["the run's final package root"] = lr.leftovers(ctx.output / "packages")
         return outcomes, left
     found, error = attempt(compute)
     outcomes, left = found or ({}, {})
@@ -505,6 +570,13 @@ def dist_fixtures(checks, ctx, base):
                  detail=left or error)
     checks.check("the real stage's dist holds none", "the real stage's output" in left and
                  left["the real stage's output"] == [], "leftover", detail=left or error)
+    checks.check("packaging the dist into a final package root that holds node_modules beside it is refused, naming "
+                 "it: the scan is of the whole package root", state(
+                     "node_modules beside the dist in the final package root")[0] == "refused" and
+                 "node_modules" in str(state("node_modules beside the dist in the final package root")[1]),
+                 "leftover", detail=seen)
+    checks.check("the run's final package root holds no installed dependency or package cache",
+                 left.get("the run's final package root") == [], "leftover", detail=left or error)
     return {"verify": seen, "leftovers": left or error}
 
 
@@ -921,26 +993,32 @@ def verdict_fixture(checks, ctx, base):
     return outcome or error
 
 
+def fixture_repo(repo):
+    """A repository of one test-only Python unit, alpha, with no lock yet."""
+    unit = repo / "plugins/alpha"
+    (unit / "src/fixture_alpha").mkdir(parents=True)
+    (unit / "src/fixture_alpha/__init__.py").write_text("VALUE = 'independent'\n", encoding="utf-8")
+    (unit / "LICENSE").write_text("SPDX-License-Identifier: MIT\nTest-only original fixture.\n", encoding="utf-8")
+    (unit / "pyproject.toml").write_text(
+        '[project]\nname = "fixture-alpha"\nversion = "0.0.1"\nrequires-python = ">=3.12"\n'
+        '[build-system]\nrequires = ["hatchling==1.27.0"]\nbuild-backend = "hatchling.build"\n', encoding="utf-8")
+    (repo / "catalog").mkdir()
+    (repo / "catalog/alpha.json").write_text(json.dumps({
+        "unit_id": "alpha", "kind": "plugin", "path": "plugins/alpha", "ecosystem": "python", "version": "0.0.1",
+        "tag_prefix": "alpha/v", "license": "MIT", "notices": ["LICENSE"],
+        "source": {"kind": "test-only-original"}}), encoding="utf-8")
+    return repo
+
+
 def package_fixture(checks, ctx, base):
     """ci/package.py builds a Python unit through the language runner, so a .python-version above it, as one in the
     home folder above the controlled TMPDIR, cannot choose its interpreter: the cause of EXT-001's failure at
     uv build under devrun. The plain uv build of the same unit still fails there, so the fixture holds the cause."""
     def compute():
         import package
-        repo = base / "pinned" / "repo"
+        repo = fixture_repo(base / "pinned" / "repo")
         unit = repo / "plugins/alpha"
-        (unit / "src/fixture_alpha").mkdir(parents=True)
         (base / "pinned" / ".python-version").write_text("3.7.17\n", encoding="utf-8")
-        (unit / "src/fixture_alpha/__init__.py").write_text("VALUE = 'independent'\n", encoding="utf-8")
-        (unit / "LICENSE").write_text("SPDX-License-Identifier: MIT\nTest-only original fixture.\n", encoding="utf-8")
-        (unit / "pyproject.toml").write_text(
-            '[project]\nname = "fixture-alpha"\nversion = "0.0.1"\nrequires-python = ">=3.12"\n'
-            '[build-system]\nrequires = ["hatchling==1.27.0"]\nbuild-backend = "hatchling.build"\n', encoding="utf-8")
-        (repo / "catalog").mkdir()
-        (repo / "catalog/alpha.json").write_text(json.dumps({
-            "unit_id": "alpha", "kind": "plugin", "path": "plugins/alpha", "ecosystem": "python", "version": "0.0.1",
-            "tag_prefix": "alpha/v", "license": "MIT", "notices": ["LICENSE"],
-            "source": {"kind": "test-only-original"}}), encoding="utf-8")
         env = {k: v for k, v in ctx.env.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH", "UV_PYTHON")}
         env["UV_PYTHON_DOWNLOADS"] = "never"
         subprocess.run(["uv", "lock", "--offline", "--python", sys.executable], cwd=unit, env=env, check=True,
@@ -960,6 +1038,106 @@ def package_fixture(checks, ctx, base):
                  any(name.endswith(".whl") for name in outcome["package_build"][1]) and
                  any("--no-build-isolation" in command for command in outcome["commands"]), detail=outcome or error)
     return outcome or error
+
+
+class Stop(Exception):
+    """A recorded command, stopped before it runs."""
+
+
+def recorder(real, seen):
+    """subprocess as a module sees it, with every command but a version probe and the process listing recorded,
+    with its environment, and stopped before it runs: nothing of a fixture's that should be refused ever runs."""
+    def probe(argv):
+        argv = [str(a) for a in (argv if isinstance(argv, (list, tuple)) else [argv])]
+        return argv[-1:] == ["--version"] or argv[:1] == ["ps"]
+
+    def stopped(argv, **kwargs):
+        env = kwargs.get("env") or os.environ
+        seen.append({"command": [str(a) for a in argv], "HOME": env.get("HOME"),
+                     "UV_CACHE_DIR": env.get("UV_CACHE_DIR")})
+        raise Stop(seen[-1]["command"])
+
+    class Popen(real.Popen):
+        def __init__(self, argv, *args, **kwargs):
+            if not probe(argv):
+                stopped(argv, **kwargs)
+            super().__init__(argv, *args, **kwargs)
+    proxy = types.SimpleNamespace(**{k: getattr(real, k) for k in dir(real) if not k.startswith("__")})
+    proxy.Popen = Popen
+    proxy.run = lambda argv, *a, **k: real.run(argv, *a, **k) if probe(argv) else stopped(argv, **k)
+    return proxy
+
+
+def formal_env_fixture(checks, ctx, base):
+    """ci/package.py, as the formal Python packaging path, under the precheck the case's stages pass: an environment
+    whose uv cache is outside the controlled roots is refused before any command runs, and its commands get a HOME
+    of the build's own, never the user's. Every command is stopped before it runs."""
+    import package
+    lr = ctx.lr
+    repo = fixture_repo(base / "repo")
+    # Never read: every command is stopped before it runs. ci/package.py asks only that the unit has its own lock.
+    (repo / "plugins/alpha/uv.lock").write_text("version = 1\nrequires-python = \">=3.12\"\n", encoding="utf-8")
+    outside = Path(ctx.cfg["controlled_root"]).parent / f"ext073-outside-{uuid.uuid4().hex[:8]}"
+    found = {}
+    for label, change in (("uv cache outside the controlled roots", {"UV_CACHE_DIR": str(outside)}),
+                          ("the run's own environment", {})):
+        seen = []
+        proxy = recorder(subprocess, seen)
+        out = base / ("out-" + label.replace(" ", "-").replace("'", ""))
+        with mock.patch.object(package, "subprocess", proxy), mock.patch.object(lr, "subprocess", proxy), \
+                mock.patch.dict(os.environ, {**ctx.env, **change}, clear=True):
+            try:
+                outcome = ["accepted", package.build(repo, "alpha", out)]
+            except Stop as stop:
+                outcome = ["stopped at its first command", str(stop)]
+            except Exception as error:  # the refusal, or what else ended the build
+                outcome = ["refused", f"{type(error).__name__}: {error}"]
+        found[label] = {"outcome": outcome, "commands": seen}
+    found["outside place created"] = outside.exists()
+    home = Path(ctx.env.get("HOME", "/nonexistent")).resolve()
+    tmp = Path(ctx.env["TMPDIR"]).resolve()
+    cache = found["uv cache outside the controlled roots"]
+    checks.check("ci/package.py refuses a Python build whose UV_CACHE_DIR points outside the controlled roots, "
+                 "naming it, before any command runs", cache["outcome"][0] == "refused" and
+                 "UV_CACHE_DIR" in cache["outcome"][1] and cache["commands"] == [] and
+                 not found["outside place created"], "escape", detail=found)
+    own = found["the run's own environment"]["commands"]
+    checks.check("ci/package.py's commands get a HOME of the build's own, under the controlled TMPDIR, never the "
+                 "user's", bool(own) and all(c["HOME"] and lr.within(c["HOME"], tmp) and Path(c["HOME"]).resolve() !=
+                                             home for c in own), "escape", detail=found)
+    return found
+
+
+FAKE = "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$(dirname \"$0\")/calls\"\necho {version}\n"
+
+
+def toolchain_fixture(checks, ctx, base):
+    """A node and an npm first on PATH that print the pinned versions but are neither the registered toolchain nor
+    the approved digest: the static web path refuses them before npm installs anything."""
+    lr = ctx.lr
+    fake = base / "bin"
+    fake.mkdir(parents=True)
+    for name, version in (("node", "v" + ctx.lock["node"]["version"]), ("npm", ctx.lock["node"]["npm"])):
+        (fake / name).write_text(FAKE.format(version=version), encoding="utf-8")
+        (fake / name).chmod(0o755)
+
+    def compute():
+        place = ctx.place("fake-node", env=dict(ctx.env, PATH=f"{fake}{os.pathsep}{ctx.env.get('PATH', '')}"))
+        try:
+            return refusal(lr, lambda: lr.static_dist(ctx.root / FRONTEND, place.work / "dist", place, ctx.lock))
+        except Exception as error:  # what the path did with the stand-ins, short of refusing them
+            return "failed", f"{type(error).__name__}: {error}"
+        finally:
+            place.reclaim()
+    outcome, error = attempt(compute)
+    calls = (fake / "calls").read_text(encoding="utf-8").splitlines() if (fake / "calls").exists() else []
+    state, why = outcome or ("not run", error)
+    checks.check("a node and an npm on PATH that print the pinned versions, but are neither this host's registered "
+                 "toolchain nor the approved digest, are refused before npm installs anything, naming node",
+                 state == "refused" and "node" in str(why) and "approved" in str(why) and
+                 not any(c.startswith("npm ci") for c in calls), "node-server",
+                 detail={"outcome": [state, str(why)[:600]], "calls": calls})
+    return {"outcome": [state, str(why)[:600]], "calls": calls}
 
 
 def calibration_fixture(checks, ctx):
@@ -1000,6 +1178,8 @@ def fixtures(checks, ctx):
                 "verdict": verdict_fixture(checks, ctx, base / "verdict"),
                 "processes": process_fixture(checks, ctx, base / "processes"),
                 "package": package_fixture(checks, ctx, base / "package"),
+                "formal_env": formal_env_fixture(checks, ctx, base / "formal-env"),
+                "toolchain": toolchain_fixture(checks, ctx, base / "toolchain"),
                 "calibration": calibration_fixture(checks, ctx)}
     started, error = attempt(lambda: ctx.place("fixtures", scope=(TEMPLATE, FRONTEND, CONNECTOR)))
     if error:  # no place to run them in: each fixture's checks still run, in a folder of their own, and fail
