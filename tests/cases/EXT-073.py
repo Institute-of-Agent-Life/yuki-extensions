@@ -129,8 +129,8 @@ def locks_section(checks, ctx):
 
 
 def python_stage(ctx):
-    """Both Python units' wheels from one locked build environment, the template's worker installed from its wheel and
-    the SDK wheel by hash and checked over stdio, and the connector's wheel installed alone from its own lock."""
+    """Both Python units' wheels from one locked build environment, and the template's worker installed from its wheel
+    and the SDK wheel by hash and checked over stdio."""
     lr, root = ctx.lr, ctx.root
 
     def work(place):
@@ -140,8 +140,6 @@ def python_stage(ctx):
         worker = lr.worker(root / TEMPLATE, wheels[TEMPLATE]["wheel"], place.work / "run-env", place.run, ctx.lock)
         wire = lr.verify_stdio(worker, place.env, place.work)
         parity = lr.verify_stdio(worker, place.env, place.work, binding=FIXTURE_BINDING)
-        connector = lr.install_check(root / CONNECTOR, wheels[CONNECTOR]["wheel"], place.work / "connector-env",
-                                     place.run, ctx.lock, ["-m", "yuki_agent_connector", "--version"])
         packages = ctx.output / "packages"
         for unit, built in wheels.items():
             (packages / unit).mkdir(parents=True, exist_ok=True)
@@ -149,10 +147,22 @@ def python_stage(ctx):
                 shutil.copy2(built[kind], packages / unit / built[kind].name)
         return {"wheels": {unit: {kind: {"name": built[kind].name, "sha256": sha(built[kind].read_bytes())}
                                   for kind in ("wheel", "sdist")} for unit, built in wheels.items()},
-                "worker": worker.describe(), "wire": wire, "parity": parity, "connector": connector,
-                "build_env": str(build)}
+                "worker": worker.describe(), "wire": wire, "parity": parity, "build_env": str(build),
+                "connector_wheel": str(packages / CONNECTOR / wheels[CONNECTOR]["wheel"].name)}
     return lr.run_stage(ctx.budget, ctx.policy, ctx.place("python", scope=(TEMPLATE, CONNECTOR)), work, ctx.meter,
-                        category="python_build")
+                        category="python_build", planned=ctx.lock["planned_bytes"]["python"])
+
+
+def connector_stage(ctx, wheel):
+    """The connector's wheel, as the Python stage built it, installed alone with its locked dependencies by hash and
+    started: the card keeps the Python 3.12 connector installable on its own."""
+    lr = ctx.lr
+
+    def work(place):
+        return lr.install_check(ctx.root / CONNECTOR, wheel, place.work / "connector-env", place.run, ctx.lock,
+                                ["-m", "yuki_agent_connector", "--version"])
+    return lr.run_stage(ctx.budget, ctx.policy, ctx.place("python-connector", scope=(CONNECTOR,)), work, ctx.meter,
+                        category="python_build", planned=ctx.lock["planned_bytes"]["python-connector"])
 
 
 def static_stage(ctx):
@@ -168,7 +178,7 @@ def static_stage(ctx):
         built["dist"] = str(built["dist"])
         return built
     return lr.run_stage(ctx.budget, ctx.policy, ctx.place("static-web", scope=(FRONTEND,)), work, ctx.meter,
-                        category="web_build")
+                        category="web_build", planned=ctx.lock["planned_bytes"]["static-web"])
 
 
 def stage_checks(checks, ctx, name, record, value):
@@ -220,9 +230,6 @@ def python_checks(checks, ctx, value):
         {"jsonrpc": "2.0", "id": 1, "result": parity["normal"]["agreement"]}))]
     checks.equal("with the release's fixture binding the template's initialize request and the agreement are the 1.4 "
                  "release's language-neutral transcript, line for line", lines, [canonical(line) for line in reference])
-    checks.check("the connector's wheel, built by the same path, installs alone from its own lock and starts",
-                 value["connector"]["exit_code"] == 0 and value["connector"]["stdout"].strip().endswith(
-                     json.loads(blob(ctx.root, "catalog/connector.json"))["version"]), detail=value["connector"])
     ctx.evidence["polyglot-template-parity.json"] = {
         "card": CARD, "python": {"worker": value["worker"], "executable": wire["executable"],
                                  "normal": wire["normal"], "deny": wire["deny"], "restart": restart,
@@ -231,7 +238,14 @@ def python_checks(checks, ctx, value):
                       "source": ctx.lock["sdk"]["handshake"]["source"]},
         "rust": {"status": "not_run", "why": "this card builds no Rust; the reference is the transcript the 1.4 "
                                              "release ships for both SDKs"},
-        "wheels": value["wheels"], "connector": value["connector"]}
+        "wheels": value["wheels"]}
+
+
+def connector_checks(checks, ctx, value):
+    version = json.loads(blob(ctx.root, "catalog/connector.json"))["version"]
+    checks.check("the connector's wheel, built by the same path, installs alone from its own lock and starts",
+                 value["exit_code"] == 0 and value["stdout"].strip() == version, detail=value)
+    ctx.evidence["polyglot-template-parity.json"]["connector"] = value
 
 
 def static_checks(checks, ctx, value):
@@ -541,8 +555,8 @@ def soft_fixture(checks, ctx, base):
             def work(place):
                 (place.work / "wheel.bin").write_bytes(b"0" * 65536)
                 time.sleep(0.2)
-            record, _ = lr.run_stage(ctx.budget, policy, ctx.place("soft"), work, ctx.meter, category="python_build",
-                                     interval=0.1)
+            record, _ = lr.run_stage(ctx.budget, policy, ctx.place("soft"), work,
+                                     lr.Meter(ctx.budget, ctx.cfg, ctx.roots), category="python_build", interval=0.1)
             found[label] = {"status": record["status"], "verdict": record["verdict"],
                             "peak_observed": record["peak_observed"]}
         return found
@@ -679,8 +693,8 @@ def calibration_fixture(checks, ctx):
 
 def fixtures(checks, ctx):
     """Every fixture in one K16 stage of its own, its place reclaimed after it."""
-    def work(place):
-        base = place.work if place else Path("unreachable")
+    def work(place, base=None):
+        base = base or place.work
         return {"workers": worker_fixtures(checks, ctx, place, base),
                 "dist": dist_fixtures(checks, ctx, base / "dist"),
                 "escape": escape_fixtures(checks, ctx, base / "escape"),
@@ -689,9 +703,10 @@ def fixtures(checks, ctx):
                 "package": package_fixture(checks, ctx, base / "package"),
                 "calibration": calibration_fixture(checks, ctx)}
     started, error = attempt(lambda: ctx.place("fixtures", scope=(TEMPLATE, FRONTEND, CONNECTOR)))
-    if error:  # no place to run them in: each fixture's checks still run, and fail
+    if error:  # no place to run them in: each fixture's checks still run, in a folder of their own, and fail
         checks.check("the fixtures run as a K16 stage of their own", False, detail=error)
-        return None, work(None)
+        with tempfile.TemporaryDirectory(prefix="ext073-fixtures-") as folder:
+            return None, work(None, Path(folder).resolve())
     return ctx.lr.run_stage(ctx.budget, ctx.policy, started, work, ctx.meter, category="python_build")
 
 
@@ -770,6 +785,7 @@ def own_receipt(ctx):
                                                 if rows else None,
                                                 "post_cleanup": rows[-1]["categories"].get("shared_cache_and_temp")
                                                 if rows else None},
+                      "cache_before_bytes": record["place"].get("cache_before_bytes"),
                       "cache_growth_bytes": record["place"].get("cache_growth_bytes")}
     return {"status": "measured" if runs and all(r["status"] == "pass" for r in runs.values()) else "failed",
             "host": ctx.cfg["name"], "os": ctx.context["os"], "arch": ctx.context["arch"], "runs": runs}
@@ -787,7 +803,7 @@ def calibration_section(checks, ctx):
     own = own_receipt(ctx)
     merged = {"card": CARD, "status": "proposal",
               "rule": "soft_guidance stays guidance and only H is a hard line; a value no run measured stays pending",
-              "context": ctx.context, "policy": receipts["policy"],
+              "context": {**ctx.context, "toolchains": getattr(ctx, "toolchains", None)}, "policy": receipts["policy"],
               "cards": {**receipts["cards"], CARD: {"repo": "yuki-extensions", "source_commit": ctx.context["source"],
                                                     "hosts": {own["host"]: own}}},
               "switch": receipts["switch"], "pending": [item for entry in receipts["cards"].values()
@@ -834,9 +850,14 @@ def run(root, output):
                                                         kw.pop("env", ctx.env), root=kw.pop("root", root), **kw)
         with checks.judged("the Python stage", "real-worker"):
             record, value = python_stage(ctx)
-            ctx.stages["python"] = record
+            ctx.stages["python"], ctx.python = record, value
             stage_checks(checks, ctx, "Python", record, value)
             python_checks(checks, ctx, value)
+        with checks.judged("the connector stage"):
+            record, value = connector_stage(ctx, Path(ctx.python["connector_wheel"]))
+            ctx.stages["python-connector"] = record
+            stage_checks(checks, ctx, "connector", record, value)
+            connector_checks(checks, ctx, value)
         with checks.judged("the static web stage", "leftover"):
             record, value = static_stage(ctx)
             ctx.stages["static-web"] = record
