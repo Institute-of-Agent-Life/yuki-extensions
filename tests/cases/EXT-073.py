@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -1357,28 +1358,112 @@ def allowlist_section(checks, ctx):
                                                      **found, "planted_node_server": planted}
 
 
-def calibration_problems(receipts):
-    """Why receipts claim more than they hold: a measured host with no evidence or a run without its four numbers, a
-    pending entry with no reason or marked calibrated, a status outside measured, pending and dropped."""
+# The Phase 0 cards whose receipts the proposal joins; with this card's own, the four owners the policy names.
+REQUIRED_CARDS = ("CORE-061", "EXT-072", "DESK-001")
+HEX40, HEX64 = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{64}")
+# The words a record's own status takes for a stage that passed: K16's, DESK-001's, and devrun's exit code.
+PASS_WORDS = ("pass", "green", 0)
+
+
+def reading_problems(where, value, files, kind=int):
+    """Why a reading cannot be checked: no value of its kind, a file outside the host's evidence, or no place in it."""
+    if not isinstance(value, dict):
+        return [f"{where}: no reading"]
     problems = []
-    for card, entry in receipts["cards"].items():
-        for name, host in entry["hosts"].items():
+    if not isinstance(value.get("value"), kind) or isinstance(value.get("value"), bool):
+        problems.append(f"{where}: its value {value.get('value')!r} is not a {getattr(kind, '__name__', 'value')}")
+    if value.get("file") not in files:
+        problems.append(f"{where}: read from {value.get('file')!r}, which is not among the host's evidence")
+    paths = value.get("paths") if value.get("derived") == "difference" else [value.get("path")]
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.startswith("/") for p in paths):
+        problems.append(f"{where}: no path to its place in its file")
+    return problems
+
+
+def policy_problems(where, host, files):
+    """A host's policy SHA-256, with the reading it comes from: a file of its evidence, or a commit's file by git."""
+    digest, read = host.get("policy_sha256"), host.get("policy_reading")
+    if not HEX64.fullmatch(str(digest)):
+        return [f"{where}: no policy SHA-256 it was measured under"]
+    if not isinstance(read, dict) or read.get("value") != digest:
+        return [f"{where}: no policy reading that holds its policy SHA-256"]
+    if "repo" in read:
+        return [] if HEX40.fullmatch(str(read.get("commit"))) and read.get("file") else [
+            f"{where}: a policy reading from git that names no commit and file"]
+    return reading_problems(f"{where} policy", read, files, str)
+
+
+def host_problems(where, host, owns, measured_commit):
+    """Why a measured host claims more than it holds."""
+    problems = []
+    evidence = host.get("evidence") or []
+    if not evidence:
+        problems.append(f"{where}: measured without its evidence")
+    problems += [f"{where}: the evidence {e.get('file')} has no SHA-256 digest" for e in evidence
+                 if not HEX64.fullmatch(str(e.get("sha256")))]
+    files = {e.get("file") for e in evidence}
+    source = host.get("source") or {}
+    if not (HEX40.fullmatch(str(source.get("commit"))) or HEX64.fullmatch(str(source.get("snapshot_sha256")))):
+        problems.append(f"{where}: no measured source, by commit or snapshot")
+    elif source.get("commit") and source["commit"] != measured_commit:
+        problems.append(f"{where}: measured at {source['commit'][:8]}, not at the card's measured commit "
+                        f"{str(measured_commit)[:8]}")
+    for read in host.get("source_readings") or [None]:
+        problems += reading_problems(f"{where} source", read, files, str)
+    problems += policy_problems(where, host, files)
+    stages = host.get("stages") or []
+    if not stages:
+        problems.append(f"{where}: measured without a stage")
+    for stage in stages:
+        at = f"{where} {stage.get('name')}"
+        if stage.get("status") != "pass":
+            problems.append(f"{at}: a stage that did not pass, {stage.get('status')!r}")
+        words = stage.get("status_readings") or []
+        if not words or any(not isinstance(w, dict) or w.get("value") not in PASS_WORDS for w in words):
+            problems.append(f"{at}: no status reading shows the stage passed")
+        for word in words:
+            problems += reading_problems(f"{at} status", word, files, (str, int))
+        for key in ("pre_stage", "peak_observed", "post_cleanup"):
+            problems += ([f"{at}: measured without {key}"] if key not in stage else
+                         reading_problems(f"{at} {key}", stage[key], files))
+    categories = host.get("categories") or {}
+    problems += [f"{where}: {name}, which the card measures, is neither measured nor pending" for name in owns
+                 if name not in categories]
+    for name, category in categories.items():
+        if category.get("status") == "measured":
+            if not category.get("readings"):
+                problems.append(f"{where} {name}: measured without a reading")
+            for label, read in (category.get("readings") or {}).items():
+                problems += reading_problems(f"{where} {name} {label}", read, files)
+        elif category.get("status") != "pending" or not category.get("why"):
+            problems.append(f"{where} {name}: neither measured with its readings nor pending with a reason")
+    return problems
+
+
+def calibration_problems(receipts, required=REQUIRED_CARDS):
+    """Why receipts claim more than they hold: a Phase 0 card left out; a card with no measured commit apart from its
+    merge and PR head; a measured host without evidence digests, a measured source, the policy it ran under, a stage
+    that passed with its numbers, or a reading that can be checked, at a JSON path of a file of its evidence, for
+    each category the card measures there; a pending entry with no reason or marked calibrated."""
+    cards = receipts.get("cards") or {}
+    problems = [f"the receipts leave out {card}: the proposal joins every Phase 0 card's measurement"
+                for card in required if card not in cards]
+    for card, entry in cards.items():
+        problems += [f"{card}: its {key} is no commit" for key in ("pr_head", "merge_commit", "measured_commit")
+                     if not HEX40.fullmatch(str(entry.get(key)))]
+        if not entry.get("owns"):
+            problems.append(f"{card}: names no category it measures")
+        hosts = entry.get("hosts") or {}
+        if not any(h.get("status") == "measured" for h in hosts.values()):
+            problems.append(f"{card}: no host measured")
+        for name, host in hosts.items():
             where = f"{card} {name}"
-            if host["status"] == "measured":
-                if not host.get("evidence") or not all(e.get("sha256") for e in host["evidence"]):
-                    problems.append(f"{where}: measured without its evidence and SHA-256")
-                for run, numbers in host.get("runs", {}).items():
-                    missing = [k for k in ("pre_stage", "peak_observed", "post_cleanup")
-                               if not isinstance(numbers.get(k), int)]
-                    if missing:
-                        problems.append(f"{where} {run}: measured without {', '.join(missing)}")
-                if not host.get("runs"):
-                    problems.append(f"{where}: measured without a run")
-            elif host["status"] in ("pending", "dropped"):
-                if not host.get("why"):
-                    problems.append(f"{where}: {host['status']} without a reason")
+            if host.get("status") == "measured":
+                problems += host_problems(where, host, entry.get("owns") or [], entry.get("measured_commit"))
+            elif host.get("status") in ("pending", "dropped"):
+                problems += [] if host.get("why") else [f"{where}: {host['status']} without a reason"]
             else:
-                problems.append(f"{where}: status {host['status']!r}")
+                problems.append(f"{where}: status {host.get('status')!r}")
         for item in entry.get("pending", []):
             if item.get("status") != "pending" or not item.get("why"):
                 problems.append(f"{card} pending {item.get('what')!r}: not pending with a reason")
@@ -1387,6 +1472,22 @@ def calibration_problems(receipts):
 
 # The stages whose numbers calibrate the policy; a receipt is measured only when all three passed whole.
 FORMAL = ("python", "python-connector", "static-web")
+# The categories this card measures for the proposal, and from which stages: the formal build stages, never the
+# fixtures, which build variants and stand-ins the formal path never would.
+OWNS = ("python_build", "web_build", "shared_cache_and_temp")
+SAMPLING = "the formal build stages python, python-connector and static-web; the fixtures stage is not sampled"
+
+
+def host_id(cfg):
+    """The host as the receipts name it: mac, or hjw-linux for hjw's Linux platform."""
+    return cfg["name"] if cfg["name"] == "mac" else f"{cfg['name']}-{cfg['platform']}"
+
+
+def os_arch(context):
+    """The platform as the policy's refs name it: macos-arm64, linux-x86_64, linux-arm64."""
+    system = {"darwin": "macos"}.get(context["os"], context["os"])
+    machine = {"aarch64": "arm64", "amd64": "x86_64"}.get(context["arch"].lower(), context["arch"].lower())
+    return f"{system}-{machine}"
 
 
 def own_receipt(ctx):
@@ -1410,8 +1511,20 @@ def own_receipt(ctx):
                       "cache_growth_bytes": record["place"].get("cache_growth_bytes")}
     whole = getattr(ctx, "whole", {})
     passed = set(runs) >= set(FORMAL) and all(runs[n]["status"] == "pass" and whole.get(n) for n in FORMAL)
-    return {"status": "measured" if passed else "failed", "host": ctx.cfg["name"], "os": ctx.context["os"],
-            "arch": ctx.context["arch"], "runs": runs}
+    categories = {}
+    for category in OWNS:
+        readings = {f"{name}_peak": {"value": ctx.stages[name]["verdict"]["soft"][category]["peak"],
+                                     "file": "k16-stages.json", "path": f"/stages/{name}/verdict/soft/{category}/peak"}
+                    for name in FORMAL if name in ctx.stages and
+                    isinstance(ctx.stages[name]["verdict"]["soft"].get(category, {}).get("peak"), int)}
+        categories[category] = ({"status": "measured", "readings": readings, "sampling_scope": SAMPLING}
+                                if readings else {"status": "pending", "why": "no formal stage of this run "
+                                                                              "measured it"})
+    return {"status": "measured" if passed else "failed", "host": ctx.cfg["name"], "host_id": host_id(ctx.cfg),
+            "os": ctx.context["os"], "arch": ctx.context["arch"], "os_arch": os_arch(ctx.context),
+            "source": ctx.context.get("source"), "policy_sha256": ctx.context.get("policy_sha256"),
+            "evidence": "this run's k16-stages.json, whose SHA-256 its manifest.json records", "runs": runs,
+            "categories": categories}
 
 
 def calibration_section(checks, ctx):
@@ -1447,12 +1560,19 @@ def calibration_section(checks, ctx):
     merged = {"card": CARD, "status": "proposal", "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "rule": "soft_guidance stays guidance and only H is a hard line; a value no run measured stays pending",
               "context": {**ctx.context, "toolchains": getattr(ctx, "toolchains", None)}, "policy": receipts["policy"],
-              "cards": {**receipts["cards"], CARD: {"repo": "yuki-extensions", "source_commit": ctx.context["source"],
-                                                    "hosts": {own["host"]: own}}},
+              "readings": receipts.get("readings"),
+              "cards": {**receipts["cards"], CARD: {"repo": "yuki-extensions", "source": ctx.context["source"],
+                                                    "owns": list(OWNS), "hosts": {own["host"]: own}}},
               "switch": receipts["switch"], "pending": [item for entry in receipts["cards"].values()
                                                         for item in entry.get("pending", [])]}
     checks.equal("this run's stages are measured and pass, so its receipt joins the other three cards'",
                  own["status"], "measured")
+    problems = calibration_problems(receipts)
+    checks.check("the proposal joins the four Phase 0 cards' measurements, CORE-061, EXT-072, DESK-001 and this "
+                 "run's, and the receipts claim nothing they do not hold", set(merged["cards"]) ==
+                 {*REQUIRED_CARDS, CARD} and problems == [] and own["status"] == "measured" and
+                 all(own["categories"][c]["status"] == "measured" for c in OWNS), "soft-guidance",
+                 detail={"problems": problems, "own": {c: own["categories"][c]["status"] for c in OWNS}})
     ctx.evidence["phase0-calibration.json"] = merged
 
 
@@ -1474,7 +1594,7 @@ def run(root, output):
         ctx.cfg = budget.host(ctx.roots, None, tools.workspace)
         ctx.env = dict(os.environ)
         ctx.context = {"os": platform.system().lower(), "arch": platform.machine(), "host": ctx.cfg["name"],
-                       "platform": ctx.cfg["platform"], "source": source_commit(root),
+                       "platform": ctx.cfg["platform"], "source": source_identity(root),
                        "core_tools": tools.lock["commit"],
                        "policy_path": "YUKI_V4_POLICY_PATH, loaded from yuki-core at the commit core_tools pins",
                        "policy_sha256": sha(Path(os.environ["YUKI_V4_POLICY_PATH"]).read_bytes()),
@@ -1572,5 +1692,30 @@ def passed_since(checks, start):
 
 
 def source_commit(root):
+    """This checkout's source identity: its git commit, or where git has none, as in hjw's snapshot under runs/<id>,
+    the snapshot's own .yuki-source.json once every file it names holds the SHA-256 it states and the tree digest
+    matches, as yuki-core's ci/source.py checks it. Raises ValueError, saying why, when neither holds."""
+    root = Path(root)
     found = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
-    return found.stdout.strip() if found.returncode == 0 else None
+    if found.returncode == 0:
+        return {"kind": "git", "commit": found.stdout.strip()}
+    snapshot = root / ".yuki-source.json"
+    if not snapshot.is_file():
+        raise ValueError("no git and no .yuki-source.json: this checkout's source cannot be named")
+    source = json.loads(snapshot.read_text(encoding="utf-8"))
+    for name, expected in source["files"].items():
+        path = root / name
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError("source path escapes the snapshot: " + name)
+        if not path.is_file() or sha(path.read_bytes()) != expected:
+            raise ValueError("source hash mismatch: " + name)
+    if sha(json.dumps(source["files"], sort_keys=True).encode()) != source["tree_sha256"]:
+        raise ValueError("source tree digest mismatch")
+    return {"kind": "verified snapshot", "commit": source.get("commit"), "tree_sha256": source["tree_sha256"],
+            "snapshot_sha256": os.environ.get("YUKI_SOURCE_SNAPSHOT_SHA256")}
+
+
+def source_identity(root):
+    """source_commit(root), or what kept it from naming one: never a source left blank without a reason."""
+    identity, error = attempt(lambda: source_commit(root))
+    return identity or {"kind": "none", "why": error}
