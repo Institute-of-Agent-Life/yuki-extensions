@@ -7,18 +7,50 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from contextlib import ExitStack
 
 from handshake_cargo import vendor_sdk
 from rust_cache import build_root, plan as cache_plan, project_directory
-from units import inside, load_catalog, validate_unit
+from units import inside, load_catalog, packaged, validate_unit, workspace_sdk
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def stage(root: Path, unit: dict, build_path: Path, env: dict) -> None:
+    """Copy a Rust unit to build_path, outside the unit, to build alone there from its own manifest and lock:
+    the SDK by version where the extensions workspace names it by path, the signed SDK crate vendored, and
+    Cargo taking the copy as a workspace of its own, not as part of one around build_path."""
+    path = inside(root, unit["path"])
+    if build_path.resolve().is_relative_to(path.resolve()):
+        raise ValueError(f"the build copy of {unit['unit_id']} would be inside the unit it copies; "
+                         "use a temporary folder outside it")
+    shutil.copytree(path, build_path, ignore=shutil.ignore_patterns("target", "._*"))
+    manifest = build_path / "Cargo.toml"
+    text = manifest.read_text(encoding="utf-8")
+    if workspace_sdk(root, unit, tomllib.loads(text)):
+        manifest.write_text(packaged(text), encoding="utf-8")
+    if contract := unit["source"].get("sdk_contract"):
+        contract_path = inside(root, contract)
+        sdk = json.loads(contract_path.read_bytes())
+        crate = contract_path.parent / f"yuki-plugin-sdk-{sdk['sdk']['rust']}.crate"
+        if sha256(crate) != sdk["rust_crate_sha256"]:
+            raise ValueError("plugin SDK crate digest mismatch")
+        vendor_sdk(crate, build_path, build_path / "Cargo.lock")
+    found = subprocess.run(["cargo", "locate-project", "--workspace", "--message-format", "plain"],
+                           cwd=build_path, env=env, text=True, capture_output=True)
+    if found.returncode:  # cargo could not read the copy: a failure, not a verdict on its workspace
+        raise RuntimeError(f"cargo locate-project failed in the build copy of {unit['unit_id']}: "
+                           + found.stderr.strip())
+    if Path(found.stdout.strip()).resolve() != manifest.resolve():
+        raise ValueError(f"cargo takes the build copy of {unit['unit_id']} into the workspace at "
+                         f"{found.stdout.strip()}, not as its own workspace")
 
 
 def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = None) -> dict:
@@ -45,30 +77,26 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
             ]
         else:
             target = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="yuki-rust-build-")))
+            build_path = target / "unit"
             if cache_root := env.get("YUKI_RUST_CACHE_ROOT"):
                 cache = cache_plan(root, unit)
                 cache_root = Path(cache_root).resolve()
                 target = cache_root / "target" / ident / cache["digest"]
                 project = stack.enter_context(project_directory(build_root(), ident, cache["digest"]))
                 build_path = project / "unit"
-                shutil.copytree(path, build_path, ignore=shutil.ignore_patterns("target", "._*"))
-            if contract := unit["source"].get("sdk_contract"):
-                contract_path = inside(root, contract)
-                sdk = json.loads(contract_path.read_bytes())
-                crate = contract_path.parent / f"yuki-plugin-sdk-{sdk['sdk']['rust']}.crate"
-                if sha256(crate) != sdk["rust_crate_sha256"]:
-                    raise ValueError("plugin SDK crate digest mismatch")
-                if build_path == path:
-                    build_path = target / "unit"
-                    shutil.copytree(path, build_path, ignore=shutil.ignore_patterns("target","._*"))
-                vendor_sdk(crate, build_path, build_path / "Cargo.lock")
+            # A copy builds alone, from the unit's own manifest and lock, out of the workspace that holds it.
+            stage(root, unit, build_path, env)
             commands = [["rustc", "--version", "--verbose"],
                         ["cargo", "--version"],
+                        # The unit's verified lock fills a cold cache for the target this build makes, so its
+                        # tests run offline, also where a cache holds only that target's crates.
+                        ["cargo", "fetch", "--locked"],
+                        ["cargo", "test", "--locked", "--offline", "--target-dir", str(target)],
                         ["cargo", "build", "--locked", "--release", "--target-dir", str(target)]]
-            if build_path != path or unit["kind"] == "tool":
-                commands.insert(-1, ["cargo", "test", "--locked", "--offline", "--target-dir", str(target)])
         transcripts = []
         for command in commands:
+            if command[:2] == ["cargo", "fetch"]:  # the host the first command, rustc -vV, named
+                command = [*command, "--target", re.search(r"^host: (\S+)$", transcripts[0]["stdout"], re.M)[1]]
             command_env = env
             if test_evidence is not None and command[:2] == ["cargo", "test"]:
                 command_env = {**env, "YUKI_UNIT_TEST_EVIDENCE": str(test_evidence)}

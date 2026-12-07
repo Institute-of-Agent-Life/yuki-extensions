@@ -16,3 +16,7 @@ compat/core-038/* -text
 plugins/media/backend/document_reader.py -text
 
 compat/stable-1.0/** -text
+# The members' signed SDK crates, unpacked: their bytes are the crates'.
+vendor/** -text
+# The yuki-setup lock this card found, the baseline its root lock is checked against.
+tests/fixtures/EXT-072/** -text

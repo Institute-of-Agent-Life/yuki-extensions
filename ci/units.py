@@ -61,6 +61,68 @@ def load_catalog(root: Path) -> dict[str, dict]:
     return units
 
 
+SDK = "yuki-plugin-sdk"
+
+
+def workspace_sdk(root: Path, unit: dict, manifest: dict) -> str | None:
+    """The one path a Rust unit's parsed Cargo.toml may name outside its folder, else None: its signed SDK
+    crate, unpacked at the root's vendor/yuki-plugin-sdk-<version>, for a member of the root's Cargo
+    workspace whose SDK contract pins that version and whose dependency names that exact version too.
+    Validation and packaging both take the unit as packaged() writes it, the SDK by version alone."""
+    dependency = manifest.get("dependencies", {}).get(SDK)
+    contract = unit.get("source", {}).get("sdk_contract")
+    if not (isinstance(dependency, dict) and isinstance(dependency.get("path"), str) and contract):
+        return None
+    workspace = root / "Cargo.toml"
+    members = tomllib.loads(workspace.read_text(encoding="utf-8")).get("workspace", {}).get("members", []) \
+        if workspace.is_file() else []
+    version = json.loads(inside(root, contract).read_bytes())["sdk"]["rust"]
+    vendored = PurePosixPath(*[".."] * len(PurePosixPath(unit["path"]).parts), "vendor", f"{SDK}-{version}")
+    if (unit["path"] in members and dependency.get("version") == "=" + version
+            and PurePosixPath(dependency["path"].replace("\\", "/")) == vendored):
+        return dependency["path"]
+    return None
+
+
+def _inline(value) -> str:
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{k if re.fullmatch(r'[A-Za-z0-9_-]+', k) else json.dumps(k)} = {_inline(v)}"
+                                for k, v in value.items()) + " }"
+    if isinstance(value, list):
+        return "[" + ", ".join(_inline(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False)  # a JSON string, number or boolean is TOML's too
+
+
+def packaged(manifest: str) -> str:
+    """A member's Cargo.toml as its package builds it: the same manifest without its SDK dependency's path,
+    so the package takes the SDK by version alone from its own lock. The dependency is rewritten line by
+    line, in whichever form it has; anything that does not then parse to exactly that manifest is refused."""
+    expected = tomllib.loads(manifest)
+    dependency = expected.get("dependencies", {}).get(SDK)
+    if not isinstance(dependency, dict) or "path" not in dependency:
+        return manifest
+    del dependency["path"]
+    table, lines = None, []
+    for line in manifest.splitlines(keepends=True):
+        content = line.split("#", 1)[0].strip()
+        if content.startswith("["):
+            table = re.sub(r"[\s\"']", "", content)
+        key = re.sub(r"[\s\"']", "", content.split("=", 1)[0]) if "=" in content else None
+        if table == "[dependencies]" and key == SDK:
+            line = f"{SDK} = {_inline(dependency)}\n"
+        elif (table, key) in {(f"[dependencies.{SDK}]", "path"), ("[dependencies]", f"{SDK}.path")}:
+            continue
+        lines.append(line)
+    written = "".join(lines)
+    try:
+        same = tomllib.loads(written) == expected
+    except tomllib.TOMLDecodeError:
+        same = False
+    if not same:
+        raise BoundaryError("the SDK dependency cannot be written by version alone")
+    return written
+
+
 def _dependency_values(value):
     if isinstance(value, dict):
         for key, item in value.items():
@@ -133,8 +195,10 @@ def validate_unit(root: Path, unit: dict) -> list[str]:
         for base in json.loads((path / "base-images.lock.json").read_bytes()):
             if not re.fullmatch(r"[a-z0-9./_-]+@sha256:[0-9a-f]{64}", base["ref"]) or base["ref"] not in recipe:
                 raise BoundaryError("OCI base image must use its locked digest")
+    sdk_path = workspace_sdk(root, unit, data) if not python and not oci else None
     for file in [config, lock]:
-        parsed = tomllib.loads(file.read_text(encoding="utf-8"))
+        text = file.read_text(encoding="utf-8")
+        parsed = tomllib.loads(packaged(text) if file == config and sdk_path else text)
         _validate_git_records(parsed)
         for kind, value in _dependency_values(parsed):
             normal = value.replace("\\", "/").lower()

@@ -57,9 +57,13 @@ def read_lock(path=LOCK):
 
 
 def main_checkout(repo=ROOT):
-    """repo's main checkout, also when repo is a linked worktree; None where git cannot tell."""
-    found = subprocess.run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                           capture_output=True, text=True)
+    """repo's main checkout, also when repo is a linked worktree; None where git cannot tell, or is not
+    installed, as in a snapshot that carries the core tools instead."""
+    try:
+        found = subprocess.run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                               capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
     return Path(found.stdout.strip()).parent if found.returncode == 0 and found.stdout.strip() else None
 
 

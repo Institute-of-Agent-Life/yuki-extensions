@@ -9,6 +9,6 @@ publish = false
 [dependencies]
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 chrono-tz = { version = "=0.10.4", default-features = false, features = ["serde"] }
-yuki-plugin-sdk = "=1.0.0-alpha.8"
+yuki-plugin-sdk = { version = "=1.0.0-alpha.8", path = "../../vendor/yuki-plugin-sdk-1.0.0-alpha.8" }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
