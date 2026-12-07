@@ -22,7 +22,9 @@ import tempfile
 import threading
 import time
 import types
+import uuid
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci/v4"))
 from case_kit import Checks, blob, core, held_slot, write  # noqa: E402
@@ -348,6 +350,19 @@ JSON_LOG_FIRST = ("import os\nfrom yuki_plugin_template.__main__ import main as 
 # A worker that logs on the frames channel once the handshake is over.
 LOG_AFTER = ("import os\nfrom yuki_plugin_template.__main__ import main as run\n\n\ndef main():\n"
              "    frames = os.dup(1)\n    run()\n    os.write(frames, b'yuki-plugin-template done\\n')\n")
+# Diagnostics on stderr, where the template sends them: a plain line and a JSON log line, before the handshake.
+DIAGNOSTIC = ("import os\nfrom yuki_plugin_template.__main__ import main as run\n\n\ndef main():\n"
+              "    os.write(2, b'yuki-plugin-template: starting\\n')\n"
+              "    os.write(2, b'{\"level\": \"info\", \"message\": \"starting\"}\\n')\n    run()\n")
+# A worker whose third start, the fresh pair after the first restart, hands the process to Node.
+RESTART_NODE = ("import os\nimport pathlib\nimport sys\nfrom yuki_plugin_template.__main__ import main as run\n\n"
+                "PROGRAM = {program!r}\n\n\ndef main():\n"
+                "    starts = pathlib.Path(sys.argv[1]).with_name('starts')\n"
+                "    count = int(starts.read_text()) + 1 if starts.exists() else 1\n"
+                "    starts.write_text(str(count))\n"
+                "    if count >= 3:\n"
+                "        os.execvp('node', ['node', '-e', PROGRAM])\n"
+                "    run()\n")
 # The console script handing the process to Node, whose program writes the initialize request the template would.
 NODE = ("import os\nimport sys\n\nREQUEST = {request!r}\n\n\ndef main():\n"
         "    program = ('process.stdout.write(' + REQUEST + ' + \"\\\\n\");'\n"
@@ -397,6 +412,10 @@ def worker_fixtures(checks, ctx, place, base):
             "a JSON log line before the handshake": module("loud", JSON_LOG_FIRST),
             "a log line after the handshake": module("loud", LOG_AFTER),
             "Node behind the console script": module("standin", NODE.format(request=request)),
+            "diagnostics on stderr, a plain line and a JSON log line": module("diagnostic", DIAGNOSTIC),
+            "Node behind the console script once the worker restarts": module("restarts", RESTART_NODE.format(
+                program="process.stdout.write(" + request + " + '\\n'); process.stdin.on('data', () => {}); "
+                        "process.stdin.on('end', () => process.exit(0));")),
         }
         return {name: variant(ctx, place, build, base / "workers", f"case-{index}", edit)
                 for index, (name, edit) in enumerate(cases.items())}
@@ -425,6 +444,13 @@ def worker_fixtures(checks, ctx, place, base):
                      detail=seen)
     checks.check("a console script that hands the process to Node is refused, by the program the worker's process "
                  "runs", refused("Node behind the console script", "node", "cpython"), "node-server", detail=seen)
+    checks.check("a worker whose process is Node only after a restart is refused, by the program its new process runs",
+                 refused("Node behind the console script once the worker restarts", "node", "cpython"), "node-server",
+                 detail=seen)
+    checks.check("a worker writing diagnostics on stderr, a plain line and a JSON log line, beside its agreement "
+                 "receipt is accepted: stderr is for diagnostics, the receipt is read as its own line",
+                 outcomes.get("diagnostics on stderr, a plain line and a JSON log line", ("not run",))[0] == "accepted",
+                 "stdio-log", detail=seen)
     return seen
 
 
@@ -618,6 +644,92 @@ def escape_fixtures(checks, ctx, base):
                  "it wrote", accounted.get("escapes", ["not run"]) == [] and
                  (accounted.get("added_bytes") or 0) >= 4096, "download", detail=got or error)
     return {"refused_environments": shapes, "residue": left, "downloads": got or error}
+
+
+def ps():
+    return subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout.splitlines()
+
+
+def kill_marked(marker):
+    """Ends whatever a fixture left running, so a red run leaves nothing behind either."""
+    for line in ps():
+        pid, _, args = line.strip().partition(" ")
+        if marker in args and pid.isdigit():
+            try:
+                os.kill(int(pid), 9)
+            except ProcessLookupError:
+                pass
+
+
+def process_fixture(checks, ctx, base):
+    """A stage interrupted while its command runs, a process of the stage's left running in a session of its own,
+    and a process listing that cannot be read: the stage's processes are ended and seen gone before its place is
+    removed, and an unreadable listing is an error, never an empty one."""
+    lr, found = ctx.lr, {}
+    marker = f"ext073-process-{uuid.uuid4().hex[:8]}"
+    sleeper = [sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', "
+               "'import time; time.sleep(120)', sys.argv[1]]); time.sleep(120)", marker]
+
+    class Interrupted(subprocess.Popen):
+        def communicate(self, *args, **kwargs):
+            if marker in " ".join(map(str, self.args)):
+                time.sleep(0.5)  # the command and its child are both running
+                raise KeyboardInterrupt
+            return super().communicate(*args, **kwargs)
+
+    def interrupted():
+        place = ctx.place("interrupted")
+        proxy = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in dir(subprocess) if not k.startswith("__")})
+        proxy.Popen = Interrupted
+        raised = None
+        try:
+            with mock.patch.object(lr, "subprocess", proxy):
+                place.run(sleeper, place.work)
+        except KeyboardInterrupt:
+            raised = "KeyboardInterrupt"
+        left = [line for line in ps() if marker in line]
+        kill_marked(marker)
+        place.reclaim()
+        return {"raised": raised, "left_running_once_run_returned": left}
+
+    def detached():
+        place = ctx.place("detached")
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(place.work), marker],
+                                 start_new_session=True)
+        outcome = refusal(lr, place.reclaim)
+        child.poll()
+        state = {"reclaim": list(outcome) if outcome[0] == "refused" else ["accepted"],
+                 "running_after_reclaim": child.returncode is None, "place_removed": not place.work.exists(),
+                 "left_running": place.left_running}
+        child.kill()
+        child.wait()
+        return state
+
+    def unreadable():
+        place = ctx.place("unreadable")
+        proxy = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in dir(subprocess) if not k.startswith("__")})
+        proxy.run = lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "ps: cannot read the process table")
+        with mock.patch.object(lr, "subprocess", proxy):
+            outcome = refusal(lr, lambda: lr.processes_under(place.work))
+        place.reclaim()
+        return list(outcome) if outcome[0] == "refused" else ["accepted", outcome[1]]
+    for name, action in (("interrupted", interrupted), ("detached", detached), ("unreadable", unreadable)):
+        found[name], error = attempt(action)
+        found[name] = found[name] or error
+    kill_marked(marker)
+    got = found["interrupted"]
+    checks.check("a stage interrupted while its command runs ends the command's whole process group and waits for it "
+                 "before the interruption goes on", isinstance(got, dict) and got["raised"] == "KeyboardInterrupt" and
+                 got["left_running_once_run_returned"] == [], "node-server", detail=found)
+    got = found["detached"]
+    checks.check("a process of the stage's still running when its place is reclaimed is ended, and seen gone, before "
+                 "the place is removed, and the stage names it", isinstance(got, dict) and
+                 not got["running_after_reclaim"] and got["left_running"] and
+                 (got["place_removed"] or got["reclaim"][0] == "refused"), "node-server", detail=found)
+    checks.check("a process listing that cannot be read is an error, never an empty listing",
+                 isinstance(found["unreadable"], list) and found["unreadable"][0] == "refused", "node-server",
+                 detail=found)
+    return found
 
 
 def git_commit(repo):
@@ -886,6 +998,7 @@ def fixtures(checks, ctx):
                 "soft": soft_fixture(checks, ctx, base / "soft"),
                 "desktop": desktop_fixture(checks, ctx, base / "desktop"),
                 "verdict": verdict_fixture(checks, ctx, base / "verdict"),
+                "processes": process_fixture(checks, ctx, base / "processes"),
                 "package": package_fixture(checks, ctx, base / "package"),
                 "calibration": calibration_fixture(checks, ctx)}
     started, error = attempt(lambda: ctx.place("fixtures", scope=(TEMPLATE, FRONTEND, CONNECTOR)))
