@@ -3,15 +3,16 @@ with one lock, profiles at its root and one shared target, and no published pack
 
 The run builds Rust, so it first verifies the build slot it inherited, through yuki-core's pinned K16
 tools, and refuses to start without one. The root lock's crates are checked against immutable baselines
-before anything is fetched. Cargo then answers for the workspace: the root's metadata read from the root
-lock as committed, each member's own view of its workspace and target, a ci build into the shared target
-and each member's own tests there, and each member staged alone by ci/package.py, still resolving from
-its own lock. The published Releases are checked through their records, the inputs their manifests
-declare and the bytes of those inputs, pinned as this card found them, and through their packages,
-downloaded and hashed. Fixtures show that each check goes red on the fault it guards against.
+before anything is fetched, and a lock that fails stops the run there. Cargo then answers for the workspace,
+for the host it builds: the root's metadata read from the root lock as committed, each member's own view of
+its workspace and target, a ci build into the shared target and each member's own tests there, and each
+member staged alone by ci/package.py, still resolving from its own lock. The published Releases are checked
+through their records, the inputs their manifests declare and the bytes of those inputs, pinned as this card
+found them, and through their packages, downloaded and hashed. Fixtures show that each check goes red on
+the fault it guards against; they write only in the run's private temporary folder.
 
-Every check runs, and the run fails at the end with each check that failed, so a red run names every
-failing condition rather than the first."""
+Every check runs, cargo's only after the lock's provenance holds, and the run fails at the end with each
+check that failed, so a red run names every failing condition rather than the first."""
 
 import concurrent.futures
 import contextlib
@@ -241,7 +242,7 @@ class Cargo:
     """Cargo from the repository root, in the environment this run was given."""
 
     def __init__(self, root, transcript):
-        self.root, self.transcript = root, transcript
+        self.root, self.transcript, self.triple = root, transcript, None
 
     def __call__(self, *args, cwd=None, env=None, check=True, timeout=3600):
         cwd = Path(cwd or self.root)
@@ -253,15 +254,26 @@ class Cargo:
             raise RuntimeError(f"cargo {' '.join(args)} exited {done.returncode}: {done.stderr[-1500:]}")
         return done
 
+    def host(self):
+        """The target this run builds: the host the root's rustc names, as ci/package.py takes it."""
+        if not self.triple:
+            named = subprocess.run(["rustc", "-vV"], cwd=self.root, capture_output=True, text=True, check=True)
+            self.triple = re.search(r"^host: (\S+)$", named.stdout, re.M)[1]
+        return self.triple
+
     def fetch(self, cwd=None):
-        """The locked crates, from the cargo cache, else from crates.io: only versions the lock names."""
-        if self("fetch", "--locked", "--offline", cwd=cwd, check=False).returncode:
+        """The locked crates the host's build needs, from the cargo cache, else from crates.io: only versions the
+        lock names."""
+        target = ("--target", self.host())
+        if self("fetch", "--locked", "--offline", *target, cwd=cwd, check=False).returncode:
             online = {k: v for k, v in os.environ.items() if k != "CARGO_NET_OFFLINE"}
-            self("fetch", "--locked", cwd=cwd, env=online)
+            self("fetch", "--locked", *target, cwd=cwd, env=online)
 
     def graph(self, cwd=None, check=True):
-        """cargo metadata of the locked graph, read offline from what fetch brought."""
-        return self("metadata", "--format-version", "1", "--locked", "--offline", cwd=cwd, check=check)
+        """cargo metadata of the locked graph the host's build resolves, read offline from what fetch brought.
+        --locked still holds the whole lock, every platform's crates included."""
+        return self("metadata", "--format-version", "1", "--locked", "--offline", "--filter-platform", self.host(),
+                    cwd=cwd, check=check)
 
 
 def held_slot(root):
@@ -502,15 +514,20 @@ def published_section(checks, root, phase0):
 
 
 def gateway_release_section(checks, root):
-    """The published gateway packages: each published Release whose release profile grants a gateway
-    capability, with what it states about itself, beside the card's count."""
+    """The published gateway packages: each published Release this card pins (the tags its SHA checks pin) whose
+    manifest grants a gateway capability, with what it states about itself, beside the card's count. A
+    releases/ folder no pinned tag names has no published Release behind it: it is listed as unpublished and
+    never counted."""
     found = {}
-    for profile in sorted((root / "releases").glob("*/*/plugin.toml")):
-        manifest = toml(profile)
+    for tag in sorted(RECORDS):
+        unit, version = tag.removeprefix("plugin/").split("/v")
+        manifest = toml(root / "releases" / unit / version / "plugin.toml")
         if any(grant.startswith("gateway.") for grant in manifest.get("grants", [])):
-            found[f"plugin/{profile.parent.parent.name}/v{profile.parent.name}"] = {
-                "tag_scope": f"plugin/{manifest['id']}/v", "id": manifest["id"], "version": manifest["version"],
-                "platform": manifest.get("platform"), "program": manifest["program"], "grants": manifest["grants"]}
+            found[tag] = {"tag_scope": f"plugin/{manifest['id']}/v", "id": manifest["id"],
+                          "version": manifest["version"], "platform": manifest.get("platform"),
+                          "program": manifest["program"], "grants": manifest["grants"]}
+    folders = {f"plugin/{folder.parent.name}/v{folder.name}" for folder in (root / "releases").glob("*/*")
+               if folder.is_dir() and not folder.name.startswith("._") and not folder.parent.name.startswith("._")}
     checks.equal("the published Releases that grant a gateway capability are the gateway packages this card checks",
                  sorted(found), sorted(GATEWAYS), "gateway-identity")
     for tag, expected in GATEWAYS.items():
@@ -518,13 +535,18 @@ def gateway_release_section(checks, root):
                      found.get(tag), {"tag_scope": f"plugin/{expected['id']}/v",
                                       **{k: expected[k] for k in ("id", "version", "platform", "program", "grants")}},
                      "gateway-identity")
-    return {"found": sorted(found), "packages": found, "card_count": CARD_COUNT}
+    return {"found": sorted(found), "packages": found, "unpublished": sorted(folders - set(RECORDS)),
+            "card_count": CARD_COUNT}
 
 
 def gateway_receipt(checks, gateways):
-    checks.equal("the gateway receipt lists every published gateway package, with the card's count and the "
-                 "ruling beside it", (len(gateways["found"]), gateways["card_count"]),
-                 (CARD_COUNT["published"], CARD_COUNT), "gateway-identity")
+    """The receipt keeps the card's count, the published count and the operator's ruling. Their values are
+    written here, 3, 2 and a ruling, never read from the constant that writes them, so dropping one is red."""
+    count = gateways.get("card_count") or {}
+    checks.equal("the gateway receipt lists the two published gateway packages, with the card's three and the "
+                 "operator's ruling beside them",
+                 (len(gateways.get("found", [])), count.get("named"), count.get("published"),
+                  bool(str(count.get("ruling") or "").strip())), (2, 3, 2, True), "gateway-identity")
 
 
 def gateway_set_fixture(checks, root, work):
@@ -1107,7 +1129,8 @@ def scannable(folder):
 
 
 def fixtures(checks, root, work, slot):
-    """Every fixture that shows a check going red on the fault it guards against, each writing under work."""
+    """Every fixture that shows a check going red on the fault it guards against, each writing under work, the
+    run's private temporary folder, never under --out."""
     private_target_fixture(checks, work)
     slot_fixture(checks, root, work)
     with checks.judged("the core tools carried where git cannot run"):
@@ -1131,21 +1154,26 @@ def fixtures(checks, root, work, slot):
 
 
 def workspace_section(checks, root, cargo, report):
-    """The root lock's provenance, settled before the first fetch, then all that cargo answers for the workspace.
-    report gets the members' receipt ("members"), the graph's ("graph"), the crates left out ("excluded") and
-    the members' test summary ("tests")."""
-    members_report, outside = report["members"], []
+    """The root lock's provenance and what the repository itself states, then, only when that provenance holds,
+    all that cargo answers for the workspace: a lock that fails it stops the run before any crate is downloaded
+    or cargo fetches, resolves or builds anything. report gets the members' receipt ("members"), the graph's
+    ("graph"), the crates left out ("excluded") and the members' test summary ("tests")."""
+    members_report, outside, proven = report["members"], [], False
     with checks.judged("the root lock", "members"):
-        _, members_report["lock"] = lock_section(checks, root)
+        proven, members_report["lock"] = lock_section(checks, root)
     with checks.judged("the members' private targets", "private-target"):
         checks.equal("no member holds a private target directory, at any depth", private_targets(root, MEMBERS),
                      [], "private-target")
-    own_views(checks, root, cargo)
     with checks.judged("the root manifest", "members"):
         manifest, outside = manifest_section(checks, root)
         report["excluded"] = outside
         members_report["excluded"] = [{"path": c, "reason": left_reason(c)} for c in outside]
         members_report["profiles"] = manifest.get("profile")
+    if not proven:
+        checks.check("cargo fetches, resolves and builds only from a root lock whose provenance holds: this run "
+                     "downloaded, fetched and built nothing", False, "members", "the root lock's provenance failed")
+        return
+    own_views(checks, root, cargo)
     with checks.judged("crates left out of the workspace", "members"):
         outside_views(checks, root, cargo, outside)
     meta = None
@@ -1186,7 +1214,9 @@ def run(root, output):
     slot, gateways = None, {}
     try:
         slot = held_slot(root)  # before anything else runs, cargo above all
-        fixtures(checks, root, output / "work", slot)
+        # Out of --out and gone before any repository scan, so --out inside the repository changes nothing.
+        with tempfile.TemporaryDirectory(prefix="ext072-fixtures-") as work:
+            fixtures(checks, root, Path(work), slot)
         with checks.judged("the published packages' pins", "published-sha"):
             parity["releases"] = published_section(checks, root, phase0)
         with checks.judged("the published gateway packages' identity", "gateway-identity"):
@@ -1219,4 +1249,5 @@ def run(root, output):
         "excluded": report["excluded"],
         "tests": {"ran": summary.get("ran"), "ran_none": summary.get("ran_none"),
                   "note": "a member that ran no Rust test only shows its test harnesses build and start"},
-        "gateways": {"checked": gateways.get("found"), "card_count": gateways.get("card_count")}}
+        "gateways": {"checked": gateways.get("found"), "unpublished": gateways.get("unpublished"),
+                     "card_count": gateways.get("card_count")}}
