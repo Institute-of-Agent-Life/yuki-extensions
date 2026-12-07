@@ -1,5 +1,6 @@
 """Drive two independent SDK processes over stdio and record observed frames. stdout carries frames only: a line
-that is not a JSON-RPC frame, before the handshake or after it, fails the wire."""
+that is not a JSON-RPC frame, before the handshake or after it, fails the wire. stderr carries the consumer's
+agreement receipt as one line of its own, {"id": ..., "accepted": ...}, and any diagnostics beside it."""
 import asyncio
 import copy
 import json
@@ -9,7 +10,7 @@ async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env, 
                     inspect=None):
     """optional: the optional features the consumer offers. inspect, when given, gets each side's process ID once
     both have sent their first frame, and may refuse the run by raising."""
-    processes = {}
+    processes, stderr = {}, {}
     transcript = []
 
     async def read(sender):
@@ -37,6 +38,8 @@ async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env, 
             processes[label] = await asyncio.create_subprocess_exec(
                 *command, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            # stderr is drained as it is written, so diagnostics of any length never stall a side.
+            stderr[label] = asyncio.ensure_future(processes[label].stderr.read())
         inbound = await read("producer_peer")
         outbound = await read("consumer")
         if inspect is not None:
@@ -94,20 +97,35 @@ async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env, 
             outcomes[target] = cases
         for proc in processes.values():
             proc.stdin.close()
-        for proc in processes.values():
+        for label, proc in processes.items():
             if await proc.wait() != 0:
-                raise RuntimeError("peer failed: " + (await proc.stderr.read()).decode())
+                raise RuntimeError("peer failed: " + (await stderr[label]).decode(errors="replace"))
         for label, proc in processes.items():
             rest = (await proc.stdout.read()).decode(errors="replace").strip()
             if rest:
                 raise RuntimeError(f"{label} wrote a line on stdout that is not a JSON-RPC frame after its last "
                                    f"frame: {rest[:200]!r}")
-        accepted = json.loads(await processes["consumer"].stderr.read())
+        receipts, diagnostics = [], []
+        for line in (await stderr["consumer"]).decode(errors="replace").splitlines():
+            try:
+                value = json.loads(line)
+            except ValueError:
+                value = None
+            if isinstance(value, dict) and set(value) == {"id", "accepted"}:
+                receipts.append(value)
+            elif line.strip():
+                diagnostics.append(line)
+        if len(receipts) != 1:
+            raise RuntimeError(f"the consumer wrote {len(receipts)} agreement receipts on stderr, not one")
+        accepted = receipts[0]
         assert accepted == {"id": outbound["id"], "accepted": agreed}
-        return {"transcript": transcript, "consumer_receipt": accepted, "faults": outcomes,
-                "producer_peer_exit_code": processes["producer_peer"].returncode}
+        found = {"transcript": transcript, "consumer_receipt": accepted, "faults": outcomes,
+                 "producer_peer_exit_code": processes["producer_peer"].returncode}
+        return dict(found, consumer_diagnostics=diagnostics[-20:]) if diagnostics else found
     finally:
         for proc in processes.values():
             if proc.returncode is None:
                 proc.kill()
             await proc.wait()
+        for task in stderr.values():
+            task.cancel()

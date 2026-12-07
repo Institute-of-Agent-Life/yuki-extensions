@@ -223,9 +223,34 @@ def group_gone(pgid):
     return False
 
 
+def end_group(pgid, leader=None, grace=5.0):
+    """Ends process group pgid, SIGTERM first and SIGKILL after grace seconds, reaping its leader when it is ours,
+    until no process of the group is left. Refused when one still is."""
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 10.0)):
+        if leader is not None:
+            leader.poll()
+        if group_gone(pgid):
+            return
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if leader is not None:
+                leader.poll()
+            if group_gone(pgid):
+                return
+            time.sleep(0.05)
+    raise Refused(f"process group {pgid} is still running after SIGKILL")
+
+
 def processes_under(path):
-    """The processes whose command line names path: what a stage started there and left running."""
+    """The processes whose command line names path: what a stage started there and left running. Refused when the
+    process table cannot be read: that is no empty table."""
     done = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True)
+    if done.returncode or not done.stdout.strip():
+        raise Refused(f"the process table cannot be read: ps exited {done.returncode}: {done.stderr.strip()[-300:]}")
     found = []
     for line in done.stdout.splitlines():
         pid, _, args = line.strip().partition(" ")
@@ -259,7 +284,7 @@ class Place:
         self.env.update(lock["stage_env"])
         self.env.update(private_env(self.work))
         self.home = Path(self.env["HOME"])
-        self.commands, self.reclaimed, self.left_running = [], False, []
+        self.commands, self.reclaimed, self.left_running, self.groups = [], False, [], []
         self.meter = None  # run_stage's, while the stage runs
         self.places = default_places(self.home, self.env, lock)
         self.before = snapshot({"HOME": self.home})
@@ -277,19 +302,24 @@ class Place:
         return found
 
     def run(self, argv, cwd, timeout=1800, check=True):
-        """argv in its own process group, with the place's environment; the group must be empty once it exits."""
+        """argv in its own process group, with the place's environment; the group must be empty once it exits.
+        Whatever ends the wait, a timeout, Ctrl-C or another exception, the group is ended and seen gone first."""
         command = [str(a) for a in argv]
         start = time.perf_counter()
         process = subprocess.Popen(command, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.groups.append(process.pid)
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            end_group(process.pid, process, grace=0)
             stdout, stderr = process.communicate()
+        except BaseException:
+            end_group(process.pid, process)
+            raise
         empty = group_gone(process.pid)
         if not empty:
-            os.killpg(process.pid, signal.SIGKILL)
+            end_group(process.pid)
         record = {"command": command, "cwd": str(cwd), "exit_code": process.returncode,
                   "seconds": round(time.perf_counter() - start, 3), "group_empty": empty,
                   "stdout": stdout[-3000:], "stderr": stderr[-3000:]}
@@ -306,9 +336,25 @@ class Place:
             self.meter.rows[-1]["mark"] = label
 
     def reclaim(self):
+        """The place removed, its private HOME audited first, once every process group it started and every process
+        naming it is seen gone; Refused, the place kept, while one still runs."""
         if self.audited is None:
             self.audited = self.audit()
-        self.left_running = self.left_running or processes_under(self.work)
+        for pgid in self.groups:
+            end_group(pgid)
+        left = processes_under(self.work)
+        self.left_running = self.left_running or left
+        for line in left:
+            try:
+                os.kill(int(line.split()[0]), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 10
+        while left and time.monotonic() < deadline:
+            time.sleep(0.05)
+            left = processes_under(self.work)
+        if left:
+            raise Refused(f"the {self.name} stage's place is kept: still running there: " + "; ".join(left))
         shutil.rmtree(self.work, ignore_errors=True)
         self.reclaimed = not self.work.exists()
         after = self.cache_bytes()
@@ -671,24 +717,28 @@ def verify_stdio(worker, env, cwd, binding=None):
         [str(worker.python), "-I", "-c", "import json, platform, sys; print(json.dumps({'implementation': "
          "sys.implementation.name, 'version': platform.python_version()}))"], env=env, capture_output=True,
         text=True, check=True).stdout)
-    seen = {}
+    seen = []
 
-    def inspect(pids):
-        actual = executable(pids["consumer"])
-        seen.update(actual=actual, expected=expected)
-        if not os.path.exists(actual) or not os.path.samefile(actual, expected):
-            raise Refused(f"the worker's process runs {actual}, not the run environment's CPython "
-                          f"{identity['version']} ({expected})")
+    def inspect(start):
+        """Checks the worker's process at each start, the first and every one after a restart."""
+        def check(pids):
+            actual = executable(pids["consumer"])
+            same = os.path.exists(actual) and os.path.samefile(actual, expected)
+            seen.append({"start": start, "actual": actual, "same_as_run_env": same})
+            if not same:
+                raise Refused(f"the worker's process at its {start} start runs {actual}, not the run environment's "
+                              f"CPython {identity['version']} ({expected})")
+        return check
 
-    def wire(**extra):
+    def wire(start):
         try:
             return asyncio.run(asyncio.wait_for(crosswire(consumer, host, cwd, binding, index, errors, env,
-                                                          optional=[], **extra), timeout=60))
+                                                          optional=[], inspect=inspect(start)), timeout=60))
         except Refused:
             raise
         except Exception as error:  # what the wire saw is the refusal
             raise Refused(f"{type(error).__name__}: {error}") from None
-    first = wire(inspect=inspect)
+    first = wire("first")
     agreed = first["consumer_receipt"]["accepted"]
     deny = {}
     for side, label in (("consumer", "worker"), ("producer_peer", "host")):
@@ -701,22 +751,29 @@ def verify_stdio(worker, env, cwd, binding=None):
                 deny[label][reason] = {"code": response.get("error", {}).get("code"), "expected": errors[reason]}
     restart = {}
     for label, killed in (("worker_killed", "consumer"), ("host_killed", "producer_peer")):
-        outcome = asyncio.run(asyncio.wait_for(interrupted(consumer, host, cwd, env, killed), timeout=60))
-        again = wire()
+        try:
+            outcome = asyncio.run(asyncio.wait_for(interrupted(consumer, host, cwd, env, killed,
+                                                               inspect(f"{label} restart's interrupted")), timeout=60))
+        except Refused:
+            raise
+        except Exception as error:  # what the interrupted pair saw is the refusal
+            raise Refused(f"{type(error).__name__}: {error}") from None
+        again = wire(f"{label} restart's fresh")
         outcome["fresh_agreement_same"] = again["consumer_receipt"]["accepted"] == agreed
         restart[label] = outcome
     lines = [t["line"] for t in first["transcript"] if t.get("from") == "consumer"]
     hosts = [t["line"] for t in first["transcript"] if t.get("from") == "producer_peer"]
-    return {"executable": {**identity, "path": seen.get("actual"), "expected": expected,
-                           "same_as_run_env": seen.get("actual") is not None},
+    return {"executable": {**identity, "path": seen[0]["actual"], "expected": expected, "starts": seen,
+                           "same_as_run_env": len(seen) == 5 and all(s["same_as_run_env"] for s in seen)},
             "normal": {"agreed": True, "receipt_matches": first["consumer_receipt"] == {"id": 1, "accepted": agreed},
                        "worker_request": lines[0], "host_request": hosts[0], "agreement": agreed},
             "deny": deny, "restart": restart, "binding": binding}
 
 
-async def interrupted(consumer, host, cwd, env, killed):
+async def interrupted(consumer, host, cwd, env, killed, inspect):
     """Both sides start and send their requests, each gets the other's, and one side dies before the other's request
-    is answered: the survivor must exit non-zero, saying a request is pending, once its stdin closes."""
+    is answered: the survivor must exit non-zero, saying a request is pending, once its stdin closes. inspect gets
+    each side's process ID once both have sent their request."""
     processes = {}
     try:
         for label, command in (("consumer", consumer), ("producer_peer", host)):
@@ -724,6 +781,7 @@ async def interrupted(consumer, host, cwd, env, killed):
                 *map(str, command), cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, start_new_session=True)
         requests = {label: await p.stdout.readline() for label, p in processes.items()}
+        inspect({label: process.pid for label, process in processes.items()})
         for label, other in (("consumer", "producer_peer"), ("producer_peer", "consumer")):
             processes[other].stdin.write(requests[label])
             await processes[other].stdin.drain()
