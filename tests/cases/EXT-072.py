@@ -3,13 +3,14 @@ with one lock, profiles at its root and one shared target, and no published pack
 
 The run builds Rust, so it first verifies the build slot it inherited, through yuki-core's pinned K16
 tools, and refuses to start without one. The root lock's crates are checked against immutable baselines
-before anything is fetched, and a lock that fails stops the run there. Cargo then answers for the workspace,
-for the host it builds: the root's metadata read from the root lock as committed, each member's own view of
-its workspace and target, a ci build into the shared target and each member's own tests there, and each
-member staged alone by ci/package.py, still resolving from its own lock. The published Releases are checked
-through their records, the inputs their manifests declare and the bytes of those inputs, pinned as this card
-found them, and through their packages, downloaded and hashed. Fixtures show that each check goes red on
-the fault it guards against; they write only in the run's private temporary folder.
+next, before anything starts cargo, fixtures included, and a lock that fails starts none. Cargo then answers
+for the workspace, for the host it builds: the root's metadata read from the root lock as committed, each
+member's own view of its workspace and target, a ci build into the shared target and each member's own tests
+there, and each member staged alone by ci/package.py, still resolving from its own lock. The published
+Releases are checked through their records, the inputs their manifests declare and the bytes of those
+inputs, pinned as this card found them, and through their packages, downloaded and hashed. Fixtures show
+that each check goes red on the fault it guards against; they write only in the run's private temporary
+folder. --out is scanned last, after every build.
 
 Every check runs, cargo's only after the lock's provenance holds, and the run fails at the end with each
 check that failed, so a red run names every failing condition rather than the first."""
@@ -48,7 +49,8 @@ LEFT = {
     "plugins/": "an unpublished heavy prototype that leaves the production build graph; its sources and "
                 "fixtures stay until its card replaces it (codemode's removal is EXT-074's)",
     "examples/": "an SDK example plugin, not one of the six retained units",
-    "releases/": "a published release profile: its bytes are the Release's, and it builds only from a staged copy",
+    "releases/": "a release profile: a published one's bytes are its Release's, and each builds only from a staged "
+                 "copy",
     "tests/peers/": "a test peer each case builds alone, in a copy, against its own SDK contract",
     "vendor/": "a member's signed SDK crate, unpacked byte for byte: a shared library the member names by path, "
                "never a member",
@@ -382,13 +384,19 @@ def private_target_fixture(checks, base):
 
 # ---------------------------------------------------------------- published packages
 
+def release_folder(tag):
+    """A Release's profile, releases/<unit>/<version>, by its tag plugin/<unit>/v<version>."""
+    return Path("releases", *tag.removeprefix("plugin/").split("/v"))
+
+
 def release_inputs(root):
-    """{tag: {input path: the SHA-256 its release flow recorded}} for every published Release."""
-    found = {tag: record["inputs"] for tag, record in json.loads((root / "catalog/verified.json").read_bytes()).items()}
-    for qualification in sorted((root / "releases").glob("*/*/qualification.json")):
-        unit, version = qualification.parent.parent.name, qualification.parent.name
-        found[f"plugin/{unit}/v{version}"] = json.loads(qualification.read_bytes())["inputs"]
-    return found
+    """{tag: {input path: the SHA-256 its release flow recorded}} for each published Release this card pins,
+    selected by its tag: its profile's qualification.json, else its catalog/verified.json entry. A candidate
+    under releases/ or in catalog/verified.json that no pinned tag names is never read."""
+    verified = json.loads((root / "catalog/verified.json").read_bytes())
+    qualified = {tag: root / release_folder(tag) / "qualification.json" for tag in RECORDS}
+    return {tag: json.loads(path.read_bytes())["inputs"] if path.is_file() else verified[tag]["inputs"]
+            for tag, path in sorted(qualified.items())}
 
 
 def working_tree(root):
@@ -396,8 +404,7 @@ def working_tree(root):
 
 
 def profile_files(root, tag):
-    unit, version = tag.removeprefix("plugin/").split("/v")
-    folder = root / "releases" / unit / version
+    folder = root / release_folder(tag)
     return [p.relative_to(root).as_posix() for p in sorted(folder.rglob("*"))
             if p.is_file() and not p.name.startswith("._")]
 
@@ -418,7 +425,7 @@ def published_drift(root, inputs, record=None, read=None):
         if digest_map({p: None if (data := read(p)) is None else sha(data) for p in inputs[tag]}) != INPUTS[tag]:
             moved.append("inputs")
         folder = profile_files(root, tag)
-        prefix = len(f"releases/{tag.removeprefix('plugin/').replace('/v', '/')}/")
+        prefix = len(release_folder(tag).as_posix()) + 1
         if digest_map({p[prefix:]: None if (data := read(p)) is None else sha(data) for p in folder}) != PROFILE_DIRS[tag]:
             moved.append("release profile")
         if moved:
@@ -525,8 +532,7 @@ def gateway_release_section(checks, root):
     never counted."""
     found = {}
     for tag in sorted(RECORDS):
-        unit, version = tag.removeprefix("plugin/").split("/v")
-        manifest = toml(root / "releases" / unit / version / "plugin.toml")
+        manifest = toml(root / release_folder(tag) / "plugin.toml")
         if any(grant.startswith("gateway.") for grant in manifest.get("grants", [])):
             found[tag] = {"tag_scope": f"plugin/{manifest['id']}/v", "id": manifest["id"],
                           "version": manifest["version"], "platform": manifest.get("platform"),
@@ -556,18 +562,23 @@ def gateway_receipt(checks, gateways):
 
 def gateway_set_fixture(checks, root, work):
     """The gateway set comes from the published tags this card pins: a releases/ folder no pinned tag names, as a
-    local candidate telegram 0.2.0 granting gateway.* would be, is listed as unpublished and never counted."""
-    tree = work / "gateway-set"
-    shutil.copytree(root / "releases", tree / "releases", ignore=shutil.ignore_patterns("._*"))
+    candidate granting gateway.* would be, is listed as unpublished and never counted. The fixture's tree holds
+    the pinned Releases' manifests alone and a candidate of its own, at a pre-release version
+    ci/publish-plugin.py refuses to tag, so no candidate the repository holds can collide with it or join it."""
+    tree, candidate = work / "gateway-set", "plugin/telegram/v0.0.0-ext072-fixture"
+    for tag in RECORDS:
+        manifest = release_folder(tag) / "plugin.toml"
+        (tree / manifest).parent.mkdir(parents=True)
+        shutil.copyfile(root / manifest, tree / manifest)
     published = (root / "releases/telegram/0.1.0/plugin.toml").read_text(encoding="utf-8")
-    candidate = tree / "releases/telegram/0.2.0/plugin.toml"
-    candidate.parent.mkdir()
-    candidate.write_text(published.replace('version = "0.1.0"', 'version = "0.2.0"', 1), encoding="utf-8")
+    manifest = tree / release_folder(candidate) / "plugin.toml"
+    manifest.parent.mkdir()
+    manifest.write_text(published.replace('version = "0.1.0"', 'version = "0.0.0-ext072-fixture"', 1), encoding="utf-8")
     sub = Checks()
     found = gateway_release_section(sub, tree)
     checks.equal("a releases/ folder no pinned published tag names is listed as unpublished, never counted as a "
                  "published gateway package", (found["found"], found.get("unpublished"), sub.failures()),
-                 (sorted(GATEWAYS), ["plugin/telegram/v0.2.0"], []), "gateway-identity")
+                 (sorted(GATEWAYS), [candidate], []), "gateway-identity")
 
 
 def candidate_fixture(checks, root, work):
@@ -578,8 +589,7 @@ def candidate_fixture(checks, root, work):
     fixture still runs."""
     tree = work / "candidates"
     for tag in RECORDS:
-        folder = Path("releases", *tag.removeprefix("plugin/").split("/v"))
-        shutil.copytree(root / folder, tree / folder, ignore=shutil.ignore_patterns("._*"))
+        shutil.copytree(root / release_folder(tag), tree / release_folder(tag), ignore=shutil.ignore_patterns("._*"))
     verified = json.loads((root / "catalog/verified.json").read_bytes())
     verified["plugin/feishu/v0.2.0"] = verified["plugin/feishu/v0.1.0"]
     (tree / "catalog").mkdir()
@@ -1205,9 +1215,10 @@ def scannable(folder):
                   if p.name == "Cargo.toml" or (p.name == "target" and p.is_dir()))
 
 
-def fixtures(checks, root, work, slot):
+def fixtures(checks, root, work, slot, proven):
     """Every fixture that shows a check going red on the fault it guards against, each writing under work, the
-    run's private temporary folder, never under --out. A run a fixture starts starts none of its own."""
+    run's private temporary folder, never under --out. A run a fixture starts starts none of its own. The one
+    that starts cargo runs only when the root lock's provenance held (proven)."""
     private_target_fixture(checks, work)
     if not os.environ.get(NESTED):
         slot_fixture(checks, root, work)
@@ -1217,8 +1228,9 @@ def fixtures(checks, root, work, slot):
             out_scan_fixture(checks, root, work, slot)
     with checks.judged("the core tools carried where git cannot run"):
         carried_fixture(checks, root, work, slot)
-    with checks.judged("a build copy where cargo cannot take it alone"):
-        staging_fixture(checks, root, work)
+    if proven:
+        with checks.judged("a build copy where cargo cannot take it alone"):
+            staging_fixture(checks, root, work)
     with checks.judged("the root lock's provenance", "members"):
         provenance_fixture(checks, root)
     with checks.judged("the case's fetch on a cache with only the host's crates", "members"):
@@ -1235,14 +1247,12 @@ def fixtures(checks, root, work, slot):
         tests_fixture(checks)
 
 
-def workspace_section(checks, root, cargo, report):
-    """The root lock's provenance and what the repository itself states, then, only when that provenance holds,
-    all that cargo answers for the workspace: a lock that fails it stops the run before any crate is downloaded
-    or cargo fetches, resolves or builds anything. report gets the members' receipt ("members"), the graph's
-    ("graph"), the crates left out ("excluded") and the members' test summary ("tests")."""
-    members_report, outside, proven = report["members"], [], False
-    with checks.judged("the root lock", "members"):
-        proven, members_report["lock"] = lock_section(checks, root)
+def workspace_section(checks, root, cargo, report, proven):
+    """What the repository itself states, then, only when the root lock's provenance held (proven), all that
+    cargo answers for the workspace: a lock that fails it stops the run before any crate is downloaded or cargo
+    fetches, resolves or builds anything. report gets the members' receipt ("members"), the graph's ("graph"),
+    the crates left out ("excluded") and the members' test summary ("tests")."""
+    members_report, outside = report["members"], []
     with checks.judged("the members' private targets", "private-target"):
         checks.equal("no member holds a private target directory, at any depth", private_targets(root, MEMBERS),
                      [], "private-target")
@@ -1293,21 +1303,24 @@ def run(root, output):
               "graph": {"card": CARD, "status": "not measured: the workspace graph could not be read"},
               "excluded": [], "tests": {}}
     parity = {"card": CARD}
-    slot, gateways = None, {}
+    slot, gateways, proven = None, {}, False
     try:
         slot = held_slot(root)  # before anything else runs, cargo above all
+        # Before anything that starts cargo, fixtures included: a lock that fails it starts none.
+        with checks.judged("the root lock", "members"):
+            proven, report["members"]["lock"] = lock_section(checks, root)
         # Out of --out and gone before any repository scan, so --out inside the repository changes nothing.
         with tempfile.TemporaryDirectory(prefix="ext072-fixtures-") as work:
-            fixtures(checks, root, Path(work), slot)
+            fixtures(checks, root, Path(work), slot, proven)
         with checks.judged("the published packages' pins", "published-sha"):
             parity["releases"] = published_section(checks, root, phase0)
         with checks.judged("the published gateway packages' identity", "gateway-identity"):
             parity["gateways"] = gateways = gateway_release_section(checks, root)
         with checks.judged("the gateway receipt", "gateway-identity"):
             gateway_receipt(checks, gateways)
-        checks.equal("nothing this run wrote under --out is a crate or a target directory, so the repository scans "
-                     "find the same whether --out is inside the repository or outside it", scannable(output), [])
-        workspace_section(checks, root, cargo, report)
+        workspace_section(checks, root, cargo, report, proven)
+        # After the build, so a target it made under --out, as CARGO_TARGET_DIR there would have it, is found.
+        checks.equal(OUT_SCAN, scannable(output), [])
     finally:
         places = sorted({(str(p), name) for name, p in [
             ("{output}", output), ("{output}", output.resolve()), ("{repo}", root), ("{repo}", root.resolve()),
