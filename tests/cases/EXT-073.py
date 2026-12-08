@@ -1590,6 +1590,7 @@ def lease_fixture(checks, ctx, base):
             files = sorted(p.relative_to(out).as_posix() for p in entries if p.is_file() and not p.is_symlink())
             manifest = json.loads((out / "manifest.json").read_text()) if (out / "manifest.json").is_file() else {}
             found[mode] = {"exit_code": done.returncode, "status": manifest.get("status"), "files": files,
+                           "run_id": manifest.get("run_id"), "host": manifest.get("host", "not recorded"),
                            "token_in": [p.relative_to(out).as_posix() for p in entries if holds(p)] +
                                        [stream for stream, text in (("stdout", done.stdout), ("stderr", done.stderr))
                                         if marker in text],
@@ -1607,6 +1608,13 @@ def lease_fixture(checks, ctx, base):
                      found[m]["token_in"] == [] and "manifest.json" in found[m]["files"]
                      for m in ("passing", "failing")) and
                  "failure.txt" in found["failing"]["files"], "escape", detail=found or error)
+    ids = [found[m].get("run_id") for m in found]
+    checks.check("each ci/check.py run's manifest records a run identity of its own, so a generator tells two runs "
+                 "apart whatever their folders are called, and the K16 host its slot holder names it for",
+                 len(ids) == 3 and all(re.fullmatch(r"[0-9a-f]{32}", str(i)) for i in ids) and len(set(ids)) == 3 and
+                 all(found[m]["host"] == ctx.env.get("YUKI_V4_HOST") for m in found) and
+                 bool(ctx.env.get("YUKI_V4_HOST")), "soft-guidance",
+                 detail={m: {k: found[m].get(k) for k in ("run_id", "host")} for m in found} or error)
     raw = found.get("a tool's raw log", {})
     public_id = "lease-" + sha(marker.encode())[:12]
     moved = next((f for f in raw.get("files", []) if f.startswith(f"logs/{public_id}") and f.endswith("/tool.log")), "")
