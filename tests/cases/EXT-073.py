@@ -825,9 +825,10 @@ def kill_marked(marker):
 
 def process_fixture(checks, ctx, base):
     """A stage interrupted while its command runs; a process group the stage started, its leader gone and a child of
-    it still running; a process the stage did not start whose command line names the stage's place; and a process
-    listing that cannot be read. The stage ends and waits out exactly the groups it started, grandchildren
-    included, before its place is removed; a command line naming the place is a diagnosis, never a reason to end a
+    it still running; a group the stage started whose processes have all exited, its leader not yet reaped; a
+    process the stage did not start whose command line names the stage's place; and a process listing that cannot be
+    read. The stage ends and waits out exactly the groups it started, grandchildren included, before its place is
+    removed; an exited process runs nothing; a command line naming the place is a diagnosis, never a reason to end a
     process; an unreadable listing is an error, never an empty one."""
     lr, found = ctx.lr, {}
     marker = f"ext073-process-{uuid.uuid4().hex[:8]}"
@@ -870,6 +871,31 @@ def process_fixture(checks, ctx, base):
                 "named_left_running": [str(item) for item in place.left_running],
                 "group": leader.pid, "place_removed": not place.work.exists()}
 
+    def exited():
+        # The stage's own group, every process of it exited and its leader not yet reaped, as a side is between its
+        # exit and its reaping. Linux still signals such a group, macOS refuses with EPERM; it runs nothing either way.
+        import handshake_wire
+        place = ctx.place("exited")
+        leader = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+
+        def state():
+            return subprocess.run(["ps", "-o", "stat=", "-p", str(leader.pid)], capture_output=True,
+                                  text=True).stdout.strip()
+        try:
+            deadline = time.monotonic() + 10
+            while not state().startswith("Z") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            seen = {"state": state(), "gone": lr.group_gone(leader.pid),
+                    "alive": handshake_wire.group_alive(leader.pid)}
+            place.groups.append(leader.pid)
+            started = time.monotonic()
+            outcome = refusal(lr, place.reclaim)
+            return dict(seen, reclaim=list(outcome) if outcome[0] == "refused" else ["accepted"],
+                        seconds=round(time.monotonic() - started, 2), place_removed=not place.work.exists(),
+                        named_left_running=[str(item) for item in place.left_running])
+        finally:
+            leader.wait()
+
     def bystander():
         # Not the stage's: another program, as the operator's tail of a log, whose command line names the place.
         place = ctx.place("bystander")
@@ -893,8 +919,8 @@ def process_fixture(checks, ctx, base):
             outcome = refusal(lr, lambda: lr.processes_under(place.work))
         place.reclaim()
         return list(outcome) if outcome[0] == "refused" else ["accepted", outcome[1]]
-    for name, action in (("interrupted", interrupted), ("owned", owned), ("bystander", bystander),
-                         ("unreadable", unreadable)):
+    for name, action in (("interrupted", interrupted), ("owned", owned), ("exited", exited),
+                         ("bystander", bystander), ("unreadable", unreadable)):
         found[name], error = attempt(action)
         found[name] = found[name] or error
     kill_marked(marker)
@@ -908,6 +934,13 @@ def process_fixture(checks, ctx, base):
                  "running", isinstance(got, dict) and got["reclaim"] == ["accepted"] and got["place_removed"] and
                  got["left_after_reclaim"] == [] and any(str(got["group"]) in item for item in
                                                         got["named_left_running"]), "node-server", detail=found)
+    got = found["exited"]
+    checks.check("a process group the stage started whose processes have all exited, its leader not yet reaped, runs "
+                 "nothing: it is seen gone, on Linux and macOS alike, and the stage's reclaim removes its place at "
+                 "once without naming it left running", isinstance(got, dict) and got["state"].startswith("Z") and
+                 got["gone"] is True and got["alive"] is False and got["reclaim"] == ["accepted"] and
+                 got["place_removed"] and got["named_left_running"] == [] and got["seconds"] < 5, "node-server",
+                 detail=found)
     got = found["bystander"]
     checks.check("a process the stage did not start is never ended by its reclaim, though its command line names the "
                  "stage's place: it is named for diagnosis, and the place is still removed",
