@@ -1269,9 +1269,12 @@ def packaging_fixture(checks, ctx, base):
             shutil.rmtree(place.work, ignore_errors=True)
         written = {name: (out / name).read_text(encoding="utf-8") for name in
                    ("package-manifest.json", "build-failure.json") if (out / name).is_file()}
+        # What the build's place keeps of its commands, as a case's evidence takes it.
+        kept = json.dumps([place.describe() for place in places])
         return {"outcome": state if state == "accepted" else [state, str(why)[:600]],
                 "written": {name: {"token": token in text, "public_id": public_id in text}
-                            for name, text in written.items()}}
+                            for name, text in written.items()},
+                "place_records": {"token": token in kept, "public_id": public_id in kept}}
     found = {}
     for label, stand_in, keeps in (("built", wheel(), False), ("failed", wheel(fails=True), False),
                                    ("node_modules beside the wheel", wheel(leaves="node_modules/extra.js"), False),
@@ -1279,14 +1282,26 @@ def packaging_fixture(checks, ctx, base):
         found[label], error = attempt(lambda: build(label.replace(" ", "-"), stand_in, keeps))
         found[label] = found[label] or error
     built, failed = found["built"], found["failed"]
+
+    def recorded():
+        # A Rust build's transcript, which ci/package.py takes from its commands as they ran, through record().
+        path = base / "record.json"
+        package.record(path, [{"command": ["cargo", "build"], "cwd": str(base / "runs" / token / "unit"),
+                               "stderr": f"Compiling in runs/{token}"}])
+        text = path.read_text(encoding="utf-8")
+        return {"token": token in text, "public_id": public_id in text}
+    found["a raw transcript through record()"], error = attempt(recorded)
     checks.check("ci/package.py's success manifest and its build failure, for a unit and an output folder under "
                  "runs/<lease token> as on hjw, name the run's public ID where their commands name the token, in an "
-                 "argument and in the working folder, and never the token",
+                 "argument and in the working folder, and never the token; so do the build place's own records, and "
+                 "a raw transcript, as a Rust build's, written through record()",
                  isinstance(built, dict) and built["outcome"] == "accepted" and
                  built["written"].get("package-manifest.json") == {"token": False, "public_id": True} and
                  isinstance(failed, dict) and failed["outcome"][0] == "refused" and
-                 failed["written"].get("build-failure.json") == {"token": False, "public_id": True},
-                 "escape", detail=found)
+                 failed["written"].get("build-failure.json") == {"token": False, "public_id": True} and
+                 built["place_records"] == failed["place_records"] == {"token": False, "public_id": True} and
+                 found["a raw transcript through record()"] == {"token": False, "public_id": True},
+                 "escape", detail=dict(found, error=error))
     left = found["node_modules beside the wheel"]
     checks.check("ci/package.py scans its whole final package root, as the case's packaging does, before it writes a "
                  "manifest: node_modules beside the wheel and the sdist is refused, naming it, and no manifest is "
