@@ -1478,6 +1478,7 @@ def linux_prefix(ctx, top):
 
 # A case of the lease fixture's: its evidence and its failure name its output folder, and the lease itself.
 LEASE_CASE = '''"""The lease fixture's case: what it writes names its output folder, which the run's lease token names."""
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -1489,9 +1490,15 @@ from case_kit import write  # noqa: E402
 def run(root, output):
     lease = os.environ["YUKI_V4_LEASE"]
     write(output, "paths.json", {"output": str(output), "lease": lease}, [])
-    if os.environ.get("LEASE_FIXTURE_RAW"):  # a tool's own log, written as it is, under a name of the token's
-        (output / "logs" / lease).mkdir(parents=True)
-        (output / "logs" / lease / "tool.log").write_text(f"cwd {output}, lease {lease}\\n", encoding="utf-8")
+    if os.environ.get("LEASE_FIXTURE_RAW"):
+        # A tool's own log, written as it is under a name of the token's, beside a folder the public ID already
+        # names, and a link to the log's folder.
+        logs, public = output / "logs", "lease-" + hashlib.sha256(lease.encode()).hexdigest()[:12]
+        (logs / lease).mkdir(parents=True)
+        (logs / lease / "tool.log").write_text(f"cwd {output}, lease {lease}\\n", encoding="utf-8")
+        (logs / public).mkdir()
+        (logs / public / "earlier.log").write_text("written under the public ID\\n", encoding="utf-8")
+        (logs / "latest").symlink_to(logs / lease)
     if os.environ.get("LEASE_FIXTURE_FAIL"):
         raise RuntimeError(f"stopped in {output} holding {lease}")
     return "report.json", {"status": "PASS", "output": str(output), "lease": lease}
@@ -1524,6 +1531,14 @@ def lease_fixture(checks, ctx, base):
 
     marker = uuid.uuid4().hex  # synthetic, shaped as a lease token; never this run's own
 
+    def holds(path):
+        """Whether an entry of the evidence holds the token: in its name, its link's target or its bytes."""
+        if marker in path.name:
+            return True
+        if path.is_symlink():
+            return marker in os.readlink(path)
+        return path.is_file() and marker.encode() in path.read_bytes()
+
     def nested():
         copy = base / "root"
         for relative in ("ci/check.py", "ci/v4/case_kit.py"):
@@ -1539,12 +1554,15 @@ def lease_fixture(checks, ctx, base):
             env.update(YUKI_V4_LEASE=marker, **flag)
             done = subprocess.run([sys.executable, "-I", str(copy / "ci/check.py"), "LEASE-FIXTURE", "--out", str(out)],
                                   cwd=copy, env=env, capture_output=True, text=True, timeout=120)
-            files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
+            entries = [Path(folder, name) for folder, dirs, names in os.walk(out) for name in dirs + names]
+            files = sorted(p.relative_to(out).as_posix() for p in entries if p.is_file() and not p.is_symlink())
             manifest = json.loads((out / "manifest.json").read_text()) if (out / "manifest.json").is_file() else {}
             found[mode] = {"exit_code": done.returncode, "status": manifest.get("status"), "files": files,
-                           "token_in": [f for f in files if marker in f or marker.encode() in (out / f).read_bytes()] +
+                           "token_in": [p.relative_to(out).as_posix() for p in entries if holds(p)] +
                                        [stream for stream, text in (("stdout", done.stdout), ("stderr", done.stderr))
                                         if marker in text],
+                           "earlier": next((Path(out, f).read_text() for f in files if f.endswith("/earlier.log")),
+                                           None),
                            "failure": (out / "failure.txt").read_text()[-600:] if (out / "failure.txt").is_file()
                            else None}
         return found
@@ -1559,12 +1577,15 @@ def lease_fixture(checks, ctx, base):
                  "failure.txt" in found["failing"]["files"], "escape", detail=found or error)
     raw = found.get("a tool's raw log", {})
     public_id = "lease-" + sha(marker.encode())[:12]
+    moved = next((f for f in raw.get("files", []) if f.startswith(f"logs/{public_id}") and f.endswith("/tool.log")), "")
     checks.check("a file of the run's evidence that holds the lease token as a tool wrote it, in its bytes and in its "
                  "folder's name, is rewritten with the public run ID before anything is bundled, and the run fails "
-                 "naming it: no raw file holding the token stays in the output hjw sends back",
-                 bool(raw) and raw["token_in"] == [] and raw["exit_code"] != 0 and raw["status"] == "FAIL" and
-                 f"logs/{public_id}/tool.log" in raw["files"] and f"logs/{public_id}/tool.log" in
-                 (raw["failure"] or ""), "escape", detail=found or error)
+                 "naming it: no raw file holding the token stays in the output hjw sends back, a folder the public ID "
+                 "already names is kept as it was, and a link whose target holds the token is pointed at the "
+                 "redacted target", bool(raw) and raw["token_in"] == [] and raw["exit_code"] != 0 and
+                 raw["status"] == "FAIL" and bool(moved) and moved in (raw["failure"] or "") and
+                 f"logs/{public_id}/earlier.log" in raw["files"] and raw["earlier"] == "written under the public ID\n",
+                 "escape", detail=found or error)
     return found or error
 
 
