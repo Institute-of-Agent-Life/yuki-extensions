@@ -26,18 +26,24 @@ class Stderr:
         self.done = asyncio.ensure_future(self._read(stream))
 
     async def _read(self, stream):
-        line = bytearray()
+        # cut: the line read so far began in a diagnostic already kept, so its rest, up to its newline, is that
+        # diagnostic's too and never a line of its own.
+        line, cut = bytearray(), False
         while chunk := await stream.read(KEEP):
             line += chunk
             *lines, rest = line.split(b"\n")
             for whole in lines:
-                self._line(bytes(whole))
+                if cut:
+                    self._keep(bytes(whole) + b"\n")
+                    cut = False
+                else:
+                    self._line(bytes(whole))
             line = bytearray(rest)
             if len(line) > KEEP:  # far longer than any receipt: a diagnostic, kept as its tail
                 self._keep(bytes(line))
-                line = bytearray()
+                line, cut = bytearray(), True
         if line:
-            self._line(bytes(line))
+            self._keep(bytes(line)) if cut else self._line(bytes(line))
 
     def _line(self, raw):
         try:
