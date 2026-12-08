@@ -1653,12 +1653,37 @@ def calibration_fixture(checks, ctx):
             found = calibration_problems(changed)
             claims[name] = {"refused": any(word in problem for problem in found), "problems": found[:4]}
         claims["the committed receipts"] = calibration_problems(receipts)
+        # The merge gate's Linux: the Mac's Docker platform, linux-aarch64, a host of its own beside the Mac.
+        docker = copy.deepcopy(receipts)
+        docker["cards"]["CORE-061"]["hosts"]["mac-linux"] = dict(
+            copy.deepcopy(receipts["cards"]["CORE-061"]["hosts"]["mac"]), os="linux", arch="aarch64")
+        wrong = copy.deepcopy(docker)
+        wrong["cards"]["CORE-061"]["hosts"]["mac-linux"]["arch"] = "x86_64"
+        claims["the Mac's Docker Linux"] = {
+            "names": {"the Mac": host_id({"name": "mac", "platform": "macos"}),
+                      "the Mac's Docker Linux": host_id({"name": "mac", "platform": "linux"}),
+                      "hjw's Linux": host_id({"name": "hjw", "platform": "linux"})},
+            "platforms": {"the Mac": os_arch({"os": "darwin", "arch": "arm64"}),
+                          "the Mac's Docker Linux": os_arch({"os": "linux", "arch": "aarch64"}),
+                          "hjw's Linux": os_arch({"os": "linux", "arch": "x86_64"})},
+            "receipt on linux-aarch64": calibration_problems(docker),
+            "receipt on x86_64": calibration_problems(wrong)}
         return claims
     claims, error = attempt(compute)
     claims = claims or {}
     for name in CLAIMS:
         checks.check(f"calibration receipts claiming {name} are refused, naming it",
                      claims.get(name, {}).get("refused") is True, "soft-guidance", detail=claims.get(name) or error)
+    docker = claims.get("the Mac's Docker Linux") or {}
+    checks.check("the Mac's Docker platform, the merge gate's linux-aarch64, is a host of its own: mac-linux beside "
+                 "mac and hjw-linux, whose receipt is checked against linux-aarch64 and refused on another platform",
+                 bool(docker) and docker["names"] == {"the Mac": "mac", "the Mac's Docker Linux": "mac-linux",
+                                                      "hjw's Linux": "hjw-linux"} and
+                 docker["platforms"] == {"the Mac": "macos-arm64", "the Mac's Docker Linux": "linux-aarch64",
+                                         "hjw's Linux": "linux-x86_64"} and
+                 docker["receipt on linux-aarch64"] == [] and
+                 any("platform" in problem for problem in docker["receipt on x86_64"]), "soft-guidance",
+                 detail=docker or error)
     checks.check("the committed receipts claim nothing they do not hold", claims.get("the committed receipts",
                  ["not run"]) == [], "soft-guidance", detail=claims.get("the committed receipts") or error)
     return claims or error
