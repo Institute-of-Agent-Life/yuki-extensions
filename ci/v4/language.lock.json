@@ -10,6 +10,21 @@
     "implementation": "cpython",
     "version": "3.12",
     "uv": "0.12.0",
+    "approved": {
+      "note": "uv is approved by the very file, before anything runs it, never by its version string: a uv whose SHA-256 is listed here for this platform. The place then runs that file alone, by its absolute path.",
+      "macos-arm64": {
+        "uv_sha256": "f812c287f194e090fe7e34d28b17d86e96d1f475cc4f8ab687c666ac6e540c99",
+        "source": "the Mac's uv 0.12.0 (b88d7c5c4 2026-07-28 aarch64-apple-darwin), read 2026-12-07"
+      },
+      "linux-x86_64": {
+        "uv_sha256": null,
+        "pending": "hjw is not reachable from this card; its first Linux run records the digest"
+      },
+      "linux-arm64": {
+        "uv_sha256": null,
+        "pending": "the Mac's Docker Linux arm64 image holds no uv yet"
+      }
+    },
     "build_closure": "ci/tooling.lock.json"
   },
   "node": {

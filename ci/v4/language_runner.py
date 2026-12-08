@@ -125,11 +125,17 @@ def registered_toolchains(cfg):
 
 
 def approve(found, lock, cfg):
-    """Marks Node approved or not by the very file, before anything runs it. Where the language lock names this
-    platform's Node prefix, a node at <prefix>/bin/node when this host's roots register <prefix>/bin, and never a node
-    in another folder the roots register, as Cargo's; else a node with the SHA-256 the lock approves. npm is approved
-    when it is the npm-cli.js of that same Node install, with the lock's digest where the lock names one. A version
-    string approves nothing."""
+    """Marks uv, Node and npm approved or not by the very file, before anything runs it. uv by the SHA-256 the lock
+    approves for this platform. Where the language lock names this platform's Node prefix, a node at
+    <prefix>/bin/node when this host's roots register <prefix>/bin, and never a node in another folder the roots
+    register, as Cargo's; else a node with the SHA-256 the lock approves. npm is approved when it is the npm-cli.js of
+    that same Node install, with the lock's digest where the lock names one. A version string approves nothing."""
+    uv = found.get("uv")
+    if uv is not None:
+        approved = lock["python"].get("approved", {}).get(platform_key(), {})
+        by_digest = uv["sha256"] is not None and uv["sha256"] == approved.get("uv_sha256")
+        uv.update(approved=by_digest, approved_by=(
+            f"the SHA-256 the language lock approves for {platform_key()}" if by_digest else None))
     approvals = lock["node"].get("approved", {}).get(platform_key(), {})
     node, npm = found.get("node"), found.get("npm")
     prefix = Path(approvals["prefix"]) if approvals.get("prefix") else None
@@ -157,6 +163,10 @@ def require(found):
     if unapproved:
         raise Refused("toolchains neither this host's registered toolchain nor approved by the language lock, so "
                       "none of them ran: " + ", ".join(unapproved) + "; a version string approves nothing")
+    failed = [f"{name} at {t['real']} exited {t['probe_exit']}" for name, t in found.items()
+              if t.get("probe_exit") not in (None, 0)]
+    if failed:
+        raise Refused("toolchains whose --version failed, so the path runs none of them: " + ", ".join(failed))
     wrong = {name: (t["version"], t["locked"]) for name, t in found.items() if not t["matches"]}
     if wrong:
         raise Refused("toolchains other than the lock pins: " + ", ".join(
@@ -305,6 +315,11 @@ def processes_under(path):
     return [f"{pid} {args}" for pid, _, args in process_table() if str(path) in args and pid != os.getpid()]
 
 
+# The tools a place runs by name. Each is resolved to one absolute file, verified, and then run by that path alone,
+# whatever the PATH or working folder: npm as the approved node running the npm-cli.js beside it.
+TOOLS = ("uv", "node", "npm")
+
+
 class Place:
     """One stage's place: a new folder under the controlled TMPDIR, the environment its tools get, and what the
     stage must not change outside it. Refused when env, its npm configuration read as npm reads it, sends a cache, a
@@ -339,7 +354,13 @@ class Place:
         self.env = {k: v for k, v in env.items() if k not in lock["stripped_env"] and k not in carrying}
         self.env.update(lock["stage_env"])
         self.env.update(private_env(self.work))
+        if "PATH" in self.env:
+            # A relative entry, an empty one too, is read against this process's folder once, as shutil.which
+            # reads it: a child would read it against its own working folder, which a unit's files fill.
+            self.env["PATH"] = os.pathsep.join(os.path.abspath(entry or os.curdir)
+                                               for entry in self.env["PATH"].split(os.pathsep))
         self.home = Path(self.env["HOME"])
+        self.verified = {}  # each tool of TOOLS that passed require(), as the argv that runs it
         self.commands, self.reclaimed, self.left_running, self.groups, self.naming = [], False, [], [], []
         self.meter = None  # run_stage's, while the stage runs
         self.places = default_places(self.home, self.env, lock)
@@ -361,8 +382,11 @@ class Place:
         """argv in its own process group, with the place's environment; the group must be empty once it exits.
         Whatever ends the wait, a timeout, Ctrl-C or another exception, the group is ended and seen gone first. The
         record the place keeps, and a failure's, name the run's lease by its public ID, in the command, its working
-        folder and its output alike; what this returns is the command's own output."""
+        folder and its output alike; what this returns is the command's own output. A command named by a tool of
+        TOOLS runs the file that tool was verified as, never what PATH finds."""
         command = [str(a) for a in argv]
+        if command and command[0] in TOOLS:
+            command = [*self.tool(command[0]), *command[1:]]
         start = time.perf_counter()
         process = subprocess.Popen(command, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -391,39 +415,44 @@ class Place:
 
     def toolchains(self, need=("python", "uv", "node", "npm")):
         """Each tool the path uses, as the place's PATH finds it: its path, the file it resolves to and that file's
-        SHA-256, its version and the version the lock pins, and for Node and npm whether the lock or this host's roots
-        approve the very file. Node and npm are judged before anything runs them: one not approved never runs, not
-        even for --version. What runs, runs as the stage's other children do."""
+        SHA-256, its version and the version the lock pins, and for uv, Node and npm whether the lock or this host's
+        roots approve the very file. They are judged before anything runs them: one not approved never runs, not even
+        for --version. An approved one's --version runs by its absolute file, as the stage's other children do, and
+        must exit 0. A tool that passes all of it is verified: the place runs it by that file from then on. CPython
+        comes last, as uv, once verified, may be asked for it."""
         lock = self.lock
         locked = {"python": lock["python"]["version"], "uv": lock["python"]["uv"], "node": lock["node"]["version"],
                   "npm": lock["node"]["npm"]}
-        found = {}
-        for name in need:
-            entry = found[name] = {"locked": locked[name], "path": None, "real": None, "sha256": None,
-                                   "version": None}
-            if name == "python":
-                try:
-                    path = interpreter(lock, self)
-                except Refused as refused:
-                    path, entry["refused"] = None, str(refused)
-            else:
-                path = shutil.which(name, path=self.env.get("PATH"))
-            if path:
+        found = {name: {"locked": locked[name], "path": None, "real": None, "sha256": None, "version": None}
+                 for name in need}
+        for name, entry in found.items():
+            if name != "python" and (path := shutil.which(name, path=self.env.get("PATH"))):
                 real = Path(path).resolve()
                 entry.update(path=str(path), real=str(real), sha256=sha256(real))
         approve(found, lock, self.cfg)
         for name, entry in found.items():
-            if entry["path"] is None or entry.get("approved") is False:
-                pass
-            elif name == "python":
+            if name == "python" or entry["path"] is None or entry.get("approved") is not True:
+                continue
+            argv = [found["node"]["real"], entry["real"]] if name == "npm" else [entry["real"]]
+            done = self.run([*argv, "--version"], self.work, timeout=60, check=False)
+            text = (done["stdout"] or done["stderr"]).strip()
+            match = re.search(r"(\d+\.\d+\.\d+)", text)
+            entry.update(version=match[1] if match else text, probe_exit=done["exit_code"])
+            if done["exit_code"] == 0 and entry["version"] == locked[name]:
+                self.verified[name] = argv
+        if "python" in found:
+            entry = found["python"]
+            try:
+                path = interpreter(lock, self)
+            except Refused as refused:
+                path, entry["refused"] = None, str(refused)
+            if path:
+                real = Path(path).resolve()
+                entry.update(path=str(path), real=str(real), sha256=sha256(real))
                 implementation, release = identity(entry["path"], self)
                 entry.update(version=".".join(release.split(".")[:2]) if release else None, release=release,
                              implementation=implementation)
-            else:
-                done = self.run([entry["path"], "--version"], self.work, timeout=60, check=False)
-                text = (done["stdout"] or done["stderr"]).strip()
-                match = re.search(r"(\d+\.\d+\.\d+)", text)
-                entry["version"] = match[1] if match else text
+        for name, entry in found.items():
             entry["matches"] = entry["version"] == locked[name] and (
                 name != "python" or entry.get("implementation") == lock["python"]["implementation"])
         return found
@@ -431,6 +460,12 @@ class Place:
     def require(self, need):
         """The tools need names, as this place's PATH finds them, refused unless the lock pins and approves them."""
         return require(self.toolchains(need))
+
+    def tool(self, name):
+        """The argv that runs name, one of TOOLS: the absolute files it was verified as, verified now if not yet."""
+        if name not in self.verified:
+            self.require(("node", "npm") if name == "npm" else (name,))
+        return self.verified[name]
 
     def npm_dirs(self, cwd):
         """npm's cache and logs folders as the installed npm resolves them in cwd, from every source of its

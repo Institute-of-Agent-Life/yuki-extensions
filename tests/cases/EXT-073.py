@@ -724,7 +724,7 @@ def escape_fixtures(checks, ctx, base):
                 if place is not None:
                     place.reclaim()
             found[label] = {"outcome": outcome[:1] if outcome[0] == "accepted" else outcome,
-                            "commands": [" ".join(c["command"][:2]) for c in seen],
+                            "commands": [" ".join(c["tool"][:2]) for c in seen],
                             "outside written": sorted(p.name for p in outside.rglob("*"))}
         return found
     npm, error = attempt(effective)
@@ -1229,9 +1229,10 @@ def package_fixture(checks, ctx, base):
         (base / "pinned" / ".python-version").write_text("3.7.17\n", encoding="utf-8")
         env = {k: v for k, v in ctx.env.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH", "UV_PYTHON")}
         env["UV_PYTHON_DOWNLOADS"] = "never"
-        subprocess.run(["uv", "lock", "--offline", "--python", sys.executable], cwd=unit, env=env, check=True,
+        uv = ctx.toolchains["uv"]["real"]  # the file the run verified, as the place runs it
+        subprocess.run([uv, "lock", "--offline", "--python", sys.executable], cwd=unit, env=env, check=True,
                        capture_output=True)
-        plain = subprocess.run(["uv", "build", "--no-sources", "--out-dir", str(base / "pinned/plain")], cwd=unit,
+        plain = subprocess.run([uv, "build", "--no-sources", "--out-dir", str(base / "pinned/plain")], cwd=unit,
                                env=env, capture_output=True, text=True)
         state, built = refusal(ctx.lr, lambda: package.build(repo, "alpha", base / "pinned/built"))
         return {"plain_uv_build": {"exit_code": plain.returncode, "stderr": plain.stderr[-600:]},
@@ -1369,16 +1370,23 @@ def recorder(real, seen):
     """subprocess as a module sees it, with every build command, uv's, npm's, Node's or Cargo's, recorded with its
     environment and stopped before it runs; the reads the path makes for itself, version probes and npm's reading of
     its own configuration among them, run. Nothing of a fixture's that should be refused ever builds."""
-    def probe(argv):
+    def named(argv):
+        """argv as the tool it runs: npm where Node runs npm's npm-cli.js, as the place runs a verified npm."""
         argv = [str(a) for a in (argv if isinstance(argv, (list, tuple)) else [argv])]
-        return (Path(argv[0]).name not in ("uv", "npm", "node", "cargo") or argv[-1:] == ["--version"] or
-                (Path(argv[0]).name == "npm" and argv[1:3] == ["config", "list"]))
+        if Path(argv[0]).name == "node" and argv[1:2] and Path(argv[1]).name == "npm-cli.js":
+            return ["npm", *argv[2:]]
+        return [Path(argv[0]).name, *argv[1:]]
+
+    def probe(argv):
+        tool = named(argv)
+        return (tool[0] not in ("uv", "npm", "node", "cargo") or tool[-1:] == ["--version"] or
+                tool[:3] == ["npm", "config", "list"])
 
     def stopped(argv, **kwargs):
         env = kwargs.get("env") or os.environ
-        seen.append({"command": [str(a) for a in argv], "HOME": env.get("HOME"),
+        seen.append({"command": [str(a) for a in argv], "tool": named(argv), "HOME": env.get("HOME"),
                      "UV_CACHE_DIR": env.get("UV_CACHE_DIR")})
-        raise Stop(seen[-1]["command"])
+        raise Stop(seen[-1]["tool"])
 
     class Popen(real.Popen):
         def __init__(self, argv, *args, **kwargs):
@@ -1437,11 +1445,10 @@ FAKE = ("#!/bin/sh\necho \"$(basename \"$0\") $* lease=${{YUKI_V4_LEASE:+held}}\
 
 
 def toolchain_fixture(checks, ctx, base):
-    """A node, an npm and a uv first on PATH, stand-ins that print the pinned versions. node and npm are neither this
-    host's registered toolchain nor the approved digest: the run's own toolchain probe and the static web path refuse
-    them before either runs, even for --version. uv, which the lock pins by version, runs, and only with a stage's
-    private environment, never with the run's K16 lease. On Linux, Node is approved only under the Node prefix the
-    language lock names, never in another folder the host's roots register, as Cargo's."""
+    """A node, an npm and a uv first on PATH, stand-ins that print the pinned versions. None is this host's
+    registered toolchain or the approved digest: the run's own toolchain probe and the static web path refuse them
+    before any runs, even for --version. On Linux, Node is approved only under the Node prefix the language lock
+    names, never in another folder the host's roots register, as Cargo's."""
     lr = ctx.lr
     fake = base / "bin"
     fake.mkdir(parents=True)
