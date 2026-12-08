@@ -246,9 +246,15 @@ def stage_checks(checks, ctx, name, record, value):
     checks.check(f"the {name} stage passes K16 by its one verdict: every observation of the host, its own marks "
                  "included, within H, nothing missing, its record valid", record["verdict"]["status"] == "pass",
                  detail={"verdict": record["verdict"]["problems"],
-                         **{k: record.get(k) for k in ("peak_observed", "peak_with_marks", "status")}},
-                 observed={k: record.get(k) for k in ("pre_stage", "peak_observed", "peak_with_marks", "post_stage",
-                                                      "post_cleanup")})
+                         **{k: record.get(k) for k in ("peak_observed", "sampler_peak_observed", "status")}},
+                 observed={k: record.get(k) for k in ("pre_stage", "peak_observed", "sampler_peak_observed",
+                                                      "post_stage", "post_cleanup")})
+    rows = [o.get("bytes") for o in record.get("observations") or []] + \
+        [row.get("host") for row in record.get("categories") or []]
+    checks.check(f"the {name} stage publishes as its peak_observed the largest of every observation it recorded, its "
+                 "own marks included", bool(rows) and None not in rows and record.get("peak_observed") == max(rows),
+                 detail={"peak_observed": record.get("peak_observed"), "largest_row": max(
+                     (r for r in rows if isinstance(r, int)), default=None)})
     checks.check(f"the {name} stage's place is gone after it, and its build environments with it",
                  record["place"]["reclaimed"] and not Path(record["place"]["work"]).exists(),
                  detail=record["place"])
@@ -1140,7 +1146,7 @@ def verdict_fixture(checks, ctx, base):
                                category="python_build", interval=0.05)
         # Astra's record: the stage's row over H unmarked, the sampler's row after it marked.
         direct = lr.judge({"status": "pass", "problems": [], "observations": [{"at": "during", "bytes": h // 2}],
-                           "peak_observed": h // 2, "peak_with_marks": h // 2,
+                           "peak_observed": h // 2,
                            "categories": [{"host": h + 1, "categories": {}},
                                           {"host": 123, "mark": "node_modules installed", "categories": {}}],
                            "marks": [{"mark": "node_modules installed", "host": 123}]}, ctx.policy, "python_build")
@@ -1154,27 +1160,34 @@ def verdict_fixture(checks, ctx, base):
             view = types.SimpleNamespace(stages=stages, whole=dict(getattr(ctx, "whole", {})), cfg=ctx.cfg,
                                          context=ctx.context)
             receipts[label] = own_receipt(view)["status"]
-        return {"timed_peak": record["peak_observed"], "peak_with_marks": record["peak_with_marks"],
-                "verdict": record["verdict"], "receipts": receipts,
-                "raced": {"timed_peak": race["peak_observed"], "peak_with_marks": race["peak_with_marks"],
-                          "rows": [(row["host"], row.get("mark")) for row in race["categories"]],
+        def peaks(stage):
+            """The sampler's largest observation, as budget.stage recorded it, and the peaks the record publishes."""
+            return {"timed": max(o["bytes"] for o in stage["observations"]), "published": stage["peak_observed"],
+                    "sampler": stage.get("sampler_peak_observed")}
+        return {**peaks(record), "verdict": record["verdict"], "receipts": receipts,
+                "raced": {**peaks(race), "rows": [(row["host"], row.get("mark")) for row in race["categories"]],
                           "verdict": race["verdict"]["status"]},
                 "direct": direct["status"]}
     outcome, error = attempt(compute)
     outcome = outcome or {}
     h = ctx.policy["hard_limit_bytes"]
     checks.check("a stage whose own extra observation is over H fails by its one verdict, though every timed "
-                 "observation is within H", bool(outcome) and outcome["timed_peak"] <= h and
+                 "observation is within H", bool(outcome) and outcome["timed"] <= h and
                  outcome["verdict"]["status"] == "fail" and
                  outcome["verdict"]["problems"] == [f"an observation of the host is over H: {h + 1} > {h}"],
                  "soft-guidance", detail=outcome or error)
     raced = outcome.get("raced", {})
     checks.check("a stage's own observation over H fails it even when the sampler observes between that observation "
-                 "and its mark: the mark is written with the observation, and the peak and the verdict come from every "
-                 "row the stage observed, marked or not", bool(raced) and raced["timed_peak"] <= h and
-                 (h + 1, "the stage's largest moment") in raced["rows"] and raced["peak_with_marks"] == h + 1 and
+                 "and its mark: the mark is written with the observation, and the verdict comes from every row the "
+                 "stage observed, marked or not", bool(raced) and raced["timed"] <= h and
+                 (h + 1, "the stage's largest moment") in raced["rows"] and
                  raced["verdict"] == "fail" and outcome["direct"] == "fail", "soft-guidance",
                  detail=outcome or error)
+    checks.check("a stage publishes as its peak_observed the largest of every row it recorded, its own marked "
+                 "observation over H included, the value its verdict judges against H; the sampler's own peak stays "
+                 "beside it as sampler_peak_observed", bool(raced) and all(
+                     seen["published"] == h + 1 and seen["sampler"] == seen["timed"] <= h
+                     for seen in (outcome, raced)), "soft-guidance", detail=outcome or error)
     checks.check("this run's receipt is measured only when the Python, connector and static web stages all passed "
                  "whole", outcome.get("receipts") == {"the connector stage alone": "failed",
                                                       "one of the three failed": "failed",
