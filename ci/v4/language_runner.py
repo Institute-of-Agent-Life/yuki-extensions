@@ -611,8 +611,11 @@ def formal_place(name, root=ROOT, scope=(), env=None):
 
 def measuring_roots(budget, cfg):
     """What budget.observe_host(cfg) walks, as (label, path): each measured root this side reaches, and each
-    registered repository with its linked worktrees, as git lists them."""
+    registered repository with its linked worktrees, as git lists them. In a container whose slot holder answers
+    for the host, as in the Mac's Docker Linux, the repositories are not there: the holder walks them, outside."""
     found = [(f"the measured root {top}", Path(top)) for top in cfg["measured"] if not top.startswith("wsl://")]
+    if os.environ.get(budget.OBSERVER) and cfg["name"] == budget.current_host():
+        return found
     for name, repo in cfg["repos"].items():
         trees = budget.inventory.worktrees(repo) if (Path(repo) / ".git").exists() else None
         if trees is None:
