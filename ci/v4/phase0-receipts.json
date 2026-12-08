@@ -6,9 +6,9 @@
   "policy": {
     "repo": "yuki-core",
     "path": "ci/v4/budget-policy.json",
-    "commit": "168f24f92cf4f0853cb7fc20576b5fac3008f247",
+    "commit": "d22e027cd28b15a144bc935d1c0f1eaf41ca8cc6",
     "sha256": "d5b5c208504f5c941779c5baf970e6ef66530e79989a73010fbdb4b8279fd075",
-    "roots_sha256": "2e44a9509e079aaf83640bb0912a46dbaf04cf9be6af57d339d8565922aa6a3d",
+    "roots_sha256": "96003300c7aafde5edf4710e7c223bf67bc49e5b4866d8b67a27b701ef64baac",
     "unchanged_at": "be53e33bcebd5a840603b58cbf62b97b49d12e2a",
     "note": "each host keeps the policy SHA-256 it was measured under, with where that is read; a proposal that moves the policy leaves them as they are"
   },
