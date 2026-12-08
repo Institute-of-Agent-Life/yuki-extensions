@@ -1138,6 +1138,52 @@ DESKTOP_OUTPUT = {"node_modules/electron/dist/Electron": 3 << 20, "out/renderer/
                   "dist/mac-arm64/Yuki.app/Contents/Info.plist": 1 << 20}
 
 
+# The host's total a slot holder outside a container answers with, in the container fixture.
+HELD_TOTAL = 1234567
+# A run in a container, as in the Mac's Docker Linux, where the registered repositories are not mounted: once with
+# its environment naming the holder that answers for the host, once without. A child process of its own, so the
+# case's stages keep their environment.
+CONTAINER_METER = r"""
+import json, os, sys
+from pathlib import Path
+root, roots, workspace, own = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], sys.argv[4]
+sys.path[:0] = [root + "/ci/v4", root + "/ci"]
+from case_kit import core
+budget = core().budget
+import language_runner as lr
+cfg = budget.host(roots, "fixture", workspace)
+found = {}
+for name in ("answered by the holder", "no holder"):
+    if name == "no holder":
+        os.environ.pop(budget.OBSERVER)
+    try:
+        meter = lr.Meter(budget, cfg, None, lr.load_lock(), own=[Path(own)])
+        found[name] = {"total": meter(), "coverage": meter.coverage}
+    except lr.Refused as error:
+        found[name] = {"refused": str(error)}
+print(json.dumps(found))
+"""
+
+
+def in_container(ctx, roots, workspace, own, observer):
+    """What a Meter in a container finds, where no registered repository of roots is there, while the slot holder
+    outside answers HELD_TOTAL for the host in observer; and what it finds with no holder to ask."""
+    budget, stop = ctx.budget, threading.Event()
+    observer.mkdir()
+    holder = threading.Thread(target=budget.answer_observations, args=(observer, lambda: HELD_TOTAL, stop),
+                              daemon=True)
+    holder.start()
+    env = {k: v for k, v in ctx.env.items() if k != "YUKI_V4_LEASE"}
+    env.update({budget.OBSERVER: str(observer), "YUKI_V4_HOST": "fixture"})
+    try:
+        done = subprocess.run([sys.executable, "-c", CONTAINER_METER, str(ctx.root), json.dumps(roots), str(workspace),
+                               str(own)], env=env, capture_output=True, text=True, timeout=300)
+    finally:
+        stop.set()
+        holder.join()
+    return json.loads(done.stdout) if done.returncode == 0 and done.stdout.strip() else {"failed": done.stderr[-800:]}
+
+
 def plant(top, files):
     for relative, size in files.items():
         (top / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -1166,13 +1212,15 @@ def desktop_fixture(checks, ctx, base):
         for top in ("controlled", "env"):
             (workspace / top).mkdir()
 
-        def host(repos):
-            roots = {"hosts": {"fixture": {
+        def layout(repos, at="{workspace}/"):
+            return {"hosts": {"fixture": {
                 "platforms": {budget.platform_name(): {"controlled_root": "{workspace}/controlled",
                                                        "env_root": "{workspace}/env"}},
-                "repos": {key: "{workspace}/" + names[key] for key in repos}, "protected": [], "toolchains": [],
+                "repos": {key: at + names[key] for key in repos}, "protected": [], "toolchains": [],
                 "archive": "{workspace}/archive", "lock": "{workspace}/controlled/lock", "scan": [], "reasons": {}}}}
-            return budget.host(roots, "fixture", workspace)
+
+        def host(repos):
+            return budget.host(layout(repos), "fixture", workspace)
 
         def total(cfg, found=workspace, **kw):
             return lr.Meter(budget, cfg, found, ctx.lock, **kw)()
@@ -1193,6 +1241,8 @@ def desktop_fixture(checks, ctx, base):
         found["output counted"] = total(registered, accounted=[output])
         shutil.rmtree(workspace / names["desktop"] / ".git")
         found["desktop checkout unreadable"] = list(refusal(lr, lambda: total(registered)))
+        found["in a container"] = in_container(ctx, layout(names, "{workspace}/outside the container/"), workspace,
+                                               run, base / "observer")
         return dict(found, planted=planted)
     outcome, error = attempt(compute)
     outcome = outcome or {}
@@ -1213,6 +1263,14 @@ def desktop_fixture(checks, ctx, base):
                  "desktop-total", detail=outcome or error)
     checks.check("a registered Desktop checkout git cannot read is refused, never counted as zero",
                  refused("desktop checkout unreadable"), "desktop-total", detail=outcome or error)
+    inside = outcome.get("in a container") or {}
+    held, alone = inside.get("answered by the holder") or {}, inside.get("no holder") or {}
+    checks.check("in a container whose slot holder answers for the host, as in the Mac's Docker Linux, the registered "
+                 "checkouts it cannot see are the holder's to walk: the total is the holder's and the run's own folder "
+                 "lies in a measured root; with no holder to ask, they are refused", held.get("total") == HELD_TOTAL
+                 and bool(held.get("coverage")) and all(held["coverage"].values()) and
+                 "git cannot read the registered repository" in str(alone.get("refused")), "desktop-total",
+                 detail=inside or error)
     checks.check("a folder the run writes outside every root the host measures is counted in each observation",
                  bool(outcome) and outcome["output counted"] - outcome["output apart"] >= 1 << 20, "desktop-total",
                  detail=outcome or error)
