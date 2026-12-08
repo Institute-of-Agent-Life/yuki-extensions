@@ -270,35 +270,58 @@ def untracked(root, scope):
 
 
 def group_gone(pgid):
-    """No process of group pgid runs any more; one that exited and waits to be reaped runs nothing."""
+    """No process of group pgid runs any more; one that exited and waits to be reaped runs nothing. Raises
+    handshake_wire.Unconfirmed when killpg still finds the group and the process table cannot be read."""
     from handshake_wire import group_alive
     return not group_alive(pgid)
 
 
 def end_group(pgid, leader=None, grace=5.0):
     """Ends process group pgid, SIGTERM first and SIGKILL after grace seconds, until no process of it runs; then
-    reaps its leader when it is ours. Refused when one still runs."""
+    reaps its leader when it is ours. A group the process table cannot show is signalled and waited out all the
+    same, until killpg no longer finds it. Refused when one still runs, or its end cannot be confirmed, after both."""
+    from handshake_wire import Unconfirmed
+    why = None
+
+    def gone():
+        nonlocal why
+        try:
+            why = None
+            return group_gone(pgid)
+        except Unconfirmed as error:
+            why = error
+            return False
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 10.0)):
-        if group_gone(pgid):
+        if gone():
             break
         try:
             os.killpg(pgid, sig)
         except (ProcessLookupError, PermissionError):
-            pass  # group_gone decides
+            pass  # gone() decides
         deadline = time.monotonic() + wait
-        while not group_gone(pgid) and time.monotonic() < deadline:
+        while not gone() and time.monotonic() < deadline:
             time.sleep(0.05)
     else:
-        if not group_gone(pgid):
-            raise Refused(f"process group {pgid} is still running after SIGKILL")
+        if not gone():
+            raise Refused(f"process group {pgid}'s end cannot be confirmed after SIGKILL: {why}" if why else
+                          f"process group {pgid} is still running after SIGKILL")
     if leader is not None:
         leader.wait()
+
+
+def unconfirmed_alive(pgid):
+    """Whether group pgid may still hold a process that runs: one whose end cannot be confirmed may."""
+    from handshake_wire import unconfirmed_alive as alive
+    return alive(pgid)
 
 
 def process_table():
     """(pid, process group, command line) for every process. Refused when the process table cannot be read: that is
     no empty table."""
-    done = subprocess.run(["ps", "-eo", "pid=,pgid=,args="], capture_output=True, text=True)
+    try:
+        done = subprocess.run(["ps", "-eo", "pid=,pgid=,args="], capture_output=True, text=True)
+    except OSError as error:
+        raise Refused(f"the process table cannot be read: {error}") from None
     if done.returncode or not done.stdout.strip():
         raise Refused(f"the process table cannot be read: ps exited {done.returncode}: {done.stderr.strip()[-300:]}")
     found = []
@@ -400,7 +423,7 @@ class Place:
             end_group(process.pid, process)
             self.groups.remove(process.pid)
             raise
-        empty = group_gone(process.pid)
+        empty = not unconfirmed_alive(process.pid)
         if not empty:
             end_group(process.pid)
         self.groups.remove(process.pid)
@@ -490,14 +513,27 @@ class Place:
 
     def end_groups(self):
         """Every process group the stage started and has not seen empty, ended and waited out, grandchildren with
-        it; each one still running is named in left_running, with its processes."""
+        it, each whatever another's end did; each one still running, or not known not to be, is named in
+        left_running, with its processes or why they cannot be listed. A group is given up once it is seen gone;
+        Refused at the end naming each one that is not."""
+        unconfirmed = []
         for pgid in list(self.groups):
-            if not group_gone(pgid):
-                members = [f"{pid} {args}" for pid, group, args in process_table() if group == pgid]
-                self.left_running.append(f"process group {pgid}: " + ("; ".join(members) or "its processes exited "
-                                                                       "as it was listed"))
-            end_group(pgid)
+            if unconfirmed_alive(pgid):
+                try:
+                    members = "; ".join(f"{pid} {args}" for pid, group, args in process_table() if group == pgid)
+                except Refused as error:
+                    members = f"its processes cannot be listed: {error}"
+                self.left_running.append(f"process group {pgid}: " + (members or "its processes exited as it was "
+                                                                       "listed"))
+            try:
+                end_group(pgid)
+            except Refused as error:
+                unconfirmed.append(str(error))
+                continue
             self.groups.remove(pgid)
+        if unconfirmed:
+            raise Refused(f"the {self.name} stage's process groups, each signalled and waited out: "
+                          + "; ".join(unconfirmed))
 
     def reclaim(self):
         """The place removed, its private HOME audited first, once every process group it started is ended and seen
@@ -508,7 +544,10 @@ class Place:
         if self.audited is None:
             self.audited = self.audit()
         self.end_groups()
-        self.naming = processes_under(self.work)
+        try:
+            self.naming = processes_under(self.work)
+        except Refused as error:  # a diagnosis only: the groups the stage started are already seen gone
+            self.naming = [f"not listed: {error}"]
         try:
             shutil.rmtree(self.work)
         except OSError as error:

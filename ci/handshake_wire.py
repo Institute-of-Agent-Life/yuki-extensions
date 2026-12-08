@@ -71,20 +71,38 @@ async def start(command, cwd, env, started=None):
     return process, Stderr(process.stderr)
 
 
+class Unconfirmed(RuntimeError):
+    """A process group killpg still finds, whose processes the process table, which cannot be read, cannot show."""
+
+
 def group_alive(pgid):
     """Whether process group pgid still holds a process that runs. A process that exited and waits to be reaped
     keeps the group's ID and runs nothing; Linux signals such a group and macOS refuses with EPERM, so a group
-    killpg still finds is read in the process table, and one whose table cannot be read is alive."""
+    killpg still finds is read in the process table. Raises Unconfirmed when that table cannot be read: neither
+    answer would be known."""
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         pass
-    table = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True)
+    try:
+        table = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True)
+    except OSError as error:
+        raise Unconfirmed(f"process group {pgid}: the process table cannot be read: {error}") from None
     rows = [line.split() for line in table.stdout.splitlines() if line.strip()]
-    return table.returncode != 0 or not rows or any(
-        len(row) == 2 and row[0] == str(pgid) and not row[1].startswith("Z") for row in rows)
+    if table.returncode != 0 or not rows:
+        raise Unconfirmed(f"process group {pgid}: the process table cannot be read: ps exited {table.returncode}: "
+                          f"{table.stderr.strip()[-300:]}")
+    return any(len(row) == 2 and row[0] == str(pgid) and not row[1].startswith("Z") for row in rows)
+
+
+def unconfirmed_alive(pgid):
+    """group_alive(pgid), where a group whose end cannot be confirmed counts as alive."""
+    try:
+        return group_alive(pgid)
+    except Unconfirmed:
+        return True
 
 
 async def exited(process):
@@ -98,7 +116,7 @@ async def exited(process):
 async def left_running(processes, grace=2.0):
     """The sides, already exited, whose process group still holds a process once grace seconds have passed."""
     deadline = time.monotonic() + grace
-    while (left := [label for label, process in processes.items() if group_alive(process.pid)]) and \
+    while (left := [label for label, process in processes.items() if unconfirmed_alive(process.pid)]) and \
             time.monotonic() < deadline:
         await asyncio.sleep(0.05)
     return left
@@ -106,9 +124,16 @@ async def left_running(processes, grace=2.0):
 
 async def end(process):
     """Ends process's group, the side and whatever it started there, and waits until none of it is left. While any
-    member lives the group keeps its ID, so the signal reaches this side's group."""
+    member lives the group keeps its ID, so the signal reaches this side's group. A group the process table cannot
+    show is signalled and waited out all the same, until killpg no longer finds it; Unconfirmed if it still does."""
     deadline = time.monotonic() + 10
-    while group_alive(process.pid):
+    while True:
+        try:
+            if not group_alive(process.pid):
+                break
+            why = RuntimeError(f"process group {process.pid} is still running after SIGKILL")
+        except Unconfirmed as error:
+            why = error
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -116,27 +141,29 @@ async def end(process):
         except PermissionError:
             pass  # group_alive decides
         if time.monotonic() > deadline:
-            raise RuntimeError(f"process group {process.pid} is still running after SIGKILL")
+            raise why
         await asyncio.sleep(0.02)
     await exited(process)
 
 
 async def end_all(processes, streams=(), started=None):
     """end() for every side, each tried whatever another's did, each group taken from started once it is gone;
-    then their stderr readers stopped."""
+    then their stderr readers stopped. A group not seen gone stays in started, and every one is named."""
     problems = []
     for process in processes:
         try:
             await end(process)
-        except RuntimeError as error:
+        except Exception as error:  # whatever kept this side's end from being seen, the next side is still ended
             problems.append(error)
             continue
         if started is not None and process.pid in started:
             started.remove(process.pid)
     for stream in streams:
         stream.done.cancel()
-    if problems:
+    if len(problems) == 1:
         raise problems[0]
+    if problems:
+        raise RuntimeError("; ".join(f"{type(p).__name__}: {p}" for p in problems))
 
 
 async def crosswire(consumer_argv, host_argv, cwd, binding, index, errors, env, optional=("ext002.optional",),
