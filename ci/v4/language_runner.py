@@ -414,9 +414,12 @@ class Place:
         process = subprocess.Popen(command, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
         self.groups.append(process.pid)
+        timed_out = False
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            # Kept apart from the exit code: a leader that exited 0 while its child held the pipe still timed out.
+            timed_out = True
             end_group(process.pid, process, grace=0)
             stdout, stderr = process.communicate()
         except BaseException:
@@ -427,13 +430,15 @@ class Place:
         if not empty:
             end_group(process.pid)
         self.groups.remove(process.pid)
-        record = {"command": command, "cwd": str(cwd), "exit_code": process.returncode,
+        record = {"command": command, "cwd": str(cwd), "exit_code": process.returncode, "timed_out": timed_out,
                   "seconds": round(time.perf_counter() - start, 3), "group_empty": empty,
                   "stdout": stdout[-3000:], "stderr": stderr[-3000:]}
         kept = public(record, self.lease)
         self.commands.append(kept)
-        if (check and process.returncode) or not empty:
-            raise CommandFailed(kept if empty else dict(kept, stderr=kept["stderr"] + "\nleft its group running"))
+        if timed_out or (check and process.returncode) or not empty:
+            notes = [f"timed out after {timeout} s"] if timed_out else []
+            notes += [] if empty else ["left its group running"]
+            raise CommandFailed(dict(kept, stderr="\n".join([kept["stderr"], *notes])) if notes else kept)
         return dict(record, stdout=stdout, stderr=stderr)
 
     def toolchains(self, need=("python", "uv", "node", "npm")):
