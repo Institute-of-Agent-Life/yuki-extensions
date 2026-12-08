@@ -1127,6 +1127,7 @@ def verdict_fixture(checks, ctx, base):
         def work(place):
             meter.armed = True
             place.observe("the stage's largest moment")
+            time.sleep(0.3)  # the sampler observes during the stage, so its record is evidence and only H decides
         record, _ = lr.run_stage(ctx.budget, ctx.policy, ctx.place("verdict"), work, meter, category="python_build",
                                  interval=0.05)
         raced = Raced(ctx.cfg, h // 2, h + 1)
@@ -1163,7 +1164,9 @@ def verdict_fixture(checks, ctx, base):
     h = ctx.policy["hard_limit_bytes"]
     checks.check("a stage whose own extra observation is over H fails by its one verdict, though every timed "
                  "observation is within H", bool(outcome) and outcome["timed_peak"] <= h and
-                 outcome["verdict"]["status"] == "fail", "soft-guidance", detail=outcome or error)
+                 outcome["verdict"]["status"] == "fail" and
+                 outcome["verdict"]["problems"] == [f"an observation of the host is over H: {h + 1} > {h}"],
+                 "soft-guidance", detail=outcome or error)
     raced = outcome.get("raced", {})
     checks.check("a stage's own observation over H fails it even when the sampler observes between that observation "
                  "and its mark: the mark is written with the observation, and the peak and the verdict come from every "
