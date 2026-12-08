@@ -2372,9 +2372,11 @@ SAMPLING = "the formal build stages python, python-connector and static-web; the
 
 
 def host_id(cfg):
-    """The host as the receipts name it: mac for the Mac's own macOS, else the host and its platform, as mac-linux
-    for the Mac's Docker Linux and hjw-linux for hjw's Linux."""
-    return "mac" if (cfg["name"], cfg["platform"]) == ("mac", "macos") else f"{cfg['name']}-{cfg['platform']}"
+    """The host as the receipts name it: mac for the Mac's own macOS, else the host and its platform's system, as
+    mac-linux for the Mac's Docker Linux, whose platform yuki-core's roots name linux-aarch64, and hjw-linux for hjw's
+    Linux."""
+    system = cfg["platform"].split("-")[0]
+    return "mac" if (cfg["name"], system) == ("mac", "macos") else f"{cfg['name']}-{system}"
 
 
 def os_arch(context):
