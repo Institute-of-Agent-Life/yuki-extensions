@@ -1560,6 +1560,12 @@ def run(root, output):
         (logs / public / "earlier.log").write_text("written under the public ID\\n", encoding="utf-8")
         (logs / "latest").symlink_to(logs / lease)
         archives(output / "archives", output, lease)
+        # A log the tool shares with a file outside the evidence, by a hard link, and a link to a place outside it.
+        outside = root / "outside"
+        (outside / lease).mkdir(parents=True)
+        (outside / "shared.log").write_text(f"shared with the evidence, lease {lease}\\n", encoding="utf-8")
+        os.link(outside / "shared.log", logs / "shared.log")
+        (logs / "elsewhere").symlink_to(outside / lease)
     if os.environ.get("LEASE_FIXTURE_FAIL"):
         raise RuntimeError(f"stopped in {output} holding {lease}")
     return "report.json", {"status": "PASS", "output": str(output), "lease": lease}
@@ -1626,7 +1632,12 @@ def lease_fixture(checks, ctx, base):
                            "earlier": next((Path(out, f).read_text() for f in files if f.endswith("/earlier.log")),
                                            None),
                            "failure": (out / "failure.txt").read_text()[-2000:] if (out / "failure.txt").is_file()
-                           else None}
+                           else None,
+                           "links": sorted(p.relative_to(out).as_posix() for p in entries if p.is_symlink()),
+                           "latest": os.path.relpath(os.path.realpath(out / "logs/latest"), os.path.realpath(out))
+                           if os.path.lexists(out / "logs/latest") else None,
+                           "outside": (copy / "outside/shared.log").read_text()
+                           if (copy / "outside/shared.log").is_file() else None}
         return found
     found, error = attempt(nested)
     found = found or {}
@@ -1655,6 +1666,14 @@ def lease_fixture(checks, ctx, base):
                  raw["status"] == "FAIL" and bool(moved) and moved in (raw["failure"] or "") and
                  f"logs/{public_id}/earlier.log" in raw["files"] and raw["earlier"] == "written under the public ID\n",
                  "escape", detail=found or error)
+    checks.check("redaction never writes through a file another name shares: a log hard-linked to a file outside the "
+                 "evidence is replaced by a new file, the outside one left as it was; every name is settled before "
+                 "any link is rewritten, so a link follows its own target to its new name, and a link to a place "
+                 "outside the evidence, which cannot be rewritten safely, is withheld and named in the run's failure",
+                 bool(raw) and bool(moved) and raw["latest"] == moved.rsplit("/", 1)[0] and
+                 raw["outside"] == f"shared with the evidence, lease {marker}\n" and "logs/shared.log" in raw["files"]
+                 and "logs/elsewhere" in (raw["failure"] or "") and "logs/elsewhere" not in raw["links"], "escape",
+                 detail={k: raw.get(k) for k in ("latest", "links", "outside", "failure")} if raw else error)
     packs = {f.removeprefix("archives/") for f in raw.get("files", []) if f.startswith("archives/")}
     checks.check("an archive of the run's evidence is read member by member before anything is bundled: one whose "
                  "member, at any depth, holds the lease token in its bytes or its name, one that cannot be read "
