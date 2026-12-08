@@ -1980,15 +1980,20 @@ def calibration_fixture(checks, ctx):
             found = calibration_problems(changed)
             claims[name] = {"refused": any(word in problem for problem in found), "problems": found[:4]}
         claims["the committed receipts"] = calibration_problems(receipts)
-        # The merge gate's Linux: the Mac's Docker platform, linux-aarch64, a host of its own beside the Mac.
+        # The merge gate's Linux: the Mac's Docker platform, linux-aarch64, a host of its own beside the Mac, whose
+        # evidence records that platform, as a run there would: the Mac's own evidence is no Docker receipt.
         docker = copy.deepcopy(receipts)
         docker["cards"]["CORE-061"]["hosts"]["mac-linux"] = dict(
             copy.deepcopy(receipts["cards"]["CORE-061"]["hosts"]["mac"]), os="linux", arch="aarch64")
+        for read in docker["cards"]["CORE-061"]["hosts"]["mac-linux"]["platform_readings"]:
+            if read["states"] == "platform":
+                read["value"] = "Linux-6.10.14-linuxkit-aarch64-with-glibc2.41"
         wrong = copy.deepcopy(docker)
         wrong["cards"]["CORE-061"]["hosts"]["mac-linux"]["arch"] = "x86_64"
         claims["the Mac's Docker Linux"] = {
+            # As yuki-core's roots name each host's platforms: the Mac's Docker one by its architecture.
             "names": {"the Mac": host_id({"name": "mac", "platform": "macos"}),
-                      "the Mac's Docker Linux": host_id({"name": "mac", "platform": "linux"}),
+                      "the Mac's Docker Linux": host_id({"name": "mac", "platform": "linux-aarch64"}),
                       "hjw's Linux": host_id({"name": "hjw", "platform": "linux"})},
             "platforms": {"the Mac": os_arch({"os": "darwin", "arch": "arm64"}),
                           "the Mac's Docker Linux": os_arch({"os": "linux", "arch": "aarch64"}),
