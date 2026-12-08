@@ -124,6 +124,11 @@ def locks_section(checks, ctx):
                  "Node with its npm", all(t["version"] == t["locked"] for t in found.values()) and
                  set(found) == {"python", "uv", "node", "npm"},
                  detail=found, observed={name: t["version"] for name, t in found.items()})
+    checks.check("uv, Node and npm are each approved by the very file this run found, as the language lock approves "
+                 "them for this platform, never by a version string", all(
+                     found.get(name, {}).get("approved") is True for name in ("uv", "node", "npm")), "node-server",
+                 detail={name: {k: found.get(name, {}).get(k) for k in ("real", "sha256", "approved", "approved_by")}
+                         for name in ("uv", "node", "npm")})
     release = json.loads(blob(root, RELEASE_LOCK))
     sdk = ctx.sdk = lr.sdk_check(root / TEMPLATE, lock)
     checks.equal("the template's SDK wheel is the plugin-base-v1.4.0 release's python-sdk asset, by SHA-256",
@@ -1476,14 +1481,94 @@ def toolchain_fixture(checks, ctx, base):
                  found["the run's probe"]["approved"] == {"node": False, "npm": False} and state == "refused" and
                  "node" in str(why) and "approved" in str(why), "node-server", detail=found)
     uv = [line for line in found["the run's probe"]["calls"] if line.split()[0] == "uv"]
-    checks.check("the run's toolchain probe runs uv, which the lock pins by its version, with a stage's private "
-                 "environment: the stand-in it runs is given no K16 lease", bool(uv) and
-                 all(line.endswith("lease=") for line in uv) and "YUKI_V4_LEASE" in ctx.env, "escape", detail=found)
+    checks.check("a uv on PATH that prints the pinned version, but is not the digest the language lock approves, is "
+                 "refused before it runs, even for --version", uv == [] and
+                 (probe or {}).get("uv", {}).get("approved") is False, "node-server", detail=found)
     checks.check("on Linux, a node and an npm in Cargo's folder, which the host's roots also put on PATH, are not "
                  "approved; the same files under the Node prefix the language lock names are",
                  isinstance(linux, dict) and linux["in Cargo's folder"] == {"node": False, "npm": False} and
                  linux["under the Node prefix"] == {"node": True, "npm": True}, "node-server", detail=found)
     return found
+
+
+# A stand-in that marks, in its own folder, that it ran, with whether it was given a K16 lease, and prints text.
+MARK = ("#!/bin/sh\necho \"$(basename \"$0\") $* lease=${{YUKI_V4_LEASE:+held}}\" >> \"$(dirname \"$0\")/ran\"\n"
+        "echo \"{text}\"\nexit {code}\n")
+
+
+def tool_paths_fixture(checks, ctx, base):
+    """Each approved tool is resolved to one absolute path once, verified, and exactly that path runs afterwards,
+    whatever the working folder: a stand-in put first on PATH after uv is verified does not run, nor stand-ins that a
+    relative PATH entry finds in a command's own working folder; and an approved uv whose version probe fails is
+    refused."""
+    lr, uv = ctx.lr, "uv " + ctx.lock["python"]["uv"]
+
+    def stand_ins(folder, code=0):
+        folder.mkdir(parents=True)
+        for name, text in (("uv", uv), ("npm", "{}"), ("node", "v" + ctx.lock["node"]["version"])):
+            (folder / name).write_text(MARK.format(text=text, code=code), encoding="utf-8")
+            (folder / name).chmod(0o755)
+        return folder
+
+    def ran(folder):
+        return (folder / "ran").read_text(encoding="utf-8").splitlines() if (folder / "ran").exists() else []
+
+    def later():
+        place = ctx.place("tool-later", env=ctx.env)
+        try:
+            place.require(("uv",))
+            fake = stand_ins(base / "later")
+            place.env["PATH"] = f"{fake}{os.pathsep}{place.env['PATH']}"
+            done = place.run(["uv", "--version"], place.work)
+            return {"stdout": done["stdout"].strip(), "command": done["command"][:1], "stand_ins_ran": ran(fake)}
+        finally:
+            place.reclaim()
+
+    def relative():
+        work = base / "relative"
+        fake = stand_ins(work / "fixture-bin")
+        place = ctx.place("tool-relative", env=dict(ctx.env, PATH=f"fixture-bin{os.pathsep}{ctx.env['PATH']}"))
+        try:
+            found = {}
+            found["uv"] = attempt(lambda: place.run(["uv", "--version"], work)["stdout"].strip())
+            found["npm"] = attempt(lambda: place.npm_dirs(work))
+            found["stand_ins_ran"] = ran(fake)
+            return found
+        finally:
+            place.reclaim()
+
+    def failing():
+        fake = stand_ins(base / "failing", code=7)
+        lock = copy.deepcopy(ctx.lock)
+        approved = lock["python"].setdefault("approved", {}).setdefault(lr.platform_key(), {})
+        approved.update(uv_sha256=sha((fake / "uv").read_bytes()), source="this fixture's stand-in")
+        place = ctx.place("tool-failing", env=dict(ctx.env, PATH=f"{fake}{os.pathsep}{ctx.env['PATH']}"))
+        place.lock = lock
+        try:
+            outcome = refusal(lr, lambda: place.require(("uv",))["uv"])
+            return {"outcome": [outcome[0], str(outcome[1])[:600]], "stand_ins_ran": ran(fake)}
+        finally:
+            place.reclaim()
+    found = {label: attempt(action) for label, action in (("verified, then a stand-in first on PATH", later),
+                                                         ("a relative PATH entry", relative),
+                                                         ("an approved uv whose probe fails", failing))}
+    after = found["verified, then a stand-in first on PATH"][0] or {}
+    checks.check("once uv is verified, exactly that file runs: a stand-in put first on PATH afterwards does not",
+                 after.get("stdout", "").startswith(uv) and after.get("stand_ins_ran") == [] and
+                 Path(str((after.get("command") or [""])[0])).is_absolute(), "escape", detail=found)
+    rel = found["a relative PATH entry"][0] or {}
+    checks.check("a relative PATH entry is read against the run's own folder, never a command's working folder: "
+                 "stand-ins for uv, npm and node in a command's folder, under that entry's name, never run, and npm's "
+                 "folders are the real npm's", bool(rel) and rel["stand_ins_ran"] == [] and
+                 str((rel["uv"][0] or "")).startswith(uv) and isinstance(rel["npm"][0], dict) and
+                 all(lr.within(path, ctx.cfg["env_root"]) for path in rel["npm"][0].values()), "escape", detail=found)
+    fail = found["an approved uv whose probe fails"][0] or {}
+    checks.check("an approved uv whose version probe exits other than 0 is refused, though it prints the pinned "
+                 "version; the probe ran as a stage's child, given no K16 lease", bool(fail) and
+                 fail["outcome"][0] == "refused" and "7" in fail["outcome"][1] and
+                 fail["stand_ins_ran"] == ["uv --version lease="] and "YUKI_V4_LEASE" in ctx.env, "escape",
+                 detail=found)
+    return {label: [value, error] for label, (value, error) in found.items()}
 
 
 def linux_prefix(ctx, top):
@@ -1884,6 +1969,7 @@ def fixtures(checks, ctx):
                 "formal_env": formal_env_fixture(checks, ctx, base / "formal-env"),
                 "packaging": packaging_fixture(checks, ctx, base / "packaging"),
                 "toolchain": toolchain_fixture(checks, ctx, base / "toolchain"),
+                "tool_paths": tool_paths_fixture(checks, ctx, base / "tool-paths"),
                 "lease": lease_fixture(checks, ctx, base / "lease"),
                 "snapshot": snapshot_fixture(checks, ctx, base / "snapshot"),
                 "calibration": calibration_fixture(checks, ctx)}
