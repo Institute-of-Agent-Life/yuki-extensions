@@ -12,6 +12,7 @@ import lzma
 import os
 import platform
 import shutil
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -134,47 +135,85 @@ def scanned(stream, token: bytes, depth: int = 0, left: list[int] | None = None)
     return None
 
 
+def replaced(path: str, data: bytes, mode: int) -> None:
+    """path holding data, as a new file renamed over the old name, so that no other name of the old file changes."""
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".redacting-")
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+    os.chmod(temp, stat.S_IMODE(mode))
+    os.replace(temp, path)
+
+
+def relinked(path: str, target: str) -> None:
+    """path as a new link to target, renamed over the old link."""
+    temp = os.path.join(os.path.dirname(path), f".redacting-{uuid.uuid4().hex}")
+    os.symlink(target, temp)
+    os.replace(temp, path)
+
+
 def withheld(out: Path) -> tuple[list[str], list[str]]:
-    """The entries under out that held the lease token, each made to name the run's public ID instead: a file's
-    bytes rewritten in place, a link pointed at its redacted target, and a name renamed beside whatever already has
-    the redacted name; and the archives withheld whole, each removed, as the token was in them at any depth or they
-    could not be read through. No raw file, archive, link or name holding the token stays in what is bundled from
-    out. Their paths now, relative to out, and each withheld archive's path with why."""
+    """The entries under out that held the lease token, each made to name the run's public ID instead, and those
+    withheld whole, each removed. Every final name is settled first: a name holding the token takes its redacted
+    name, or that with .N beside a name already taken. A file holding the token is replaced by a new file, never
+    written through, so a name it shares outside out keeps its bytes; a link whose target holds the token is pointed,
+    relative to its own new place, at its target's new name, and withheld when that target is not an entry of out;
+    an archive is withheld when the token is in it at any depth or it cannot be read through. No raw file, archive,
+    link or name holding the token stays in what is bundled from out. The changed entries' new paths, relative to
+    out, and each withheld entry's path with why."""
     token = os.environ.get("YUKI_V4_LEASE")
     if not token:
         return [], []
-    found, names, sealed = [], {}, []
-    for folder, dirs, files in os.walk(out, topdown=False):
-        for name in files + dirs:
-            path = Path(folder) / name
-            if path.is_symlink():
-                if token in (target := os.readlink(path)):
-                    path.unlink()
-                    path.symlink_to(redact(target))
-                    found.append(path)
-            elif name in files:
-                with path.open("rb") as stream:
-                    why = scanned(stream, token.encode()) if (kind := archive_kind(stream)) else None
-                if why:
-                    path.unlink()
-                    sealed.append((path, why))
-                    continue
-                if not kind and token.encode() in (data := path.read_bytes()):
-                    path.write_bytes(data.replace(token.encode(), redact(token).encode()))
-                    found.append(path)
+    real = os.path.realpath(out)
+    bases = {os.path.abspath(out), real}
+    listing = {}  # each folder's entries, top-down, read before anything changes
+    for folder, dirs, files in os.walk(real):
+        relative = os.path.relpath(folder, real)
+        listing[() if relative == "." else Path(relative).parts] = sorted(dirs + files)
+    final = {(): ()}
+    for folder, names in listing.items():  # a folder's final path is settled before its entries'
+        taken = {name for name in names if token not in name}
+        for name in names:
+            new, n = name, 0
             if token in name:
-                new, n = path.with_name(redact(name)), 0
-                while os.path.lexists(new):
+                new = redact(name)
+                while new in taken:
                     n += 1
-                    new = path.with_name(f"{redact(name)}.{n}")
-                path.rename(new)
-                names[path] = new.name
-                found.append(path)
+                    new = f"{redact(name)}.{n}"
+                taken.add(new)
+            final[(*folder, name)] = (*final[folder], new)
 
-    def now(path):
-        parts = path.relative_to(out).parts
-        return "/".join(names.get(out.joinpath(*parts[:i + 1]), part) for i, part in enumerate(parts))
-    return sorted({now(path) for path in found}), sorted(f"{redact(now(path))} ({why})" for path, why in sealed)
+    def at(parts):
+        return os.path.join(real, *parts)
+    changed, sealed, gone = set(), [], set()
+    for parts in list(final)[1:]:
+        path, mode = at(parts), os.lstat(at(parts)).st_mode
+        if stat.S_ISLNK(mode) and token in (target := os.readlink(path)):
+            where = os.path.normpath(os.path.join(os.path.dirname(path), target))
+            base = next((b for b in bases if where == b or where.startswith(b + os.sep)), None)
+            mapped = None if base is None else final.get(Path(os.path.relpath(where, base)).parts)
+            if mapped is None:
+                os.unlink(path)
+                sealed.append((parts, "a link to a place that is not an entry of the evidence"))
+                gone.add(parts)
+                continue
+            relinked(path, os.path.relpath(at(mapped), at(final[parts[:-1]])))
+            changed.add(parts)
+        elif stat.S_ISREG(mode):
+            with open(path, "rb") as stream:
+                why = scanned(stream, token.encode()) if (kind := archive_kind(stream)) else None
+            if why:
+                os.unlink(path)
+                sealed.append((parts, why))
+                gone.add(parts)
+                continue
+            if not kind and token.encode() in (data := Path(path).read_bytes()):
+                replaced(path, data.replace(token.encode(), redact(token).encode()), mode)
+                changed.add(parts)
+    renamed = [parts for parts in final if parts and final[parts][-1] != parts[-1] and parts not in gone]
+    for parts in sorted(renamed, key=len, reverse=True):  # deepest first: each one's folder still has its old name
+        os.rename(at(parts), at((*parts[:-1], final[parts][-1])))
+    return (sorted("/".join(final[parts]) for parts in changed | set(renamed)),
+            sorted(f"{'/'.join(final[parts])} ({why})" for parts, why in sealed))
 
 
 def main() -> int:

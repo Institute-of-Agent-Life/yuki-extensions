@@ -1661,8 +1661,8 @@ def lease_fixture(checks, ctx, base):
     checks.check("a file of the run's evidence that holds the lease token as a tool wrote it, in its bytes and in its "
                  "folder's name, is rewritten with the public run ID before anything is bundled, and the run fails "
                  "naming it: no raw file holding the token stays in the output hjw sends back, a folder the public ID "
-                 "already names is kept as it was, and a link whose target holds the token is pointed at the "
-                 "redacted target", bool(raw) and raw["token_in"] == [] and raw["exit_code"] != 0 and
+                 "already names is kept as it was, and a link whose target holds the token is pointed at its "
+                 "target's new name", bool(raw) and raw["token_in"] == [] and raw["exit_code"] != 0 and
                  raw["status"] == "FAIL" and bool(moved) and moved in (raw["failure"] or "") and
                  f"logs/{public_id}/earlier.log" in raw["files"] and raw["earlier"] == "written under the public ID\n",
                  "escape", detail=found or error)
