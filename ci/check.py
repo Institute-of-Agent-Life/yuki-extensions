@@ -24,25 +24,38 @@ def redact(text: str) -> str:
 
 
 def withheld(out: Path) -> list[str]:
-    """The files under out that held the lease token, in their bytes or their path, each rewritten in place with the
-    run's public ID and renamed to its redacted name: no raw file holding the token stays in what is bundled from
-    out. Their redacted paths, relative to out."""
+    """The entries under out that held the lease token, each made to name the run's public ID instead: a file's
+    bytes rewritten in place, a link pointed at its redacted target, and a name renamed beside whatever already has
+    the redacted name. No raw file, link or name holding the token stays in what is bundled from out. Their paths
+    now, relative to out."""
     token = os.environ.get("YUKI_V4_LEASE")
     if not token:
         return []
-    found = set()
+    found, names = [], {}
     for folder, dirs, files in os.walk(out, topdown=False):
-        for name in files:
-            path = Path(folder) / name
-            if not path.is_symlink() and token.encode() in (data := path.read_bytes()):
-                path.write_bytes(data.replace(token.encode(), redact(token).encode()))
-                found.add(path)
         for name in files + dirs:
+            path = Path(folder) / name
+            if path.is_symlink():
+                if token in (target := os.readlink(path)):
+                    path.unlink()
+                    path.symlink_to(redact(target))
+                    found.append(path)
+            elif name in files and token.encode() in (data := path.read_bytes()):
+                path.write_bytes(data.replace(token.encode(), redact(token).encode()))
+                found.append(path)
             if token in name:
-                path = Path(folder) / name
-                path.rename(path.with_name(redact(name)))
-                found.add(path)
-    return sorted(redact(p.relative_to(out).as_posix()) for p in found)
+                new, n = path.with_name(redact(name)), 0
+                while os.path.lexists(new):
+                    n += 1
+                    new = path.with_name(f"{redact(name)}.{n}")
+                path.rename(new)
+                names[path] = new.name
+                found.append(path)
+
+    def now(path):
+        parts = path.relative_to(out).parts
+        return "/".join(names.get(out.joinpath(*parts[:i + 1]), part) for i, part in enumerate(parts))
+    return sorted({now(path) for path in found})
 
 
 def main() -> int:
