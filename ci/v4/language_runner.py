@@ -617,9 +617,9 @@ class Meter:
 
 def judge(record, policy, category, escapes=(), residue=(), left_running=(), invalid=()):
     """The stage's one verdict, from every observation of the host, budget.stage's and every row the stage's meter
-    recorded, marked or not: it fails on any of them over H, a missing measurement, a record that is not evidence of its status, a failed
-    step, an escape, a residue or a process left running; a category over its soft guidance is a warning and never
-    a failure."""
+    recorded, marked or not: it fails on any of them over H, a missing measurement, a record that is not evidence of
+    its status, a failed step, an escape, a residue or a process left running; a category over its soft guidance is
+    a warning and never a failure."""
     soft = {}
     for name, entry in policy["categories"].items():
         peaks = [row["categories"][name] for row in record.get("categories", []) if name in row["categories"]]
