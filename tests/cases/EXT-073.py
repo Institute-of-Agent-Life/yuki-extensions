@@ -2091,6 +2091,34 @@ def snapshot_fixture(checks, ctx, base):
     return {k: [v[0], str(v[1]) if v[1] else None] for k, v in found.items()}
 
 
+def stderr_fixture(checks, ctx):
+    """A side's stderr, read by the wire: an agreement receipt counts only as a whole line of its own, never as the
+    end of a diagnostic line too long to keep whole."""
+    import handshake_wire
+    receipt = json.dumps({"id": 1, "accepted": {"namespace": "fixture"}}).encode()
+    long = b"x" * (2 * handshake_wire.KEEP) + receipt + b"\n"
+
+    async def count(data):
+        stream = asyncio.StreamReader()
+        stream.feed_data(data)
+        stream.feed_eof()
+        reader = handshake_wire.Stderr(stream)
+        await reader.text()
+        return reader.count
+    found = {}
+    for label, data in (("a long diagnostic line ending in a receipt's shape", long),
+                        ("the same, then a receipt on a line of its own", long + receipt + b"\n"),
+                        ("a receipt on a line of its own", receipt + b"\n")):
+        found[label], error = attempt(lambda: asyncio.run(count(data)))
+        found[label] = found[label] if error is None else error
+    checks.check("the wire counts an agreement receipt only as a whole line of its own: the end of a diagnostic line "
+                 "longer than it keeps whole, though shaped as one, is no receipt", found == {
+                     "a long diagnostic line ending in a receipt's shape": 0,
+                     "the same, then a receipt on a line of its own": 1, "a receipt on a line of its own": 1},
+                 "stdio-log", detail=found)
+    return found
+
+
 def fixtures(checks, ctx):
     """Every fixture in one K16 stage of its own, its place reclaimed after it."""
     def work(place, base=None):
@@ -2109,6 +2137,7 @@ def fixtures(checks, ctx):
                 "tool_paths": tool_paths_fixture(checks, ctx, base / "tool-paths"),
                 "lease": lease_fixture(checks, ctx, base / "lease"),
                 "snapshot": snapshot_fixture(checks, ctx, base / "snapshot"),
+                "stderr": stderr_fixture(checks, ctx),
                 "calibration": calibration_fixture(checks, ctx)}
     started, error = attempt(lambda: ctx.place("fixtures", scope=(TEMPLATE, FRONTEND, CONNECTOR)))
     if error:  # no place to run them in: each fixture's checks still run, in a folder of their own, and fail
