@@ -10,6 +10,7 @@ its own under the controlled TMPDIR, its environment checked against the policy'
 platform's default cache places audited before and after it. The fixtures feed the same path what the card says
 it must refuse."""
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -931,8 +932,93 @@ def process_fixture(checks, ctx, base):
             outcome = refusal(lr, lambda: lr.processes_under(place.work))
         place.reclaim()
         return list(outcome) if outcome[0] == "refused" else ["accepted", outcome[1]]
+    import handshake_wire
+
+    def unlisted_ps():
+        """subprocess as a module sees it, where ps cannot be started, as in Astra's read-only run."""
+        proxy = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in dir(subprocess) if not k.startswith("__")})
+
+        def run(argv, *args, **kwargs):
+            if Path(str(argv[0])).name == "ps":
+                raise PermissionError(1, "Operation not permitted", "ps")
+            return subprocess.run(argv, *args, **kwargs)
+        proxy.run = run
+        return proxy
+
+    def group(tag):
+        """A process group of the stage's own, a sleeper and its child; its leader is reaped when it ends."""
+        leader = subprocess.Popen([*sleeper[:-1], f"{marker}-{tag}"], start_new_session=True)
+        threading.Thread(target=leader.wait, daemon=True).start()
+        return leader.pid
+
+    def zombie():
+        """A process group of the stage's own whose one process has exited and is not reaped."""
+        leader = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        deadline = time.monotonic() + 10
+        while not subprocess.run(["ps", "-o", "stat=", "-p", str(leader.pid)], capture_output=True,
+                                 text=True).stdout.strip().startswith("Z") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return leader
+
+    def unlisted():
+        # Astra r3 B9: two groups the stage started, and no process table to read.
+        place = ctx.place("unlisted")
+        groups = [group("unlisted-a"), group("unlisted-b")]
+        place.groups.extend(groups)
+        time.sleep(0.3)
+        proxy = unlisted_ps()
+        with mock.patch.object(lr, "subprocess", proxy), mock.patch.object(handshake_wire, "subprocess", proxy):
+            outcome = refusal(lr, place.reclaim)
+        return {"reclaim": list(outcome) if outcome[0] == "refused" else ["accepted"], "groups": groups,
+                "still_registered": list(place.groups), "named_left_running": list(place.left_running),
+                "left_after_reclaim": [line for line in ps() if f"{marker}-unlisted-" in line],
+                "place_removed": not place.work.exists()}
+
+    def unconfirmed():
+        # One group whose end the missing table cannot confirm, as one holding only a process not yet reaped, ahead
+        # of one that can still be ended: the second is ended all the same, and the first is named.
+        place = ctx.place("unconfirmed")
+        dead, live = zombie(), group("unconfirmed")
+        place.groups.extend([dead.pid, live])
+        proxy = unlisted_ps()
+        try:
+            with mock.patch.object(lr, "subprocess", proxy), mock.patch.object(handshake_wire, "subprocess", proxy):
+                outcome = refusal(lr, place.end_groups)
+            return {"end_groups": [outcome[0], str(outcome[1])[:600]], "unconfirmed": dead.pid, "ended": live,
+                    "still_registered": list(place.groups),
+                    "left_after": [line for line in ps() if f"{marker}-unconfirmed" in line]}
+        finally:
+            dead.wait()
+            place.groups[:] = []
+            place.reclaim()
+
+    def wire():
+        # The wire's own cleanup, two sides and no process table to read.
+        async def both():
+            started = []
+            sides = [await handshake_wire.start([*sleeper[:-1], f"{marker}-wire-{n}"], base, ctx.env, started)
+                     for n in "ab"]
+            await asyncio.sleep(0.3)
+            proxy = unlisted_ps()
+            with mock.patch.object(handshake_wire, "subprocess", proxy):
+                try:
+                    await handshake_wire.end_all([p for p, _ in sides], [s for _, s in sides], started)
+                    raised = None
+                except Exception as error:  # what the wire's cleanup raised
+                    raised = f"{type(error).__name__}: {error}"
+            return {"raised": raised, "still_started": list(started),
+                    "sides_exited": [p.returncode is not None for p, _ in sides]}
+        base.mkdir(parents=True, exist_ok=True)
+        try:
+            return asyncio.run(both())
+        finally:
+            found_left = [line for line in ps() if f"{marker}-wire-" in line]
+            kill_marked(f"{marker}-wire-")
+            if found_left:
+                raise RuntimeError(f"the wire left running: {found_left}")
     for name, action in (("interrupted", interrupted), ("owned", owned), ("exited", exited),
-                         ("bystander", bystander), ("unreadable", unreadable)):
+                         ("bystander", bystander), ("unreadable", unreadable), ("unlisted", unlisted),
+                         ("unconfirmed", unconfirmed), ("wire", wire)):
         found[name], error = attempt(action)
         found[name] = found[name] or error
     kill_marked(marker)
@@ -961,6 +1047,25 @@ def process_fixture(checks, ctx, base):
     checks.check("a process listing that cannot be read is an error, never an empty listing",
                  isinstance(found["unreadable"], list) and found["unreadable"][0] == "refused", "node-server",
                  detail=found)
+    got = found["unlisted"]
+    checks.check("a stage whose process table cannot be read still ends and waits out every process group it started: "
+                 "each is signalled and seen gone, its place removed, and each is named left running with why its "
+                 "processes could not be listed", isinstance(got, dict) and got["reclaim"] == ["accepted"] and
+                 got["still_registered"] == [] and got["left_after_reclaim"] == [] and got["place_removed"] and
+                 all(any(str(g) in item and "cannot be listed" in item for item in got["named_left_running"])
+                     for g in got["groups"]), "node-server", detail=found)
+    got = found["unconfirmed"]
+    checks.check("a process group whose end cannot be confirmed, the table unreadable, does not stop the stage's "
+                 "cleanup: the next group is ended all the same, and the stage is refused at the end naming the one "
+                 "it could not confirm, which stays registered", isinstance(got, dict) and
+                 got["end_groups"][0] == "refused" and str(got["unconfirmed"]) in got["end_groups"][1] and
+                 got["still_registered"] == [got["unconfirmed"]] and got["left_after"] == [], "node-server",
+                 detail=found)
+    got = found["wire"]
+    checks.check("the wire's cleanup, ps unable to start, still ends every side's process group and waits each out, "
+                 "and gives each up from its owner's list once it is seen gone", isinstance(got, dict) and
+                 got["raised"] is None and got["still_started"] == [] and got["sides_exited"] == [True, True],
+                 "node-server", detail=found)
     return found
 
 
