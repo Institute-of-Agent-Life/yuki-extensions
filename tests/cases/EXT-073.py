@@ -1675,6 +1675,15 @@ CLAIMS = {
     "a category on a host both measured and pending": (lambda r: r["cards"]["DESK-001"]["pending"].append(
         {"what": "desktop_build on mac", "owner": "DESK-001", "status": "pending", "why": "a fixture's claim"}),
         "both"),
+    # Astra r3 B3: the Mac's measurement relabelled as the Mac's Docker Linux, on linux-aarch64, its evidence as it was.
+    "a host relabelled onto another platform than its evidence records": (
+        lambda r: r["cards"]["EXT-072"]["hosts"].__setitem__("mac-linux", dict(
+            copy.deepcopy(r["cards"]["EXT-072"]["hosts"]["mac"]), os="linux", arch="aarch64")), "records"),
+    "a measured host whose evidence states no platform": (
+        lambda r: r["cards"]["CORE-061"]["hosts"]["mac"].pop("platform_readings"), "platform"),
+    "a measured host whose evidence records another host": (
+        lambda r: next(read for read in r["cards"]["DESK-001"]["hosts"]["mac"]["platform_readings"]
+                       if read["states"] == "host").__setitem__("value", "hjw"), "records"),
 }
 
 
