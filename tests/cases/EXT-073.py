@@ -1870,7 +1870,49 @@ def policy_problems(where, host, files):
     return reading_problems(f"{where} policy", read, files, str)
 
 
-def host_problems(where, host, owns, measured_commit):
+# How a platform reading names an OS and a machine: a platform.platform() string's first part and its machine part,
+# or an OS name and an architecture on their own, as DESK-001's record writes them.
+SYSTEMS = {"macos": "macos", "darwin": "macos", "linux": "linux", "windows": "windows"}
+MACHINES = {"arm64": "arm64", "aarch64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64", "x64": "x86_64"}
+
+
+def recorded(readings):
+    """The hosts and the platforms, as os-machine, that a host's platform readings state its evidence ran on."""
+    def value(states):
+        return [str(r.get("value")).lower() for r in readings if isinstance(r, dict) and r.get("states") == states]
+    platforms = set()
+    for text in value("platform"):
+        parts = text.split("-")
+        platforms.add(f"{SYSTEMS.get(parts[0])}-{next((MACHINES[p] for p in parts if p in MACHINES), None)}")
+    systems, machines = value("os"), value("arch")
+    if systems or machines:
+        platforms.add(f"{SYSTEMS.get(systems[0]) if len(systems) == 1 else None}-"
+                      f"{MACHINES.get(machines[0]) if len(machines) == 1 else None}")
+    return set(value("host")), platforms
+
+
+def platform_problems(where, name, host, files):
+    """A measured host is bound to the host and platform its evidence records: each platform reading a string of a
+    file of its evidence, at least one stating its platform, and every one stating this host and its platform."""
+    readings = host.get("platform_readings") or []
+    if not readings:
+        return [f"{where}: its evidence states no platform: it has no platform_readings"]
+    problems = []
+    for read in readings:
+        problems += reading_problems(f"{where} platform", read, files, str)
+        if not isinstance(read, dict) or read.get("states") not in ("host", "platform", "os", "arch"):
+            problems.append(f"{where}: a platform reading that states neither a host, a platform, an OS nor a machine")
+    hosts, platforms = recorded(readings)
+    want = "-".join(PLATFORMS.get(name, ("unknown", "host")))
+    if platforms != {want}:
+        problems.append(f"{where}: its evidence records the platform {sorted(platforms) or 'of nothing'}, not "
+                        f"{name}'s {want}")
+    if hosts - {name.split("-")[0]}:
+        problems.append(f"{where}: its evidence records the host {sorted(hosts)}, not {name.split('-')[0]}")
+    return problems
+
+
+def host_problems(where, name, host, owns, measured_commit):
     """Why a measured host claims more than it holds."""
     problems = []
     evidence = host.get("evidence") or []
@@ -1888,6 +1930,7 @@ def host_problems(where, host, owns, measured_commit):
     for read in host.get("source_readings") or [None]:
         problems += reading_problems(f"{where} source", read, files, str)
     problems += policy_problems(where, host, files)
+    problems += platform_problems(where, name, host, files)
     stages = host.get("stages") or []
     if not stages:
         problems.append(f"{where}: measured without a stage")
@@ -1952,7 +1995,7 @@ def calibration_problems(receipts, required=REQUIRED_CARDS):
                 if state.get("status") == "measured" and f"{category} on {name}" in pending:
                     problems.append(f"{where}: {category} both measured and pending")
             if host.get("status") == "measured":
-                problems += host_problems(where, host, entry.get("owns") or [], entry.get("measured_commit"))
+                problems += host_problems(where, name, host, entry.get("owns") or [], entry.get("measured_commit"))
             elif host.get("status") in ("pending", "dropped"):
                 problems += [] if host.get("why") else [f"{where}: {host['status']} without a reason"]
             else:

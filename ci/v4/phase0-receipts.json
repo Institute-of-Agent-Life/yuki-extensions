@@ -53,6 +53,20 @@
             "file": "ci/v4/budget-policy.json",
             "of": "the file's SHA-256"
           },
+          "platform_readings": [
+            {
+              "states": "host",
+              "value": "mac",
+              "file": "{operator}/core-061/green-r6-02/cold-warm-footprint.json",
+              "path": "/host"
+            },
+            {
+              "states": "platform",
+              "value": "macOS-26.6.2-arm64-arm-64bit",
+              "file": "{operator}/core-061/green-r6-02/manifest.json",
+              "path": "/platform"
+            }
+          ],
           "evidence": [
             {
               "file": "{operator}/core-061/green-r6-02/cold-warm-footprint.json",
@@ -287,6 +301,20 @@
             "file": "{operator}/core-061/hjw-r6-linux/k16-stage.json",
             "path": "/policy_sha256"
           },
+          "platform_readings": [
+            {
+              "states": "host",
+              "value": "hjw",
+              "file": "{operator}/core-061/hjw-r6-linux/cold-warm-footprint.json",
+              "path": "/host"
+            },
+            {
+              "states": "platform",
+              "value": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+              "file": "{operator}/core-061/hjw-r6-linux/manifest.json",
+              "path": "/platform"
+            }
+          ],
           "evidence": [
             {
               "file": "{operator}/core-061/hjw-r6-linux/cold-warm-footprint.json",
@@ -543,6 +571,14 @@
             "file": "ci/v4/core-tools.lock.json",
             "key": "/files/ci~1v4~1budget-policy.json"
           },
+          "platform_readings": [
+            {
+              "states": "platform",
+              "value": "macOS-26.6.2-arm64-arm-64bit",
+              "file": "{operator}/ext-072/e/green-01/manifest.json",
+              "path": "/platform"
+            }
+          ],
           "policy_note": "the Mac record names no policy: EXT-072 reads the one its ci/v4/core-tools.lock.json pins",
           "evidence": [
             {
@@ -654,6 +690,14 @@
             "file": "{operator}/ext-072/hjw/lin-02/k16-stage.json",
             "path": "/policy_sha256"
           },
+          "platform_readings": [
+            {
+              "states": "platform",
+              "value": "Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+              "file": "{operator}/ext-072/hjw/lin-02/manifest.json",
+              "path": "/platform"
+            }
+          ],
           "evidence": [
             {
               "file": "{operator}/ext-072/hjw/lin-02/k16-stage.json",
@@ -753,6 +797,26 @@
             "file": "ci/v4/core-tools.lock.json",
             "key": "/files/ci~1v4~1budget-policy.json"
           },
+          "platform_readings": [
+            {
+              "states": "host",
+              "value": "mac",
+              "file": "{operator}/desk-001/green-b5-01/desktop-cold-warm-build.json",
+              "path": "/host"
+            },
+            {
+              "states": "os",
+              "value": "macos",
+              "file": "{operator}/desk-001/green-b5-01/desktop-cold-warm-build.json",
+              "path": "/platform"
+            },
+            {
+              "states": "arch",
+              "value": "arm64",
+              "file": "{operator}/desk-001/green-b5-01/desktop-cold-warm-build.json",
+              "path": "/arch"
+            }
+          ],
           "evidence": [
             {
               "file": "{operator}/desk-001/green-b5-01/desktop-cold-warm-build.json",
@@ -991,6 +1055,26 @@
             "file": "{operator}/desk-001/hjw-b5-linux2/k16-stage.json",
             "path": "/policy_sha256"
           },
+          "platform_readings": [
+            {
+              "states": "host",
+              "value": "hjw",
+              "file": "{operator}/desk-001/hjw-b5-linux2/desktop-cold-warm-build.json",
+              "path": "/host"
+            },
+            {
+              "states": "os",
+              "value": "linux",
+              "file": "{operator}/desk-001/hjw-b5-linux2/desktop-cold-warm-build.json",
+              "path": "/platform"
+            },
+            {
+              "states": "arch",
+              "value": "x64",
+              "file": "{operator}/desk-001/hjw-b5-linux2/desktop-cold-warm-build.json",
+              "path": "/arch"
+            }
+          ],
           "evidence": [
             {
               "file": "{operator}/desk-001/hjw-b5-linux2/desktop-cold-warm-build.json",
