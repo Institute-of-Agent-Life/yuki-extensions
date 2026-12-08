@@ -64,7 +64,8 @@ RESIDUALS = (
     "On hjw, yuki-core's ci/windows.py names the run's folder runs/<lease token> and hands the run "
     "YUKI_CORE_TOOLS_DIR=runs/<token>/.yuki-core-tools. A place gives its children no variable that holds the token, "
     "but the checkout and the output lie in that folder, so a child's working folder and the paths it is handed "
-    "still name it. yuki-core owns the fix: a run folder named apart from the token.",
+    "still name it. yuki-core owns the fix: a run folder named apart from the token. Its --linux-arm64 runner, for "
+    "the Mac's Docker Linux that is now the merge gate, has not landed; whether it keeps that layout is yuki-core's.",
     "A process that a stage's child moves out of its process group, by setsid or a daemon's double fork, is not the "
     "stage's to end: the place names it, as a process whose command line names the place, and ends nothing for it.",
     "npm makes its cache folder as it loads its configuration: an npmrc that moves the cache outside the controlled "
