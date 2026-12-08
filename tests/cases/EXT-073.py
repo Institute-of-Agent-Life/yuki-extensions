@@ -2273,14 +2273,60 @@ def passed_since(checks, start):
     return len(checks.rows) > start and all(row["passed"] for row in checks.rows[start:])
 
 
+def tree_sha256(root, commit):
+    """The tree digest yuki-core's ci/source.py gives a snapshot, the SHA-256 of {path: SHA-256 of its bytes} as sorted
+    JSON, computed from the commit's own git objects: every file of its tree, read by git cat-file."""
+    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "-z", "--full-tree", commit],
+                            capture_output=True, check=True).stdout
+    blobs = []
+    for entry in filter(None, listed.split(b"\0")):
+        meta, _, path = entry.partition(b"\t")
+        if meta.split()[1] == b"blob":
+            blobs.append((path.decode(), meta.split()[2]))
+    cat = subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def ask():  # apart from the reads, so neither pipe fills while the other waits
+        cat.stdin.write(b"".join(oid + b"\n" for _, oid in blobs))
+        cat.stdin.close()
+    asking = threading.Thread(target=ask)
+    asking.start()
+    files = {}
+    try:
+        for path, oid in blobs:
+            header = cat.stdout.readline().split()
+            if len(header) != 3 or header[0] != oid:
+                raise ValueError(f"git cannot read the blob of {path} at {commit}: {header}")
+            digest, left = hashlib.sha256(), int(header[2])
+            while left:
+                chunk = cat.stdout.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ValueError(f"git stopped inside the blob of {path} at {commit}")
+                digest.update(chunk)
+                left -= len(chunk)
+            cat.stdout.read(1)
+            files[path] = digest.hexdigest()
+    finally:
+        asking.join()
+        cat.stdout.close()
+        cat.wait()
+    return sha(json.dumps(files, sort_keys=True).encode())
+
+
 def source_commit(root):
-    """This checkout's source identity: its git commit, or where git has none, as in hjw's snapshot under runs/<id>,
-    the snapshot's own .yuki-source.json once every file it names holds the SHA-256 it states and the tree digest
-    matches, as yuki-core's ci/source.py checks it. Raises ValueError, saying why, when neither holds."""
+    """This checkout's source identity, the commit and the tree digest that a git checkout and the snapshot made of it
+    both prove: from git, where root is the top of its own git checkout, the commit, the tree digest of the commit's
+    git objects, and whether the files differ from it; where git has none, as in a snapshot yuki-core's runner sent
+    under runs/<id>, the snapshot's own .yuki-source.json once every file it names holds the SHA-256 it states and
+    the tree digest matches, as ci/source.py checks it. Raises ValueError, saying why, when neither holds."""
     root = Path(root)
-    found = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
-    if found.returncode == 0:
-        return {"kind": "git", "commit": found.stdout.strip()}
+    top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode == 0 and Path(top.stdout.strip()).resolve() == root.resolve():
+        commit = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"], capture_output=True,
+                                text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=normal"],
+                               capture_output=True, text=True, check=True).stdout.strip()
+        return {"kind": "git", "commit": commit, "tree_sha256": tree_sha256(root, commit), "dirty": bool(dirty)}
     snapshot = root / ".yuki-source.json"
     if not snapshot.is_file():
         raise ValueError("no git and no .yuki-source.json: this checkout's source cannot be named")
@@ -2294,7 +2340,7 @@ def source_commit(root):
     if sha(json.dumps(source["files"], sort_keys=True).encode()) != source["tree_sha256"]:
         raise ValueError("source tree digest mismatch")
     return {"kind": "verified snapshot", "commit": source.get("commit"), "tree_sha256": source["tree_sha256"],
-            "snapshot_sha256": os.environ.get("YUKI_SOURCE_SNAPSHOT_SHA256")}
+            "dirty": source.get("dirty"), "snapshot_sha256": os.environ.get("YUKI_SOURCE_SNAPSHOT_SHA256")}
 
 
 def source_identity(root):
