@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import traceback
+import uuid
 
 
 def redact(text: str) -> str:
@@ -94,10 +95,12 @@ def main() -> int:
     snapshot = os.environ.get("YUKI_SOURCE_SNAPSHOT_SHA256")
     git = shutil.which("git") if not snapshot else None
     commit = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, text=True, capture_output=True) if git else None
-    manifest = {"task": args.task, "status": status,
+    # run_id tells this run apart from every other, whatever its folder is later called; host is the K16 host the
+    # slot's holder (devrun, or yuki-core's runner) names the run for, beside the platform it ran on.
+    manifest = {"task": args.task, "status": status, "run_id": uuid.uuid4().hex,
                 "phase": "preparation" if args.preparation else "acceptance",
                 "card_status": report.get("card_status", status),
-                "platform": platform.platform(), "python": sys.version,
+                "host": os.environ.get("YUKI_V4_HOST"), "platform": platform.platform(), "python": sys.version,
                 "source_commit": commit.stdout.strip() if commit and commit.returncode == 0 else None,
                 "source_snapshot_sha256": snapshot,
                 "command": [sys.executable, "ci/check.py", args.task, *(["--preparation"] if args.preparation else []), "--out", str(args.out)],
