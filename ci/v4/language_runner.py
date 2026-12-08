@@ -260,35 +260,29 @@ def untracked(root, scope):
 
 
 def group_gone(pgid):
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
-    return False
+    """No process of group pgid runs any more; one that exited and waits to be reaped runs nothing."""
+    from handshake_wire import group_alive
+    return not group_alive(pgid)
 
 
 def end_group(pgid, leader=None, grace=5.0):
-    """Ends process group pgid, SIGTERM first and SIGKILL after grace seconds, reaping its leader when it is ours,
-    until no process of the group is left. Refused when one still is."""
+    """Ends process group pgid, SIGTERM first and SIGKILL after grace seconds, until no process of it runs; then
+    reaps its leader when it is ours. Refused when one still runs."""
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 10.0)):
-        if leader is not None:
-            leader.poll()
         if group_gone(pgid):
-            return
+            break
         try:
             os.killpg(pgid, sig)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):
+            pass  # group_gone decides
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            if leader is not None:
-                leader.poll()
-            if group_gone(pgid):
-                return
+        while not group_gone(pgid) and time.monotonic() < deadline:
             time.sleep(0.05)
-    raise Refused(f"process group {pgid} is still running after SIGKILL")
+    else:
+        if not group_gone(pgid):
+            raise Refused(f"process group {pgid} is still running after SIGKILL")
+    if leader is not None:
+        leader.wait()
 
 
 def process_table():

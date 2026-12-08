@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import signal
+import subprocess
 import time
 
 KEEP = 1 << 16  # the diagnostics kept of a side's stderr, its last bytes
@@ -71,11 +72,19 @@ async def start(command, cwd, env, started=None):
 
 
 def group_alive(pgid):
+    """Whether process group pgid still holds a process that runs. A process that exited and waits to be reaped
+    keeps the group's ID and runs nothing; Linux signals such a group and macOS refuses with EPERM, so a group
+    killpg still finds is read in the process table, and one whose table cannot be read is alive."""
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
-    return True
+    except PermissionError:
+        pass
+    table = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True)
+    rows = [line.split() for line in table.stdout.splitlines() if line.strip()]
+    return table.returncode != 0 or not rows or any(
+        len(row) == 2 and row[0] == str(pgid) and not row[1].startswith("Z") for row in rows)
 
 
 async def exited(process):
@@ -104,6 +113,8 @@ async def end(process):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             break
+        except PermissionError:
+            pass  # group_alive decides
         if time.monotonic() > deadline:
             raise RuntimeError(f"process group {process.pid} is still running after SIGKILL")
         await asyncio.sleep(0.02)
