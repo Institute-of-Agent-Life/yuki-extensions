@@ -1766,6 +1766,50 @@ def snapshot_fixture(checks, ctx, base):
     checks.check("a snapshot whose files changed after it was made has no source identity: the run says why",
                  found["changed"][0] is None and "hash mismatch" in str(found["changed"][1]), "soft-guidance",
                  detail=found)
+
+    # Astra r3 B4: a git checkout and the snapshot yuki-core's runner makes of it, of one commit, name one source.
+    def snapshot_of(repo, top, edit=None):
+        """What ci/windows.py sends of repo: the files git lists, as ci/source.py lists them, with .yuki-source.json
+        naming the checkout's commit and the tree of the files sent; edit changes a file before the record is made."""
+        listed = subprocess.run(["git", "-C", str(repo), "ls-files", "--cached", "--others", "--exclude-standard",
+                                 "-z"], capture_output=True, check=True).stdout.decode().split("\0")
+        for name in sorted(set(listed) - {""}):
+            (top / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo / name, top / name)
+        if edit:
+            edit(top)
+        files = {name: sha((top / name).read_bytes()) for name in sorted(set(listed) - {""})}
+        commit = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                check=True).stdout.strip()
+        (top / ".yuki-source.json").write_text(json.dumps({
+            "commit": commit, "branch": "fixture", "dirty": False, "files": files,
+            "tree_sha256": sha(json.dumps(files, sort_keys=True).encode())}), encoding="utf-8")
+        return top
+    repo = base / "checkout"
+    (repo / "ci").mkdir(parents=True)
+    (repo / "ci/a.py").write_text("A = 1\n", encoding="utf-8")
+    (repo / "README.md").write_text("fixture\n", encoding="utf-8")
+    git_commit(repo)
+    found["checkout"] = attempt(lambda: source_commit(repo))
+    found["its snapshot"] = attempt(lambda: source_commit(snapshot_of(repo, base / "sent")))
+    found["a snapshot of another tree"] = attempt(lambda: source_commit(snapshot_of(
+        repo, base / "sent-other", lambda top: (top / "ci/a.py").write_text("A = 3\n", encoding="utf-8"))))
+    (repo / "ci/a.py").write_text("A = 4\n", encoding="utf-8")
+    found["the checkout, changed"] = attempt(lambda: source_commit(repo))
+
+    def named(label):
+        identity = found[label][0] or {}
+        return {k: identity.get(k) for k in ("commit", "tree_sha256", "dirty")}
+    checkout, sent, other = named("checkout"), named("its snapshot"), named("a snapshot of another tree")
+    checks.check("a git checkout and the snapshot yuki-core's runner makes of it name one source, which both can "
+                 "prove: the commit, and the tree digest ci/source.py gives a snapshot, here from the commit's own git "
+                 "objects; a snapshot of another tree claiming the same commit names another tree",
+                 bool(HEX40.fullmatch(str(checkout["commit"]))) and bool(HEX64.fullmatch(str(checkout["tree_sha256"])))
+                 and checkout == sent and checkout["dirty"] is False and other["commit"] == checkout["commit"] and
+                 bool(HEX64.fullmatch(str(other["tree_sha256"]))) and other["tree_sha256"] != checkout["tree_sha256"],
+                 "soft-guidance", detail=found)
+    checks.check("a git checkout whose files differ from its commit says so: its source is dirty",
+                 named("the checkout, changed")["dirty"] is True, "soft-guidance", detail=found)
     return {k: [v[0], str(v[1]) if v[1] else None] for k, v in found.items()}
 
 
