@@ -1670,6 +1670,7 @@ def tool_paths_fixture(checks, ctx, base):
             found["uv"] = attempt(lambda: place.run(["uv", "--version"], work)["stdout"].strip())
             found["npm"] = attempt(lambda: place.npm_dirs(work))
             found["stand_ins_ran"] = ran(fake)
+            found["children_path"] = place.env["PATH"].split(os.pathsep)
             return found
         finally:
             place.reclaim()
@@ -1699,6 +1700,10 @@ def tool_paths_fixture(checks, ctx, base):
                  "folders are the real npm's", bool(rel) and rel["stand_ins_ran"] == [] and
                  str((rel["uv"][0] or "")).startswith(uv) and isinstance(rel["npm"][0], dict) and
                  all(lr.within(path, ctx.cfg["env_root"]) for path in rel["npm"][0].values()), "escape", detail=found)
+    checks.check("a place's children get no relative PATH entry, which each would read against its own working "
+                 "folder: the entry is the run's own folder's", bool(rel) and all(
+                     os.path.isabs(entry) for entry in rel["children_path"]) and
+                 os.path.join(os.getcwd(), "fixture-bin") in rel["children_path"], "escape", detail=found)
     fail = found["an approved uv whose probe fails"][0] or {}
     checks.check("an approved uv whose version probe exits other than 0 is refused, though it prints the pinned "
                  "version; the probe ran as a stage's child, given no K16 lease", bool(fail) and
