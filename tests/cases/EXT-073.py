@@ -1976,7 +1976,7 @@ def own_receipt(ctx):
         if name == "fixtures":
             continue
         rows = record.get("categories") or []
-        stage_keys = ("pre_stage", "peak_observed", "peak_with_marks", "post_stage", "post_cleanup")
+        stage_keys = ("pre_stage", "peak_observed", "sampler_peak_observed", "post_stage", "post_cleanup")
         runs[name] = {**{k: record.get(k) for k in stage_keys},
                       "seconds": record.get("seconds"), "status": record["verdict"]["status"],
                       "category": record["verdict"]["category"],
@@ -2158,7 +2158,7 @@ def run(root, output):
         raise AssertionError(f"{len(failed)} of {len(checks.rows)} checks failed: " + "; ".join(failed))
     return "language-path-receipt.json", {
         "status": "PASS", "card": CARD, "checks": len(checks.rows), "build_slot": slot,
-        "k16": {name: {k: r.get(k) for k in ("pre_stage", "peak_observed", "peak_with_marks", "post_stage",
+        "k16": {name: {k: r.get(k) for k in ("pre_stage", "peak_observed", "sampler_peak_observed", "post_stage",
                                              "post_cleanup", "seconds")}
                 for name, r in ctx.stages.items()},
         "k00": {clause: len([r for r in checks.rows if r.get("k00") == clause]) for clause in K00}}

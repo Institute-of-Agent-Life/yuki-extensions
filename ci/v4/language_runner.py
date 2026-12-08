@@ -628,7 +628,7 @@ def judge(record, policy, category, escapes=(), residue=(), left_running=(), inv
                           "over": max(peaks) > entry["soft_guidance_bytes"]}
     warnings = [f"{name} peaked at {v['peak']} bytes, over its soft guidance of {v['guidance']}"
                 for name, v in soft.items() if v["over"]]
-    peak = record.get("peak_with_marks", record.get("peak_observed"))
+    peak = record.get("peak_observed")
     if peak is not None and peak > policy["warning_bytes"]:
         warnings.append(f"the host peaked at {peak} bytes, over W {policy['warning_bytes']}")
     h = policy["hard_limit_bytes"]
@@ -686,18 +686,21 @@ def run_stage(budget, policy, place, work, meter, category, interval=1.0, planne
     record["seconds"] = round(time.perf_counter() - began, 3)
     if planned is not None:
         record["precheck"] = checked
+    invalid = budget.validate(record, policy)  # the record as budget.stage made it, from its own observations
     record["categories"] = meter.rows[start:]
-    # budget.stage's peak_observed counts its own observations; every row the meter recorded while the stage ran,
-    # the stage's own marked ones included, is an observation of the same stage.
+    # budget.stage's peak_observed counts the sampler's observations alone; every row the meter recorded while the
+    # stage ran, the stage's own marked ones included, observes the same stage. The record publishes the largest of
+    # them all, the value judge() holds against H, and keeps the sampler's own beside it.
     record["marks"] = [{"mark": row["mark"], "host": row["host"]} for row in record["categories"] if "mark" in row]
     totals = [record["peak_observed"], *(row["host"] for row in record["categories"])]
-    record["peak_with_marks"] = max(totals) if None not in totals else None
+    record["sampler_peak_observed"] = record["peak_observed"]
+    record["peak_observed"] = max(totals) if None not in totals else None
     record["escapes"], record["residue"] = place.escapes(), place.residue()
     record["place"] = place.describe()
     if "traceback" in result:
         record["traceback"] = result["traceback"]
     record["verdict"] = judge(record, policy, category, record["escapes"], record["residue"], place.left_running,
-                              budget.validate(record, policy))
+                              invalid)
     return record, result.get("value")
 
 
