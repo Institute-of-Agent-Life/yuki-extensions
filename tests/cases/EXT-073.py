@@ -1780,8 +1780,10 @@ def allowlist_section(checks, ctx):
 
 # The Phase 0 cards whose receipts the proposal joins; with this card's own, the four owners the policy names.
 REQUIRED_CARDS = ("CORE-061", "EXT-072", "DESK-001")
-# Each host the receipts name, by its platform; and each category, by the one card that measures it.
-PLATFORMS = {"mac": ("macos", "arm64"), "hjw-linux": ("linux", "x86_64"), "hjw-windows": ("windows", "x86_64")}
+# Each host the receipts name, by its platform; and each category, by the one card that measures it. mac-linux is
+# the Mac's Docker Linux, the merge gate since 2026-12-07; hjw's hosts keep the measurements made there.
+PLATFORMS = {"mac": ("macos", "arm64"), "mac-linux": ("linux", "aarch64"), "hjw-linux": ("linux", "x86_64"),
+             "hjw-windows": ("windows", "x86_64")}
 OWNERS = {"core_target": "CORE-061", "ext_target": "EXT-072", "desktop_build": "DESK-001",
           "python_build": "EXT-073", "web_build": "EXT-073", "shared_cache_and_temp": "EXT-073"}
 # A stage's four K16 observations, each a reading of its evidence.
@@ -1921,14 +1923,16 @@ SAMPLING = "the formal build stages python, python-connector and static-web; the
 
 
 def host_id(cfg):
-    """The host as the receipts name it: mac, or hjw-linux for hjw's Linux platform."""
-    return cfg["name"] if cfg["name"] == "mac" else f"{cfg['name']}-{cfg['platform']}"
+    """The host as the receipts name it: mac for the Mac's own macOS, else the host and its platform, as mac-linux
+    for the Mac's Docker Linux and hjw-linux for hjw's Linux."""
+    return "mac" if (cfg["name"], cfg["platform"]) == ("mac", "macos") else f"{cfg['name']}-{cfg['platform']}"
 
 
 def os_arch(context):
-    """The platform as the policy's refs name it: macos-arm64, linux-x86_64, linux-arm64."""
+    """The platform as the policy's refs name it: macos-arm64, linux-aarch64 or linux-x86_64, the machine as the
+    system names it."""
     system = {"darwin": "macos"}.get(context["os"], context["os"])
-    machine = {"aarch64": "arm64", "amd64": "x86_64"}.get(context["arch"].lower(), context["arch"].lower())
+    machine = {"amd64": "x86_64"}.get(context["arch"].lower(), context["arch"].lower())
     return f"{system}-{machine}"
 
 
@@ -2004,7 +2008,7 @@ def calibration_section(checks, ctx):
               "context": {**ctx.context, "toolchains": getattr(ctx, "toolchains", None)}, "policy": receipts["policy"],
               "readings": receipts.get("readings"),
               "cards": {**receipts["cards"], CARD: {"repo": "yuki-extensions", "source": ctx.context["source"],
-                                                    "owns": list(OWNS), "hosts": {own["host"]: own}}},
+                                                    "owns": list(OWNS), "hosts": {own["host_id"]: own}}},
               "switch": receipts["switch"], "pending": [item for entry in receipts["cards"].values()
                                                         for item in entry.get("pending", [])]}
     checks.equal("this run's stages are measured and pass, so its receipt joins the other three cards'",
