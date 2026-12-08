@@ -21,8 +21,8 @@
         "pending": "hjw is not reachable from this card; its first Linux run records the digest"
       },
       "linux-arm64": {
-        "uv_sha256": null,
-        "pending": "the Mac's Docker Linux arm64 image holds no uv yet"
+        "uv_sha256": "75e1347575e3b9047e6a5435c2c2b9aefacb524b9d069b3bfebea74309548eff",
+        "source": "the uv of uv 0.12.0's uv-aarch64-unknown-linux-gnu.tar.gz (SHA-256 2c5d6e3092cc5223b10ff403880cc75121bf64e84644e7a0c69f643b0d89ac95, as the release's .sha256 states), which yuki-core's runner unpacks and mounts for the Mac's Docker Linux (roots.json docker.tools), read 2026-12-08"
       }
     },
     "build_closure": "ci/tooling.lock.json"
@@ -44,8 +44,9 @@
         "pending": "hjw is not reachable from this card; its first Linux run records the digest"
       },
       "linux-arm64": {
-        "node_sha256": null,
-        "pending": "the Mac's Docker Linux arm64 image holds no Node yet, and yuki-core's roots register no host for it"
+        "node_sha256": "13983bc18e26c431a8c33c453ec4c972aa1a2468aa41896047c088c840ecc014",
+        "npm_sha256": "8e5f6f3429f8cdbe693cdc29904e9d5a7b127a494bd15c804bd54c7403bfcbe7",
+        "source": "bin/node and the npm 10.9.2 npm-cli.js of node-v22.17.1-linux-arm64.tar.xz (SHA-256 a5bb879af2fe70e7b5dc5e0bbadecba88e87f45bd8e62c0c57b5c815a4cbbaa6, as nodejs.org's SHASUMS256.txt lists it), which yuki-core's runner unpacks and mounts for the Mac's Docker Linux (roots.json docker.tools), read 2026-12-08"
       }
     }
   },
