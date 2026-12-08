@@ -1016,9 +1016,27 @@ def process_fixture(checks, ctx, base):
             kill_marked(f"{marker}-wire-")
             if found_left:
                 raise RuntimeError(f"the wire left running: {found_left}")
+    def timed_out():
+        # Astra r3 B10: a command whose leader exits 0 at once while its child holds stdout past the timeout.
+        place = ctx.place("timed-out")
+        command = [sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
+                   "'import time; time.sleep(60)', sys.argv[1]])", f"{marker}-timed"]
+        seen = {}
+        try:
+            for check in (True, False):
+                outcome = refusal(lr, lambda: place.run(command, place.work, timeout=1, check=check))
+                seen[f"check={check}"] = {
+                    "outcome": [outcome[0], str(outcome[1])[-300:]] if outcome[0] == "refused" else
+                    ["accepted", outcome[1]["exit_code"]],
+                    "record": {k: place.commands[-1].get(k, "not recorded") for k in
+                               ("exit_code", "group_empty", "timed_out")}}
+        finally:
+            place.reclaim()
+        seen["left"] = [line for line in ps() if f"{marker}-timed" in line]
+        return seen
     for name, action in (("interrupted", interrupted), ("owned", owned), ("exited", exited),
                          ("bystander", bystander), ("unreadable", unreadable), ("unlisted", unlisted),
-                         ("unconfirmed", unconfirmed), ("wire", wire)):
+                         ("unconfirmed", unconfirmed), ("wire", wire), ("timed out", timed_out)):
         found[name], error = attempt(action)
         found[name] = found[name] or error
     kill_marked(marker)
@@ -1066,6 +1084,13 @@ def process_fixture(checks, ctx, base):
                  "and gives each up from its owner's list once it is seen gone", isinstance(got, dict) and
                  got["raised"] is None and got["still_started"] == [] and got["sides_exited"] == [True, True],
                  "node-server", detail=found)
+    got = found["timed out"]
+    checks.check("a command that runs past its timeout fails, its group ended first, whatever its leader's exit code "
+                 "and whether or not its caller checks that code: its record says it timed out",
+                 isinstance(got, dict) and got["left"] == [] and all(
+                     got[k]["outcome"][0] == "refused" and got[k]["record"]["timed_out"] is True and
+                     got[k]["record"]["exit_code"] == 0 for k in ("check=True", "check=False")), "node-server",
+                 detail=found)
     return found
 
 
