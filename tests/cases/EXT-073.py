@@ -1511,12 +1511,40 @@ def linux_prefix(ctx, top):
 # A case of the lease fixture's: its evidence and its failure name its output folder, and the lease itself.
 LEASE_CASE = '''"""The lease fixture's case: what it writes names its output folder, which the run's lease token names."""
 import hashlib
+import io
 import os
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci/v4"))
 from case_kit import write  # noqa: E402
+
+
+def add(pack, name, data):
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    pack.addfile(info, io.BytesIO(data))
+
+
+def archives(packs, output, lease):
+    """A tool's archives: one whose member holds the token, one nested in another, one whose member the token names,
+    one that cannot be read, one in a compression nothing here unpacks, and one that is clean."""
+    packs.mkdir()
+    with zipfile.ZipFile(packs / "leaky.zip", "w", zipfile.ZIP_DEFLATED) as pack:
+        pack.writestr("log.txt", f"cwd {output}, lease {lease}\\n" * 4)
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as pack:
+        pack.writestr("deep.log", f"lease {lease}\\n" * 4)
+    with tarfile.open(packs / "nested.tar.gz", "w:gz") as pack:
+        add(pack, "inner.zip", inner.getvalue())
+    with tarfile.open(packs / "named.tar.gz", "w:gz") as pack:
+        add(pack, f"{lease}/note.txt", b"nothing else\\n")
+    (packs / "broken.zip").write_bytes(b"PK\\x03\\x04" + b"not an archive" * 8)
+    (packs / "packed.zst").write_bytes(b"\\x28\\xb5\\x2f\\xfd" + bytes(64))
+    with zipfile.ZipFile(packs / "clean.zip", "w", zipfile.ZIP_DEFLATED) as pack:
+        pack.writestr("ok.txt", "nothing to hide\\n")
 
 
 def run(root, output):
@@ -1531,6 +1559,7 @@ def run(root, output):
         (logs / public).mkdir()
         (logs / public / "earlier.log").write_text("written under the public ID\\n", encoding="utf-8")
         (logs / "latest").symlink_to(logs / lease)
+        archives(output / "archives", output, lease)
     if os.environ.get("LEASE_FIXTURE_FAIL"):
         raise RuntimeError(f"stopped in {output} holding {lease}")
     return "report.json", {"status": "PASS", "output": str(output), "lease": lease}
@@ -1596,7 +1625,7 @@ def lease_fixture(checks, ctx, base):
                                         if marker in text],
                            "earlier": next((Path(out, f).read_text() for f in files if f.endswith("/earlier.log")),
                                            None),
-                           "failure": (out / "failure.txt").read_text()[-600:] if (out / "failure.txt").is_file()
+                           "failure": (out / "failure.txt").read_text()[-2000:] if (out / "failure.txt").is_file()
                            else None}
         return found
     found, error = attempt(nested)
@@ -1626,6 +1655,14 @@ def lease_fixture(checks, ctx, base):
                  raw["status"] == "FAIL" and bool(moved) and moved in (raw["failure"] or "") and
                  f"logs/{public_id}/earlier.log" in raw["files"] and raw["earlier"] == "written under the public ID\n",
                  "escape", detail=found or error)
+    packs = {f.removeprefix("archives/") for f in raw.get("files", []) if f.startswith("archives/")}
+    checks.check("an archive of the run's evidence is read member by member before anything is bundled: one whose "
+                 "member, at any depth, holds the lease token in its bytes or its name, one that cannot be read "
+                 "through, and one in a compression nothing here unpacks are withheld whole, each named in the run's "
+                 "failure; a clean archive stays", bool(raw) and packs == {"clean.zip"} and all(
+                     f"archives/{name}" in (raw["failure"] or "") for name in
+                     ("leaky.zip", "nested.tar.gz", "named.tar.gz", "broken.zip", "packed.zst")),
+                 "escape", detail={"archives": sorted(packs), "failure": raw.get("failure")} if raw else error)
     return found or error
 
 
