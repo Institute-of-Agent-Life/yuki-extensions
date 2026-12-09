@@ -1,13 +1,13 @@
 {
   "repo": "yuki-core",
-  "commit": "be3a47e11e6ee85f18cfa141be0c2f233e32955a",
+  "commit": "d22e027cd28b15a144bc935d1c0f1eaf41ca8cc6",
   "files": {
-    "ci/v4/budget.py": "fe35bb6c7e071d52fbb4c925294f66d676400c5f0161b8ccbbeee3bb66f05888",
-    "ci/v4/inventory.py": "0e14319f8339927c529acf72130f598944235d9053ade4a3a4033bf759bab943",
-    "ci/v4/clean.py": "44142ed90d8c5944bace1cd88a9dd868d0bc2ee0f54b0c0843add5db3c9fcc80",
+    "ci/v4/budget.py": "506bc2c7a2636237900f1fc0ccab01eca72c0e349482aea81f4e1c69c4156098",
+    "ci/v4/inventory.py": "67e262af0fac61b1cbaf4628055cabcf883da688217b23dcc6348f55f32b0437",
+    "ci/v4/clean.py": "b768421b6aad2c3accdf547e35cea47a4068a26b41e182284b6bb0891b7662a6",
     "ci/v4/budget-policy.json": "d5b5c208504f5c941779c5baf970e6ef66530e79989a73010fbdb4b8279fd075",
-    "ci/v4/roots.json": "c195a67671956327593a0fb2cb4fb23a26c8aaa2ff719090af4bd0b79b6011f0",
+    "ci/v4/roots.json": "96003300c7aafde5edf4710e7c223bf67bc49e5b4866d8b67a27b701ef64baac",
     "docs/taskbook/v4.1/audit/card-registry.json": "039c67b28be28465b1cf393ba26a2c1657b0ec4e98f5005d06751816798168b8",
-    "docs/taskbook/v4.1/execution-ledger.json": "992a8a09a0f350f402aa13f0843cbde54d10f476d9235b79ade3916b41756079"
+    "docs/taskbook/v4.1/execution-ledger.json": "3a15f4f7b4f2a10a6109d65ba107fe3cf65f48dd738b9fb7be54364b0c97e426"
   }
 }

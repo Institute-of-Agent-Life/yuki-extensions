@@ -1,0 +1,20 @@
+[project]
+name = "yuki-plugin-template"
+version = "0.1.0"
+description = "A Yuki plugin worker on the published Python SDK 1.4; copy this folder to start a Python plugin"
+requires-python = ">=3.12,<3.13"
+license = "AGPL-3.0-only"
+dependencies = ["yuki-plugin-sdk==1.4.0"]
+
+[project.scripts]
+yuki-plugin-template = "yuki_plugin_template.__main__:main"
+
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/yuki_plugin_template"]
+
+[tool.uv.sources]
+yuki-plugin-sdk = { path = "../../compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl" }

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 from contextlib import ExitStack
@@ -18,9 +19,20 @@ from handshake_cargo import vendor_sdk
 from rust_cache import build_root, plan as cache_plan, project_directory
 from units import inside, load_catalog, packaged, validate_unit, workspace_sdk
 
+if str(Path(__file__).with_name("v4")) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).with_name("v4")))
+import language_runner  # noqa: E402
+from case_kit import lease_places, public  # noqa: E402
+
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record(path: Path, value) -> None:
+    """value written as JSON with the K16 lease token this process holds named by its public run ID: on hjw the token
+    names the run's folder, so a command, its working folder or its output can carry it."""
+    path.write_text(json.dumps(public(value, lease_places()), indent=2) + "\n", encoding="utf-8")
 
 
 def stage(root: Path, unit: dict, build_path: Path, env: dict) -> None:
@@ -69,12 +81,26 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
         return build_source(root, unit, output)
     build_path = path
     env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "VIRTUAL_ENV"}}
+    transcripts = []
     with ExitStack() as stack:
         if unit["ecosystem"] == "python":
-            commands = [
-                ["uv", "lock", "--check", "--offline"],
-                ["uv", "build", "--no-sources", "--out-dir", str(output)],
-            ]
+            # The language runner's path, in a place under the precheck every EXT-073 stage passes: this process's
+            # environment refused when a cache, temporary folder or venv leaves the controlled roots, a HOME and XDG
+            # roots of the build's own, the toolchain the lock pins, its locked build environment, and the
+            # interpreter named on every uv command, so no .python-version above the unit chooses another.
+            place = language_runner.formal_place(f"package-{ident}", root=root, scope=(unit["path"],))
+            try:
+                language_runner.python_wheel(path, output, place, place.lock)
+            except language_runner.CommandFailed:
+                record(output / "build-failure.json", place.commands)
+                raise
+            finally:
+                transcripts.extend(place.commands)
+                place.reclaim()  # Refused when the place is not removed: no manifest then
+            if place.escapes():
+                raise language_runner.Refused(f"the build of {ident} wrote where it must not: "
+                                              + "; ".join(place.escapes()))
+            commands = []
         else:
             target = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="yuki-rust-build-")))
             build_path = target / "unit"
@@ -93,7 +119,6 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
                         ["cargo", "fetch", "--locked"],
                         ["cargo", "test", "--locked", "--offline", "--target-dir", str(target)],
                         ["cargo", "build", "--locked", "--release", "--target-dir", str(target)]]
-        transcripts = []
         for command in commands:
             if command[:2] == ["cargo", "fetch"]:  # the host the first command, rustc -vV, named
                 command = [*command, "--target", re.search(r"^host: (\S+)$", transcripts[0]["stdout"], re.M)[1]]
@@ -104,7 +129,7 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
             transcripts.append({"command": command, "exit_code": result.returncode,
                                 "stdout": result.stdout, "stderr": result.stderr})
             if result.returncode:
-                (output / "build-failure.json").write_text(json.dumps(transcripts, indent=2), encoding="utf-8")
+                record(output / "build-failure.json", transcripts)
                 raise RuntimeError(f"build failed: {command}; see {output / 'build-failure.json'}")
         if unit["ecosystem"] == "rust":
             metadata = __import__("tomllib").loads((path / "Cargo.toml").read_text(encoding="utf-8"))
@@ -118,6 +143,10 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
                 shutil.copy2(inside(path, notice), dest)
             shutil.copy2(path / "Cargo.lock", output / "Cargo.lock")
             shutil.copy2(path / "rust-toolchain.toml", output / "rust-toolchain.toml")
+    # The whole final package root, scanned as the language runner scans the packages it keeps.
+    if left := language_runner.leftovers(output):
+        raise language_runner.Refused(f"the final package root of {ident} holds dependencies or caches: "
+                                      + ", ".join(left))
     artifacts = {p.relative_to(output).as_posix(): sha256(p) for p in sorted(output.rglob("*"))
                  if p.is_file() and p.name != ".gitignore"
                  and not any(part.startswith("._") for part in p.relative_to(output).parts)}
@@ -125,8 +154,8 @@ def build(root: Path, ident: str, output: Path, *, test_evidence: Path | None = 
               "published": False, "manifest_sha256": sha256(path / ("pyproject.toml" if unit["ecosystem"] == "python" else "Cargo.toml")),
               "lock_sha256": sha256(path / ("uv.lock" if unit["ecosystem"] == "python" else "Cargo.lock")),
               "source": unit["source"], "license": unit["license"], "artifacts": artifacts, "commands": transcripts}
-    (output / "package-manifest.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    return result
+    record(output / "package-manifest.json", result)
+    return public(result, lease_places())
 
 
 def main():

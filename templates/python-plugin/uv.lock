@@ -1,0 +1,22 @@
+version = 1
+revision = 3
+requires-python = "==3.12.*"
+
+[[package]]
+name = "yuki-plugin-sdk"
+version = "1.4.0"
+source = { path = "../../compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl" }
+wheels = [
+    { filename = "yuki_plugin_sdk-1.4.0-py3-none-any.whl", hash = "sha256:508e1b6189c10257a43b5db6541ff22d23a7f9676e3ef0eb75b0c99f76ec83ba" },
+]
+
+[[package]]
+name = "yuki-plugin-template"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "yuki-plugin-sdk" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "yuki-plugin-sdk", path = "../../compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl" }]

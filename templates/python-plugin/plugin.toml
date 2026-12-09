@@ -1,0 +1,4 @@
+id = "template"
+version = "0.1.0"
+program = "yuki-plugin-template"
+grants = []
