@@ -1,0 +1,156 @@
+[
+  {
+    "method": "GET",
+    "path": "/agents/v1/devices",
+    "operation_id": "devices_agents_v1_devices_get"
+  },
+  {
+    "method": "GET",
+    "path": "/agents/v1/devices/{device_id}",
+    "operation_id": "device_status_agents_v1_devices__device_id__get"
+  },
+  {
+    "method": "GET",
+    "path": "/agents/v1/instances/{instance_id}/sessions",
+    "operation_id": "sessions_agents_v1_instances__instance_id__sessions_get"
+  },
+  {
+    "method": "GET",
+    "path": "/agents/v1/operations",
+    "operation_id": "operations_agents_v1_operations_get"
+  },
+  {
+    "method": "GET",
+    "path": "/agents/v1/operations/{operation_id}",
+    "operation_id": "operation_agents_v1_operations__operation_id__get"
+  },
+  {
+    "method": "POST",
+    "path": "/agents/v1/pair",
+    "operation_id": "pair_agents_v1_pair_post"
+  },
+  {
+    "method": "GET",
+    "path": "/agents/v1/terminals",
+    "operation_id": "terminals_agents_v1_terminals_get"
+  },
+  {
+    "method": "GET",
+    "path": "/agents/v1/terminals/{run_id}",
+    "operation_id": "terminal_agents_v1_terminals__run_id__get"
+  },
+  {
+    "method": "POST",
+    "path": "/agents/v1/terminals/{run_id}/control",
+    "operation_id": "terminal_control_agents_v1_terminals__run_id__control_post"
+  },
+  {
+    "method": "GET",
+    "path": "/agents/v1/terminals/{run_id}/controls/{request_id}",
+    "operation_id": "terminal_control_receipt_agents_v1_terminals__run_id__controls__request_id__get"
+  },
+  {
+    "method": "GET",
+    "path": "/client/v1/agent-shares",
+    "operation_id": "shares_overview_client_v1_agent_shares_get"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/agent-shares",
+    "operation_id": "share_publish_client_v1_agent_shares_post"
+  },
+  {
+    "method": "GET",
+    "path": "/client/v1/agent-shares/requests",
+    "operation_id": "share_requests_client_v1_agent_shares_requests_get"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/agent-shares/requests/{permission_id}/answer",
+    "operation_id": "share_answer_client_v1_agent_shares_requests__permission_id__answer_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/agent-shares/{identity}/revoke",
+    "operation_id": "share_revoke_client_v1_agent_shares__identity__revoke_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/agent-shares/{identity}/stop",
+    "operation_id": "share_stop_client_v1_agent_shares__identity__stop_post"
+  },
+  {
+    "method": "GET",
+    "path": "/client/v1/computer",
+    "operation_id": "get_computer_client_v1_computer_get"
+  },
+  {
+    "method": "GET",
+    "path": "/client/v1/computer-access",
+    "operation_id": "computer_access_overview_client_v1_computer_access_get"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer-access",
+    "operation_id": "computer_access_publish_client_v1_computer_access_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer-access/{identity}/revoke",
+    "operation_id": "computer_access_revoke_client_v1_computer_access__identity__revoke_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer/control",
+    "operation_id": "control_computer_client_v1_computer_control_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer/display-tickets",
+    "operation_id": "display_ticket_client_v1_computer_display_tickets_post"
+  },
+  {
+    "method": "GET",
+    "path": "/client/v1/computer/files",
+    "operation_id": "computer_files_client_v1_computer_files_get"
+  },
+  {
+    "method": "GET",
+    "path": "/client/v1/computer/files/content",
+    "operation_id": "computer_file_content_client_v1_computer_files_content_get"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer/restore",
+    "operation_id": "restore_computer_client_v1_computer_restore_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer/sleep",
+    "operation_id": "sleep_computer_client_v1_computer_sleep_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer/snapshots",
+    "operation_id": "snapshot_computer_client_v1_computer_snapshots_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer/snowluma/display-tickets",
+    "operation_id": "qq_display_ticket_client_v1_computer_snowluma_display_tickets_post"
+  },
+  {
+    "method": "POST",
+    "path": "/client/v1/computer/wake",
+    "operation_id": "wake_computer_client_v1_computer_wake_post"
+  },
+  {
+    "method": "GET",
+    "path": "/client/v1/delegations",
+    "operation_id": "delegations_page_client_v1_delegations_get"
+  },
+  {
+    "method": "WEBSOCKET",
+    "path": "/client/v1/computer/display"
+  }
+]
