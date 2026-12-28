@@ -115,5 +115,19 @@ def prepare(root, output):
 
 
 def run(root, output):
-    return "env-terminal.json",{"status":"BLOCKED","card_status":"AWAITING_RUNTIME_AND_SCOPED_RUN_BINDING",
-        "reason":"Full terminal acceptance requires the original authorized Work/run binding and an isolated Linux Manager/runsc/execd runtime."}
+    sys.path.insert(0, str(root / "ci/v4"))
+    from environment_consumer import exercise
+
+    terminal = "tests/unit/test_terminal_environment.py::test_"
+    tests = [
+        "tests/test_command_channel.py",
+        "tests/unit/test_environment_supervisor_tree.py",
+        "tests/unit/test_computer_control.py::test_supervisor_exposes_only_this_terminal_work_and_clears_inherited_service_labels",
+        terminal + "read_wait_cancellation_leaves_process_and_original_intent_alive",
+        terminal + "new_terminal_uses_one_execd_path_and_no_implicit_lifetime",
+        terminal + "native_pty_keeps_shell_state_and_arbitrary_stdin",
+        terminal + "native_shell_file_operations_and_detached_child",
+        terminal + "native_explicit_timeout_keeps_written_file_and_real_exit",
+    ]
+    return exercise(root, "EXT-020", "env-terminal-log.json", tests, ["tests/test_command_channel.py"],
+                    ["Host Work finish reconciliation", "personal secret store", "live execd and Connector"])
