@@ -17,8 +17,10 @@ role, new revision or substitute request ID. It dispatches once and never retrie
 automatically. If a reply is lost, inspect the original core operation and keep
 the original mutation identity; do not issue a replacement ID to guess success.
 
-Full EXT-038 is pending the public immutable-avatar and per-platform application
-bridge, historical-data disposition and formal publication. No avatar action is
-invented, no platform success is assumed, and no legacy private store is imported
-by this shared-role candidate. Tests explicitly distinguish this candidate from
-full `character-application` acceptance.
+The Python adapter in `python/character_control.py` keeps separate avatar application
+receipts by character, revision, platform and account. Its Host must provide current
+authorization, immutable asset reads and publication status. A lost acknowledgement
+is looked up by the original operation, including after a restart. Historical import
+checks the asset bytes and original receipts independently. It never sends an update
+or replaces an existing SOUL file. The reference server and live platform bridges
+require separate integration testing.
