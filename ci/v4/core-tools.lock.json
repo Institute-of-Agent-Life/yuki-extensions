@@ -1,8 +1,8 @@
 {
   "repo": "yuki-core",
-  "commit": "060ae848d34666da350f2c4ecfb6b0e11987e77a",
+  "commit": "452b48a41adc34bb117bd7e3fb675bb2fa2446c0",
   "files": {
-    "ci/v4/budget.py": "506bc2c7a2636237900f1fc0ccab01eca72c0e349482aea81f4e1c69c4156098",
+    "ci/v4/budget.py": "3a93cdf95471d869f96813d23a3c012fa8239636a9752a30ccda829420498849",
     "ci/v4/inventory.py": "67e262af0fac61b1cbaf4628055cabcf883da688217b23dcc6348f55f32b0437",
     "ci/v4/clean.py": "b768421b6aad2c3accdf547e35cea47a4068a26b41e182284b6bb0891b7662a6",
     "ci/v4/budget-policy.json": "a41eb6da1b50d9f4ee5451c8de938b03c7fcef94362974dfa42573a6ae9491d3",

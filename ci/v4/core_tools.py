@@ -49,7 +49,7 @@ class Tools:
 
 # A carried snapshot has no Git history. Bind its complete manifest, including the
 # commit and the two evidence dependencies, to the reviewed win Docker source.
-REVIEWED_LOCK = "ca36967f87e54282e1dfac9a3d5c43a9fed202d13427bfa1e9109271077e543c"
+REVIEWED_LOCK = "a379fc783f29d6019cb16acea339f7f2b09d25dd2b9f4e89076e2e7611559776"
 
 
 def read_lock(path=LOCK):
