@@ -24,8 +24,8 @@ from pathlib import Path
 from unittest import mock
 
 CARD = "EXT-071"
-# yuki-core main where PR #158 merged CORE-059 and CORE-060.
-CORE_COMMIT = "be3a47e11e6ee85f18cfa141be0c2f233e32955a"
+# yuki-core main where PR #158 merged CORE-059 and CORE-060: the lock may pin it or any commit after it.
+CORE_059_060 = "be3a47e11e6ee85f18cfa141be0c2f233e32955a"
 # What the card's K00 asks for, each answered by the checks tagged with it.
 K00 = {
     "worktree-kinds": "merged, unmerged, dirty and receipt-only worktrees are each handled on their own",
@@ -949,11 +949,57 @@ def kept_roots(cfg):
 
 # ---------------------------------------------------------------- real sources
 
+def release_negatives(checks, core_tools, lock, work):
+    """A carried lock has to prove the same revision, dependencies and policy as a checkout."""
+    path = work / "trial-lock.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    files = lock["files"]
+    old = "d22e027cd28b15a144bc935d1c0f1eaf41ca8cc6"
+    wrong = {**files, "ci/v4/budget-policy.json": "0" * 64}
+    parent_158 = "c440e69af09a09baa2409f5a6f0b261593891d3a"
+    trials = {"revision before the #158 merge": dict(lock, commit=parent_158),
+              "other revision with matching files": dict(lock, commit=old),
+              "incomplete dependency list": dict(lock, files={p: s for p, s in files.items()
+                                                               if p != "ci/v4/clean.py"}),
+              "changed policy digest": dict(lock, files=wrong)}
+    rejected = {}
+    for reason, candidate in trials.items():
+        path.write_text(json.dumps(candidate), encoding="utf-8")
+        _, error = attempt(lambda: core_tools.read_lock(path))
+        checks.check(reason + " is refused before loading tools", isinstance(error, core_tools.Refused))
+        rejected[reason] = str(error)
+    carried = work / "carried"
+    core_tools.materialize(carried, lock)
+    policy = carried / "ci/v4/budget-policy.json"
+    policy.write_bytes(policy.read_bytes() + b" ")
+    with mock.patch.dict(os.environ, YUKI_CORE_TOOLS_DIR=str(carried)):
+        _, error = attempt(lambda: core_tools.locked_files(lock))
+    checks.check("changed policy bytes are refused even with a valid lock", isinstance(error, core_tools.Refused))
+    rejected["changed carried policy"] = str(error)
+    return {"rejected": rejected, "commit": lock["commit"]}
+
+
 def core_contract(checks, core_tools, root):
     lock = core_tools.read_lock()
-    checks.equal("the lock pins yuki-core at the CORE-059/060 commit", (lock["repo"], lock["commit"]),
-                 ("yuki-core", CORE_COMMIT))
+    if os.environ.get("YUKI_CORE_TOOLS_DIR"):
+        # A snapshot carries the locked files but no history. Its ledger, checked against the lock, is yuki-core's
+        # own record of what had merged by the locked commit.
+        files, _ = core_tools.locked_files(lock, root)
+        cards = json.loads(files["docs/taskbook/v4.1/execution-ledger.json"])["cards"]
+        checks.check("the carried yuki-core ledger records CORE-059 and CORE-060 merged by PR #158",
+                     all(cards.get(card, {}).get("merged") is True and cards[card].get("pr") == 158
+                         for card in ("CORE-059", "CORE-060")))
+    else:
+        core = core_tools.core_root(root)
+        ancestry = core and subprocess.run(["git", "-C", str(core), "merge-base", "--is-ancestor", CORE_059_060,
+                                            lock["commit"]], capture_output=True, text=True)
+        checks.check("the lock pins a yuki-core commit at or after PR #158's merge of CORE-059 and CORE-060",
+                     bool(ancestry) and ancestry.returncode == 0,
+                     detail=(ancestry.stderr.strip() or f"exit {ancestry.returncode}") if ancestry
+                     else "no yuki-core checkout")
     closure = {"ci/v4/budget.py", "ci/v4/inventory.py", "ci/v4/budget-policy.json", "ci/v4/roots.json"}
+    closure.update({"ci/v4/clean.py", "docs/taskbook/v4.1/audit/card-registry.json",
+                    "docs/taskbook/v4.1/execution-ledger.json"})
     checks.check("the lock covers budget.py's import closure, the policy and the roots",
                  closure <= set(lock["files"]))
     forked = [p for p in ("ci/v4/budget-policy.json", "ci/v4/roots.json", "ci/v4/budget.py", "ci/v4/inventory.py")
@@ -1111,6 +1157,7 @@ def run(root, output):
         import core_tools
         import phase0
         lock = core_contract(checks, core_tools, root)
+        negatives = release_negatives(checks, core_tools, lock, work / "lock")
         contract_fixture(checks, core_tools, work / "contract")
         tools = core_tools.load()
         checks.check("budget, inventory and clean are the locked modules, bound to one another",
@@ -1120,6 +1167,20 @@ def run(root, output):
         budget, inventory = tools.budget, tools.inventory
         policy = budget.load_policy()
         checks.equal("the shared policy's hard line is H", policy["hard_limit_bytes"], 3221225472)
+        checks.equal("the warning is 2.5 GiB", policy["warning_bytes"], 2684354560)
+        for key, name in (("YUKI_V4_POLICY_PATH", "budget-policy.json"), ("YUKI_V4_ROOTS_PATH", "roots.json")):
+            active = Path(os.environ[key])
+            checks.check(key + " uses the locked bytes", active.parent == tools.dir
+                         and active.read_bytes() == tools.files["ci/v4/" + name])
+        hosts = budget.load_roots()["hosts"]
+        win = hosts["win"]
+        checks.equal("win uses the same controlled Linux build slot as the core suite",
+                     (win["ssh_alias"], win["platforms"]["linux-x86_64"]["controlled_root"], win["lock"]),
+                     ("win", "/tmp/yuki", "/tmp/yuki/lock"))
+        arm = hosts["mac"]["platforms"]["linux-aarch64"]["docker"]
+        checks.equal("PR #172 has suite, EXT and EXT-073 reservations",
+                     [arm["suite_growth"]["bytes"], arm["card_growth"]["EXT"]["bytes"],
+                      arm["card_growth"]["EXT-073"]["bytes"]], [2684354560, 1744830464, 1677721600])
         places = [("{home}", Path.home())] + ([("{workspace}", tools.workspace)] if tools.workspace else [])
         private = {form for place in [output, Path.home(), *([tools.workspace] if tools.workspace else [])]
                    for form in (str(place), place.as_posix())}
@@ -1131,6 +1192,7 @@ def run(root, output):
             (output / name).write_bytes((json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
             return value
 
+        emit("tool-lock-negative.json", negatives)
         emit("core-tools.json", {"lock": lock, "source": tools.source, "verified_files": sorted(lock["files"])})
         replay, fixture_repo, fixture_map = cleanup_fixture(checks, tools, phase0, work / "cleanup")
         emit("fixture-replay.json", replay)
@@ -1140,7 +1202,8 @@ def run(root, output):
         host_fixture(checks, tools, phase0, fixture_repo, fixture_map, work / "host")
         reconciliation_fixture(checks, inventory, phase0)
         real_map_fixture(checks, phase0, root, work / "real-map")
-        emit("unique-card-reconciliation.json", real_reconciliation(checks, tools, phase0, root))
+        reconciled = real_reconciliation(checks, tools, phase0, root)
+        emit("unique-card-reconciliation.json", reconciled)
         release_map = real_release_map(checks, phase0, root, emit)
 
         cfg = budget.host(budget.load_roots(), None, tools.workspace)
@@ -1155,6 +1218,14 @@ def run(root, output):
             emit("cleanup-plan.json", inventory.evidence_plan(plan, places))
             before["native_plan"] = {"sha256": sha(native.read_bytes()), "where": "work/cleanup-plan.native.json"}
         emit("release-retention-map.json", dict(release_map, local_packages=host["packages"]))
+        emit("retention-delta.json", {
+            "dry_run": True, "deleted_bytes": 0, "measured_before": before.get("before"),
+            "projected_after_bytes": before.get("projected_after_bytes"), "measured_after": None,
+            "would_remove_bytes": before.get("would_remove_bytes"), "blockers": before.get("blockers"),
+            "missing_receipts": before.get("missing_receipts"), "packages": host["packages"],
+            "unique_cards": reconciled["unique_ids"], "duplicates": reconciled["duplicates"],
+            "sources": ["release-retention-map.json", "unique-card-reconciliation.json"],
+            "checkout_problem": before.get("checkout_problem")})
         steady = emit("k16-observation.json", host["steady"])
         checks.check("steady is signed only from a reading in a build slot this run kept throughout, at or under H, "
                      "with every root present; a slot lost at any point leaves no plan and no reading",

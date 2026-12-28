@@ -47,12 +47,20 @@ class Tools:
         self.inventory, self.budget, self.clean = (modules[name] for name in MODULES)
 
 
+# A carried snapshot has no Git history. Bind its complete manifest, including the
+# commit and the two evidence dependencies, to the reviewed win Docker source.
+REVIEWED_LOCK = "ca36967f87e54282e1dfac9a3d5c43a9fed202d13427bfa1e9109271077e543c"
+
+
 def read_lock(path=LOCK):
     lock = json.loads(Path(path).read_text(encoding="utf-8"))
     if lock.get("repo") != "yuki-core" or not re.fullmatch(r"[0-9a-f]{40}", lock.get("commit") or "") or not (
             isinstance(lock.get("files"), dict) and lock["files"]
             and all(re.fullmatch(r"[0-9a-f]{64}", str(digest)) for digest in lock["files"].values())):
         raise Refused(f"{path} is not a yuki-core lock of a full commit and file SHA-256s")
+    canonical = json.dumps(lock, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(canonical).hexdigest() != REVIEWED_LOCK:
+        raise Refused("core tools commit or file list differs from the reviewed win Docker lock")
     return lock
 
 
