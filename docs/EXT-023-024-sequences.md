@@ -1,5 +1,7 @@
 # EXT-023 / EXT-024 真 Host 與原 Monty 對拍
 
+> **已退役（EXT-074）。** EXT-023、EXT-024 標為 RETIRED，原未完成的範圍退出。本文提到的 Code 插件、Monty 映像、harness 和重現命令已從倉庫移除，最後一版在 `f6e0a1e`。下文保留當時原文。回條仍在 `artifacts/EXT-023/`、`artifacts/EXT-024/`，可用 `python ci/legacy_code.py <回條目錄>` 唯讀讀回。
+
 本次先消費 CORE-034 `f74ecdd86b73` 未發布候選；三平台 ZIP、成員與
 producer SDK 鎖在 `artifacts/EXT-023/feed-fix-intake/`。先用原已建置 Rust
 consumer 重現，分開判斷 Host 修正與後續插件變更。SDK alpha.5 的 crate

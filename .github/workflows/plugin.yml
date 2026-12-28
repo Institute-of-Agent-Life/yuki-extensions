@@ -299,6 +299,8 @@ jobs:
         run: python -m unittest discover -s tests/unit -p test_download_http.py -v
       - name: Check cache isolation and package integrity
         run: python -m unittest discover -s tests/unit -p test_ci_cache.py -v
+      - name: Check OCI source packaging and crate archive integrity
+        run: python -m unittest discover -s tests/unit -p test_oci_package.py -v
       - name: Restore checksum-verified crate distributions
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -345,56 +347,6 @@ jobs:
             artifacts/EXT-019/ci/*.txt
           if-no-files-found: error
 
-  monty-runtime:
-    name: runtime (monty-runtime, ubuntu-latest)
-    needs: select
-    if: contains(fromJSON(needs.select.outputs.units), 'monty-runtime')
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Ensure the Linux image policy parser is installed
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends apparmor
-      - run: rustup toolchain install 1.96.0 --profile minimal
-      - name: Build and exercise the native Monty image with enforced isolation
-        run: python ci/monty_linux_check.py --out dist/monty-runtime-native
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: runtime-monty-runtime-ubuntu-latest-${{ github.sha }}
-          path: dist/monty-runtime-native/
-          if-no-files-found: error
-
-  codemode-worker:
-    name: worker (codemode, ${{ matrix.os }})
-    needs: select
-    if: contains(fromJSON(needs.select.outputs.units), 'monty-runtime')
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: rustup toolchain install 1.96.0 --profile minimal
-      - run: python ci/codemode_worker_check.py --out dist/codemode-worker
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: worker-codemode-${{ matrix.os }}-${{ github.sha }}
-          path: |
-            dist/codemode-worker/manifest.json
-            dist/codemode-worker/*.txt
-          if-no-files-found: error
-
   package:
     needs: select
     if: needs.select.outputs.units != '[]'
@@ -434,12 +386,6 @@ jobs:
         env:
           YUKI_RUST_CACHE_ROOT: ${{ github.workspace }}/.ci-transfer/rust-cache
         run: python ci/package.py --unit ${{ matrix.unit }} --out dist/${{ matrix.unit }}
-      - name: Verify OCI source packaging and archive integrity faults
-        if: matrix.unit == 'monty-runtime'
-        run: python -m unittest discover -s tests/unit -p test_oci_package.py -v
-      - name: Preserve native failure evidence without masking the failed gate
-        if: matrix.unit == 'monty-runtime'
-        run: python -m unittest discover -s tests/unit -p test_monty_ci_evidence.py -v
       - name: Validate the offline direct Compose configuration
         if: matrix.unit == 'yuki-setup' && runner.os == 'Linux'
         run: docker compose -f deploy/compose/direct.yaml config --quiet

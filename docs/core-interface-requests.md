@@ -13,6 +13,10 @@ Telegram、飛書、web-fetch 與 env 的 Windows 候選回條已記入實作進
 
 核心 #104 的 `search.begin/finish/status` 已交付未發布的開發包。原 #101 提出的 Tavily 安裝與外部預算需求已隨本倉範圍變更結案。模型原生 `web_search` 使用現有核心連線與根帳本，Windows 回條在 `artifacts/EXT-029/01`。本卡無需等待 Tavily 配置。
 
+## CORE-034／015 → EXT-023／024：隨 Code 退役結案
+
+EXT-074 把 EXT-023、EXT-024、EXT-064 標為 RETIRED。下方三節 CORE-034／015 對 Code 的請求不再需要核心交付，包括凍結投影、pending／unknown 回讀、H14 根額度見證和 nested 拒絕回條。原文保留為歷史。舊 Code 的已付與未知結果只讀，不重跑腳本。
+
 ## CORE-002 → EXT-007／EXT-019
 
 已收到 CORE-002 `89f15db` 的未發布 oracle、index 與 manifest，

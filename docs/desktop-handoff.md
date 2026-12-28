@@ -18,6 +18,8 @@ macOS 與 Linux 的安裝包名稱、GitHub 報告的 digest 均列在 lock。
 | beta.8 的 tag 釘 rev 7，源安裝釘 rev 9 | 已安裝的 beta 比照原服務。手動升版時，Desktop 倉先更新 source.json、重生 DTO、釘 Connector，再驗打包 UI 與服務能力。 |
 | 新 Host／插件尚未交付真消費證據 | 保留舊服務與設備資料。新服務的 shim 或 Desktop PR 須以其實際接口差異決定。 |
 
+EXT-074 之後 Tavily 已退役，本倉不提供 Tavily 後端。`search_backend` 的 `tavily` 值只是核心 Admin 合同的舊值；搜尋使用核心的模型原生 `web_search`。
+
 執行 `python ci/check.py EXT-019 --out artifacts/EXT-019/local` 可重算結果。
 `desktop-callsite-pin.json` 的 H30 包含 TypeScript AST 中 renderer、preload、IPC、
 HTTP 與 Connector CLI 的呼叫、原始參數、行號與 DTO 引用。路由表分列 OpenAPI

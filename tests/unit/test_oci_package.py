@@ -3,7 +3,6 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import shutil
 import sys
 import tarfile
 import tempfile
@@ -17,20 +16,39 @@ from units import BoundaryError, load_catalog, validate_unit
 
 
 class ImageInputs(unittest.TestCase):
+    @staticmethod
+    def unit(root):
+        """A minimal OCI release unit: a recipe on its locked base image, its runtime manifest, and a lock of every
+        file it ships."""
+        source = root / "images/demo"
+        (source / "backend").mkdir(parents=True)
+        base = "docker.io/library/python@sha256:" + "1" * 64
+        files = {"Dockerfile": f"FROM {base}\nCOPY backend /opt/backend\n",
+                 "runtime.toml": 'name = "demo"\nversion = "0.1.0"\nplatform = "linux/amd64"\n',
+                 "base-images.lock.json": json.dumps([{"ref": base}]), "baseline.lock.json": json.dumps({"files": []}),
+                 "LICENSE": "fixture\n", "backend/bridge.py": "VALUE = 0\n"}
+        for name, body in files.items():
+            (source / name).write_text(body, encoding="utf-8")
+        (source / "runtime.lock").write_text("[files]\n" + "".join(
+            f'"{name}" = "{hashlib.sha256((source / name).read_bytes()).hexdigest()}"\n' for name in sorted(files)),
+            encoding="utf-8")
+        (root / "catalog").mkdir()
+        (root / "catalog/demo.json").write_text(json.dumps({
+            "unit_id": "demo", "kind": "image", "path": "images/demo", "ecosystem": "oci", "version": "0.1.0",
+            "tag_prefix": "demo/v", "license": "AGPL-3.0-only", "notices": ["LICENSE"],
+            "source": {"repository": "fixture"}}), encoding="utf-8")
+        return source
+
     def test_package_and_reject_changed_or_unlocked_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "catalog").mkdir()
-            shutil.copyfile(ROOT / "catalog/monty-runtime.json", root / "catalog/monty-runtime.json")
-            shutil.copytree(ROOT / "images/monty-runtime", root / "images/monty-runtime",
-                            ignore=shutil.ignore_patterns("inputs", "._*", "__pycache__"))
-            unit = load_catalog(root)["monty-runtime"]
-            package = build(root, "monty-runtime", root / "out")
+            source = self.unit(root)
+            unit = load_catalog(root)["demo"]
+            package = build(root, "demo", root / "out")
             archive = next((root / "out").glob("*.tar.gz"))
             with tarfile.open(archive) as tar:
                 received = {m.name: hashlib.sha256(tar.extractfile(m).read()).hexdigest() for m in tar if m.isfile()}
             self.assertEqual(received, package["members"])
-            source = root / "images/monty-runtime"
             bridge = source / "backend/bridge.py"
             original = bridge.read_bytes()
             bridge.write_bytes(original + b"\n# altered after pinning\n")

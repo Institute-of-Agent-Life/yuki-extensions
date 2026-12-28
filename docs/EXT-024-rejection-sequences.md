@@ -1,5 +1,7 @@
 # EXT-024：普通拒絕後的獨立呼叫
 
+> **已退役（EXT-074）。** EXT-023、EXT-024 標為 RETIRED，原未完成的範圍退出。本文提到的 Code 插件、Monty 映像、harness 和重現命令已從倉庫移除，最後一版在 `f6e0a1e`。下文保留當時原文。回條仍在 `artifacts/EXT-023/`、`artifacts/EXT-024/`，可用 `python ci/legacy_code.py <回條目錄>` 唯讀讀回。
+
 本次只消費 CORE-015 `969fb62e34de` 的未發布逐項拒絕候選，原 Monty
 映像、Rust Code binary 與 launcher 沿已驗 digest，不重跑已完成的六個恢復案例。
 先逐三平台 ZIP 核來源、SDK、manifest、所有成員與實含方法，再在 HJW Windows／Arch
