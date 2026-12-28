@@ -33,9 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = tx.send(result.map_err(|e| e.to_string()));
                 }
             }
-            Incoming::Call { method, id, params }
-                if method == "tool.call" || method == "command.invoke" =>
-            {
+            Incoming::Call { method, id, params } if method == "tool.call" => {
                 let (rpc, stop) = (rpc.clone(), stop.clone());
                 // Reap completed requests so a long-running plugin does not
                 // retain JoinHandles or result values from earlier queries.
@@ -57,13 +55,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 workers.push(thread::spawn(move || {
-                    let selection = if method == "tool.call" && params["name"] == "trace_query" {
+                    let selection = if params["name"] == "trace_query" {
                         query::parameters(&params["arguments"]).map(|args| ("trace.read", args))
-                    } else if method == "command.invoke" && params["name"] == "/ai/trace/export" {
-                        query::export_parameters(
-                            params["arguments"]["text"].as_str().unwrap_or_default(),
-                        )
-                        .map(|args| ("trace.export", args))
                     } else {
                         Err("unknown trace invocation")
                     };
