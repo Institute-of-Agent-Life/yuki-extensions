@@ -378,10 +378,9 @@ class Place:
         self.env.update(lock["stage_env"])
         self.env.update(private_env(self.work))
         if "PATH" in self.env:
-            # A relative entry, an empty one too, is read against this process's folder once, as shutil.which
-            # reads it: a child would read it against its own working folder, which a unit's files fill.
-            self.env["PATH"] = os.pathsep.join(os.path.abspath(entry or os.curdir)
-                                               for entry in self.env["PATH"].split(os.pathsep))
+            # A child could resolve a relative entry against an untrusted working directory.
+            self.env["PATH"] = os.pathsep.join(entry for entry in self.env["PATH"].split(os.pathsep)
+                                               if os.path.isabs(entry))
         self.home = Path(self.env["HOME"])
         self.verified = {}  # each tool of TOOLS that passed require(), as the argv that runs it
         self.commands, self.reclaimed, self.left_running, self.groups, self.naming = [], False, [], [], []
@@ -410,6 +409,10 @@ class Place:
         command = [str(a) for a in argv]
         if command and command[0] in TOOLS:
             command = [*self.tool(command[0]), *command[1:]]
+        carrying = [name for name, value in self.env.items()
+                    if any(token and token in value for token, _ in self.lease)]
+        if carrying:
+            raise Refused("child environment carries the K16 lease token in " + ", ".join(carrying))
         start = time.perf_counter()
         process = subprocess.Popen(command, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, start_new_session=True)

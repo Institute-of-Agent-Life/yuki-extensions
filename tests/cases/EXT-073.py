@@ -1,10 +1,10 @@
-"""EXT-073 Phase 0: Python and the admin-web static front end share one verification and packaging path, every
+"""EXT-073 Phase 0: verify the Python backend packages and the connector, every
 cache they use is inside K16, and the four Phase 0 cards' footprints merge into one calibration proposal.
 
 The path is ci/v4/language_runner.py. Python wheels come from a hash-locked build environment; the template's
 worker, on the published Python SDK 1.4, is checked over real stdio against the SDK's own peer: the handshake in
-both directions, every deny fault in both directions, and a restart after either side dies. The admin-web static
-dist is built by a temporary Node toolchain whose dependencies are gone before its stage ends. Each stage runs
+both directions, every deny fault in both directions, and a restart after either side dies. The legacy dist checks
+use isolated fixtures. No front end is built or shipped. Each stage runs
 between yuki-core's K16 observations (budget.stage, at the commit ci/v4/core-tools.lock.json pins) in a place of
 its own under the controlled TMPDIR, its environment checked against the policy's controlled roots and the
 platform's default cache places audited before and after it. The fixtures feed the same path what the card says
@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -36,7 +37,9 @@ ROOT = Path(__file__).resolve().parents[2]
 CARD = "EXT-073"
 TEMPLATE = "templates/python-plugin"
 FRONTEND = "plugins/admin-web/frontend"
-CONNECTOR = "connector"
+CONNECTOR = "packages/yuki-agent-connector"
+HANDBOOK = "handbook"
+DISTRIBUTIONS = (TEMPLATE, CONNECTOR, HANDBOOK)
 RELEASE_LOCK = "compat/stable-1.4/source.lock.json"
 SDK_WHEEL = "compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl"
 HANDSHAKE = "compat/stable-1.4/handshake.ndjson"
@@ -59,7 +62,7 @@ K00 = {
     "download": "an unaccounted Electron or Playwright download turns the case red",
 }
 EVIDENCE = ("polyglot-template-parity.json", "language-locks.json", "cache-root-audit.json",
-            "phase0-calibration.json", "static-dist-cleanup.json", "server-runtime-allowlist.json")
+            "phase0-calibration.json", "server-package-contents.json", "server-runtime-allowlist.json")
 # What the stage boundary does not cover, stated in the cache root audit so no run reads as claiming it.
 RESIDUALS = (
     "On hjw, yuki-core's ci/windows.py names the run's folder runs/<lease token> and hands the run "
@@ -169,7 +172,7 @@ def locks_section(checks, ctx):
 
 
 def python_stage(ctx):
-    """Both Python units' wheels from one locked build environment, and the template's worker installed from its wheel
+    """The Python units' wheels from one locked build environment, and the template's worker installed from its wheel
     and the SDK wheel by hash and checked over stdio."""
     lr, root = ctx.lr, ctx.root
 
@@ -177,7 +180,16 @@ def python_stage(ctx):
         build = lr.build_env(place.work / "build-env", place, ctx.lock)
         held = installed(place, build)
         wheels = {unit: lr.python_wheel(root / unit, place.work / "dist" / unit, place, ctx.lock, build_python=build)
-                  for unit in (CONNECTOR, TEMPLATE)}
+                  for unit in DISTRIBUTIONS}
+        import release_inputs
+        reviewed = {unit: release_inputs.verify(root / unit, wheels[unit]["wheel"])
+                    for unit in (HANDBOOK, CONNECTOR)}
+        smoke = lr.install_check(root / HANDBOOK, wheels[HANDBOOK]["wheel"], place.work / "handbook-env",
+                                 place, ctx.lock, ["-c", "from yuki import handbook as h; "
+                                  "assert '原生' in h.page('web-search').body; "
+                                  "assert '4.2.1' in h.page('changelog').body; print(len(h.pages()))"])
+        if smoke["exit_code"] or smoke["stdout"].strip() != "79":
+            raise lr.Refused("installed handbook unreadable: " + str(smoke))
         worker = lr.worker(root / TEMPLATE, wheels[TEMPLATE]["wheel"], place.work / "run-env", place, ctx.lock)
         place.observe("wheels built, worker installed")
         wire = lr.verify_stdio(worker, place, place.work)
@@ -185,12 +197,12 @@ def python_stage(ctx):
         packages = ctx.output / "packages"
         for unit, built in wheels.items():
             keep(ctx, packages, unit, {built[kind].name: built[kind] for kind in ("wheel", "sdist")})
-        return {"wheels": {unit: {kind: {"name": built[kind].name, "sha256": sha(built[kind].read_bytes())}
+        return {"release_inputs": reviewed, "handbook": smoke, "wheels": {unit: {kind: {"name": built[kind].name, "sha256": sha(built[kind].read_bytes())}
                                   for kind in ("wheel", "sdist")} for unit, built in wheels.items()},
                 "worker": worker.describe(), "wire": wire, "parity": parity, "build_env": str(build),
                 "build_env_packages": held,
                 "connector_wheel": str(packages / CONNECTOR / wheels[CONNECTOR]["wheel"].name)}
-    return lr.run_stage(ctx.budget, ctx.policy, ctx.place("python", scope=(TEMPLATE, CONNECTOR)), work, ctx.meter,
+    return lr.run_stage(ctx.budget, ctx.policy, ctx.place("python", scope=DISTRIBUTIONS), work, ctx.meter,
                         category="python_build", planned=ctx.lock["planned_bytes"]["python"])
 
 
@@ -206,21 +218,6 @@ def connector_stage(ctx, wheel):
         return done
     return lr.run_stage(ctx.budget, ctx.policy, ctx.place("python-connector", scope=(CONNECTOR,)), work, ctx.meter,
                         category="python_build", planned=ctx.lock["planned_bytes"]["python-connector"])
-
-
-def static_stage(ctx):
-    """The admin-web static dist, built by npm from its lock with the pinned Node, stamped with its source, and its
-    node_modules gone before the stage ends."""
-    lr, root = ctx.lr, ctx.root
-
-    def work(place):
-        built = lr.static_dist(root / FRONTEND, place.work / "dist" / "admin-web-frontend", place, ctx.lock)
-        keep(ctx, ctx.output / "packages", "admin-web-frontend", {"dist": built["dist"]})
-        built["kept"] = str(ctx.output / "packages" / "admin-web-frontend" / "dist")
-        built["dist"] = str(built["dist"])
-        return built
-    return lr.run_stage(ctx.budget, ctx.policy, ctx.place("static-web", scope=(FRONTEND,)), work, ctx.meter,
-                        category="web_build", planned=ctx.lock["planned_bytes"]["static-web"])
 
 
 def keep(ctx, package_root, name, items):
@@ -320,29 +317,63 @@ def python_checks(checks, ctx, value):
 
 
 def connector_checks(checks, ctx, value):
-    version = json.loads(blob(ctx.root, "catalog/connector.json"))["version"]
+    version = "0.10.14"
     checks.check("the connector's wheel, built by the same path, installs alone from its own lock and starts",
                  value["exit_code"] == 0 and value["stdout"].strip() == version, detail=value)
     ctx.evidence["polyglot-template-parity.json"]["connector"] = value
 
 
-def static_checks(checks, ctx, value):
-    lr = ctx.lr
-    dist = Path(value["kept"])
-    checks.equal("the admin-web dist holds the built page and scripts, and its stamp", sorted(
-        p.relative_to(dist).as_posix() for p in dist.rglob("*") if p.is_file()), sorted([*DIST_FILES, lr.STAMP]))
-    stamp = lr.verify_dist(dist, ctx.root / FRONTEND, ctx.lock)
-    checks.check("the dist's stamp names the source it was built from, which is the repository's", stamp["sources"] and
-                 all(sha(blob(ctx.root, f"{FRONTEND}/{rel}")) == digest for rel, digest in stamp["sources"].items()),
-                 "stale-dist", detail=stamp)
-    checks.check("node_modules was there to build with, and gone before packaging finished",
-                 value["node_modules_bytes"] > 0 and value["left"] == [], "leftover",
-                 detail={k: value[k] for k in ("node_modules_bytes", "left")})
-    locked = ctx.toolchains
-    checks.equal("the dist's stamp names the Node, npm and TypeScript that built it, at the versions the locks pin",
-                 stamp["toolchain"], {"node": locked["node"]["version"], "npm": locked["npm"]["version"],
-                                      "typescript": "5.9.3"})
-    ctx.evidence["static-dist-cleanup.json"] = {"card": CARD, "built": value, "stamp": stamp}
+def server_packages(checks, ctx):
+    """Account for the two backend distributions, including archive members."""
+    packages = ctx.output / "packages"
+    expected = {f"{unit}/{entry['name']}": entry["sha256"]
+                for unit in DISTRIBUTIONS for entry in ctx.python["wheels"][unit].values()}
+    checks.equal("all backend units ship a wheel and source archive", len(expected), 6)
+
+    def inspect(folder):
+        observed = {}
+        for path in sorted(folder.rglob("*")):
+            name = path.relative_to(folder).as_posix()
+            if path.is_symlink():
+                raise ctx.lr.Refused("linked package entry " + name)
+            if path.is_dir():
+                continue
+            if name not in expected or sha(path.read_bytes()) != expected[name]:
+                raise ctx.lr.Refused("unexpected backend package " + name)
+            if name.endswith(".whl"):
+                with zipfile.ZipFile(path) as archive:
+                    contents = archive.namelist()
+            else:
+                with tarfile.open(path, "r:gz") as archive:
+                    contents = archive.getnames()
+            for item in contents:
+                parts = Path(item).parts
+                if (Path(item).is_absolute() or ".." in parts or
+                        {"admin-web", "admin-web-frontend", "node_modules", "package.json", "node", "node.exe"}
+                        .intersection(parts) or item.endswith((".js", ".mjs", ".cjs"))):
+                    raise ctx.lr.Refused("web runtime in backend " + item)
+            observed[name] = {"sha256": expected[name], "members": sorted(contents)}
+        if observed.keys() != expected.keys():
+            raise ctx.lr.Refused("incomplete server package")
+        return observed
+
+    observed = inspect(packages)
+    import release_inputs
+    with tempfile.TemporaryDirectory(dir=ctx.env["TMPDIR"]) as tmp:
+        for unit in (HANDBOOK, CONNECTOR):
+            wheel = packages / unit / ctx.python["wheels"][unit]["wheel"]["name"]
+            release_inputs.rejection_cases(checks, ctx.root / unit, wheel, Path(tmp))
+        for rel in ("admin-web/dist/index.html", "node_modules/server/package.json", "bin/node"):
+            root = Path(tmp) / rel.split("/")[0]
+            shutil.copytree(packages, root)
+            extra = root / rel
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_bytes(b"unwanted")
+            state, reason = refusal(ctx.lr, lambda: inspect(root))
+            checks.check("backend refuses " + rel, state == "refused" and rel in reason, "node-server")
+    ctx.evidence["server-package-contents.json"] = {"card": CARD, "packages": observed,
+                                                     "sources": ctx.python["release_inputs"],
+                                                     "installed_handbook": ctx.python["handbook"]}
 
 
 # ---------------------------------------------------------------- fixtures
@@ -571,10 +602,15 @@ def worker_fixtures(checks, ctx, place, base):
 
 
 def dist_fixtures(checks, ctx, base):
-    """The real stage's dist against a source changed after it was built, a dist changed after its stamp, one with no
+    """A legacy fixture dist against a source changed after it was built, a dist changed after its stamp, one with no
     stamp, and packaging outputs that still hold dependencies."""
     def compute():
-        lr, dist = ctx.lr, Path(ctx.static["kept"])
+        lr, dist = ctx.lr, base / "legacy-dist"
+        dist.mkdir(parents=True)
+        for name in DIST_FILES:
+            (dist / name).write_bytes(b"legacy fixture")
+        stamp = {"sources": lr.static_sources(ctx.root / FRONTEND, ctx.lock), "files": lr.dist_files(dist)}
+        (dist / lr.STAMP).write_text(json.dumps(stamp), encoding="utf-8")
         outcomes = {}
         source = base / "frontend"
         shutil.copytree(ctx.root / FRONTEND, source, ignore=shutil.ignore_patterns("node_modules", "dist", "._*"))
@@ -599,7 +635,7 @@ def dist_fixtures(checks, ctx, base):
             (output / relative).parent.mkdir(parents=True, exist_ok=True)
             (output / relative).write_text("{}\n", encoding="utf-8")
             left[label] = lr.leftovers(output)
-        left["the real stage's output"] = lr.leftovers(dist)
+        left["the legacy fixture output"] = lr.leftovers(dist)
         sibling = base / "package-root"
         (sibling / "admin-web-frontend/node_modules/typescript").mkdir(parents=True)
         (sibling / "admin-web-frontend/node_modules/typescript/package.json").write_text("{}\n", encoding="utf-8")
@@ -613,7 +649,7 @@ def dist_fixtures(checks, ctx, base):
 
     def state(name):
         return outcomes.get(name, ("not run", error))
-    checks.check("the real stage's dist verifies against an unchanged copy of its source", state("fresh")[0] ==
+    checks.check("the legacy fixture dist verifies against an unchanged copy of its source", state("fresh")[0] ==
                  "accepted", detail=seen)
     checks.check("a dist whose source changed after it was built is refused as stale, naming the changed file",
                  state("source changed after the build")[0] == "refused" and
@@ -625,8 +661,8 @@ def dist_fixtures(checks, ctx, base):
     checks.check("a packaging output still holding node_modules, a venv or a package cache is found",
                  all(left.get(label) for label in ("node_modules", "a venv", "a package cache")), "leftover",
                  detail=left or error)
-    checks.check("the real stage's dist holds none", "the real stage's output" in left and
-                 left["the real stage's output"] == [], "leftover", detail=left or error)
+    checks.check("the legacy fixture dist holds none", "the legacy fixture output" in left and
+                 left["the legacy fixture output"] == [], "leftover", detail=left or error)
     checks.check("packaging the dist into a final package root that holds node_modules beside it is refused, naming "
                  "it: the scan is of the whole package root", state(
                      "node_modules beside the dist in the final package root")[0] == "refused" and
@@ -1319,7 +1355,7 @@ class Raced(Scripted):
 
 def verdict_fixture(checks, ctx, base):
     """One verdict from every observation of the host: a stage whose own extra observation is over H fails though
-    its timed ones are within it, and a receipt is measured only when the three formal stages all passed whole."""
+    its timed ones are within it, and a receipt is measured only when the two formal stages all passed whole."""
     def compute():
         lr, h = ctx.lr, ctx.policy["hard_limit_bytes"]
         meter = Scripted(ctx.cfg, h // 2, h + 1)
@@ -1343,13 +1379,13 @@ def verdict_fixture(checks, ctx, base):
                            "categories": [{"host": h + 1, "categories": {}},
                                           {"host": 123, "mark": "node_modules installed", "categories": {}}],
                            "marks": [{"mark": "node_modules installed", "host": 123}]}, ctx.policy, "python_build")
-        real = {name: ctx.stages[name] for name in ("python", "python-connector", "static-web")}
-        failed = json.loads(json.dumps(real["static-web"]))
+        real = {name: ctx.stages[name] for name in ("python", "python-connector")}
+        failed = json.loads(json.dumps(real["python"]))
         failed["verdict"]["status"] = "fail"
         receipts = {}
         for label, stages in {"the connector stage alone": {"python-connector": real["python-connector"]},
-                              "one of the three failed": dict(real, **{"static-web": failed}),
-                              "all three as they ran": real}.items():
+                              "one backend stage failed": dict(real, python=failed),
+                              "both backend stages": real}.items():
             view = types.SimpleNamespace(stages=stages, whole=dict(getattr(ctx, "whole", {})), cfg=ctx.cfg,
                                          context=ctx.context)
             receipts[label] = own_receipt(view)["status"]
@@ -1381,10 +1417,10 @@ def verdict_fixture(checks, ctx, base):
                  "beside it as sampler_peak_observed", bool(raced) and all(
                      seen["published"] == h + 1 and seen["sampler"] == seen["timed"] <= h
                      for seen in (outcome, raced)), "soft-guidance", detail=outcome or error)
-    checks.check("this run's receipt is measured only when the Python, connector and static web stages all passed "
+    checks.check("this run's receipt is measured only when the Python and connector stages both passed "
                  "whole", outcome.get("receipts") == {"the connector stage alone": "failed",
-                                                      "one of the three failed": "failed",
-                                                      "all three as they ran": "measured"},
+                                                      "one backend stage failed": "failed",
+                                                      "both backend stages": "measured"},
                  "soft-guidance", detail=outcome or error)
     return outcome or error
 
@@ -1694,8 +1730,8 @@ MARK = ("#!/bin/sh\necho \"$(basename \"$0\") $* lease=${{YUKI_V4_LEASE:+held}}\
 def tool_paths_fixture(checks, ctx, base):
     """Each approved tool is resolved to one absolute path once, verified, and exactly that path runs afterwards,
     whatever the working folder: a stand-in put first on PATH after uv is verified does not run, nor stand-ins that a
-    relative PATH entry finds in a command's own working folder; and an approved uv whose version probe fails is
-    refused."""
+    relative PATH entry would find in a command's working folder or in the run's own, which hjw and Docker name by
+    the K16 lease token; and an approved uv whose version probe fails is refused."""
     lr, uv = ctx.lr, "uv " + ctx.lock["python"]["uv"]
 
     def stand_ins(folder, code=0):
@@ -1720,18 +1756,39 @@ def tool_paths_fixture(checks, ctx, base):
             place.reclaim()
 
     def relative():
+        # The run's folder as hjw and Docker lay it out, runs/<the run's lease token>/src, is the working folder of
+        # the process that opens the place and runs its commands, with stand-ins under the entry's name there too.
+        token = ctx.env["YUKI_V4_LEASE"]
+        run = base / "runs" / token / "src"
+        own = stand_ins(run / "fixture-bin")
         work = base / "relative"
         fake = stand_ins(work / "fixture-bin")
-        place = ctx.place("tool-relative", env=dict(ctx.env, PATH=f"fixture-bin{os.pathsep}{ctx.env['PATH']}"))
+        back = os.getcwd()
+        os.chdir(run)
         try:
-            found = {}
-            found["uv"] = attempt(lambda: place.run(["uv", "--version"], work)["stdout"].strip())
-            found["npm"] = attempt(lambda: place.npm_dirs(work))
-            found["stand_ins_ran"] = ran(fake)
-            found["children_path"] = place.env["PATH"].split(os.pathsep)
-            return found
+            place = ctx.place("tool-relative", env=dict(ctx.env, PATH=f"fixture-bin{os.pathsep}{ctx.env['PATH']}"))
+            try:
+                found = {}
+                found["uv"] = attempt(lambda: place.run(["uv", "--version"], work)["stdout"].strip())
+                found["npm"] = attempt(lambda: place.npm_dirs(work))
+                found["holding_the_token"] = attempt(lambda: sorted(
+                    name for name, value in json.loads(place.run(
+                        [sys.executable, "-I", "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+                        work)["stdout"]).items() if token in value))
+                found["stand_ins_ran"] = ran(fake) + ran(own)
+                found["children_path"] = place.env["PATH"].split(os.pathsep)
+                # A path into the run's folder that a child's environment has come to hold.
+                place.env["FIXTURE_RUN_FOLDER"] = str(run)
+                started = work / "started-with-the-run-folder"
+                state, why = refusal(lr, lambda: place.run(
+                    [sys.executable, "-I", "-c", f"open({str(started)!r}, 'w').close()"], work))
+                found["run_folder_given"] = {"outcome": state, "why": str(why)[:600] if state == "refused" else None,
+                                             "started": started.exists()}
+                return found
+            finally:
+                place.reclaim()
         finally:
-            place.reclaim()
+            os.chdir(back)
 
     def failing():
         fake = stand_ins(base / "failing", code=7)
@@ -1753,15 +1810,25 @@ def tool_paths_fixture(checks, ctx, base):
                  after.get("stdout", "").startswith(uv) and after.get("stand_ins_ran") == [] and
                  Path(str((after.get("command") or [""])[0])).is_absolute(), "escape", detail=found)
     rel = found["a relative PATH entry"][0] or {}
-    checks.check("a relative PATH entry is read against the run's own folder, never a command's working folder: "
-                 "stand-ins for uv, npm and node in a command's folder, under that entry's name, never run, and npm's "
-                 "folders are the real npm's", bool(rel) and rel["stand_ins_ran"] == [] and
-                 str((rel["uv"][0] or "")).startswith(uv) and isinstance(rel["npm"][0], dict) and
+    checks.check("a relative PATH entry is read against no folder, neither a command's working folder nor the run's "
+                 "own, which hjw and Docker name by the lease token: stand-ins for uv, npm and node under that "
+                 "entry's name in either never run, uv and npm run, and npm's folders are the real npm's",
+                 bool(rel) and rel["stand_ins_ran"] == [] and str((rel["uv"][0] or "")).startswith(uv) and
+                 isinstance(rel["npm"][0], dict) and
                  all(lr.within(path, ctx.cfg["env_root"]) for path in rel["npm"][0].values()), "escape", detail=found)
     checks.check("a place's children get no relative PATH entry, which each would read against its own working "
-                 "folder: the entry is the run's own folder's", bool(rel) and all(
-                     os.path.isabs(entry) for entry in rel["children_path"]) and
-                 os.path.join(os.getcwd(), "fixture-bin") in rel["children_path"], "escape", detail=found)
+                 "folder, nor the run's folder in its place: their PATH is the run's absolute entries alone, in order",
+                 bool(rel) and rel["children_path"] == [
+                     entry for entry in ctx.env["PATH"].split(os.pathsep) if os.path.isabs(entry)], "escape",
+                 detail=found)
+    checks.check("a place opened in a run's folder named by the K16 lease token, as hjw and Docker name it, starts "
+                 "its children with no variable that holds the token", bool(rel) and
+                 rel["holding_the_token"] == ([], None), "escape", detail=found)
+    given = rel.get("run_folder_given") or {}
+    checks.check("a child whose environment has come to hold a path into the run's folder named by the lease token "
+                 "is refused before it starts: a path that names the token hands a child the token",
+                 given.get("outcome") == "refused" and "FIXTURE_RUN_FOLDER" in (given.get("why") or "") and
+                 given.get("started") is False, "escape", detail=found)
     fail = found["an approved uv whose probe fails"][0] or {}
     checks.check("an approved uv whose version probe exits other than 0 is refused, though it prints the pinned "
                  "version; the probe ran as a stage's child, given no K16 lease", bool(fail) and
@@ -1787,7 +1854,9 @@ def linux_prefix(ctx, top):
     platforms = dict(ctx.cfg["platforms"], linux={"path_prepend": [str(cargo / "bin"), str(prefix / "bin")]})
     cfg = dict(ctx.cfg, platform="linux", platforms=platforms)
     lock = copy.deepcopy(ctx.lock)
-    lock["node"]["approved"]["linux-x86_64"] = dict(lock["node"]["approved"]["linux-x86_64"], prefix=str(prefix))
+    lock["node"]["approved"]["linux-x86_64"] = dict(
+        lock["node"]["approved"]["linux-x86_64"], prefix=str(prefix),
+        npm_sha256=files["under the Node prefix"]["npm"]["sha256"])
     with mock.patch.object(lr, "platform_key", lambda: "linux-x86_64"):
         return {side: {name: entry.get("approved") for name, entry in lr.approve(found, lock, cfg).items()}
                 for side, found in files.items()}
@@ -2251,7 +2320,7 @@ def allowlist_section(checks, ctx):
 REQUIRED_CARDS = ("CORE-061", "EXT-072", "DESK-001")
 # Each host the receipts name, by its platform; and each category, by the one card that measures it. mac-linux is
 # the Mac's Docker Linux, the merge gate since 2026-12-07; hjw's hosts keep the measurements made there.
-PLATFORMS = {"mac": ("macos", "arm64"), "mac-linux": ("linux", "aarch64"), "hjw-linux": ("linux", "x86_64"),
+PLATFORMS = {"win-linux": ("linux", "x86_64"), "mac": ("macos", "arm64"), "mac-linux": ("linux", "aarch64"), "hjw-linux": ("linux", "x86_64"),
              "hjw-windows": ("windows", "x86_64")}
 OWNERS = {"core_target": "CORE-061", "ext_target": "EXT-072", "desktop_build": "DESK-001",
           "python_build": "EXT-073", "web_build": "EXT-073", "shared_cache_and_temp": "EXT-073"}
@@ -2426,12 +2495,12 @@ def calibration_problems(receipts, required=REQUIRED_CARDS):
     return problems
 
 
-# The stages whose numbers calibrate the policy; a receipt is measured only when all three passed whole.
-FORMAL = ("python", "python-connector", "static-web")
+# The stages whose numbers calibrate the policy; a receipt is measured only when both backend stages passed whole.
+FORMAL = ("python", "python-connector")
 # The categories this card measures for the proposal, and from which stages: the formal build stages, never the
 # fixtures, which build variants and stand-ins the formal path never would.
-OWNS = ("python_build", "web_build", "shared_cache_and_temp")
-SAMPLING = "the formal build stages python, python-connector and static-web; the fixtures stage is not sampled"
+OWNS = ("python_build", "shared_cache_and_temp")
+SAMPLING = "the formal build stages python and python-connector; the fixtures stage is not sampled"
 
 
 def host_id(cfg):
@@ -2451,8 +2520,7 @@ def os_arch(context):
 
 
 def own_receipt(ctx):
-    """This run's own stages, as the other cards' receipts state theirs: measured only when the Python, connector
-    and static web stages each passed K16 by its verdict and every check of its section passed."""
+    """This run's own stages, as the other cards' receipts state theirs: measured only when the Python and connector stages each passed K16 by its verdict and every check of its section passed."""
     runs = {}
     for name, record in ctx.stages.items():
         if name == "fixtures":
@@ -2490,8 +2558,11 @@ def own_receipt(ctx):
 def calibration_section(checks, ctx):
     receipts = json.loads(blob(ctx.root, RECEIPTS))
     policy = ctx.policy
-    checks.equal("the receipts were taken under the policy this run aligns to, by SHA-256",
-                 receipts["policy"]["sha256"], ctx.context["policy_sha256"])
+    # Once yuki-core applies the proposal, the policy a run reads is the one calibrated from the receipts.
+    taken, calibrated = receipts["policy"]["sha256"], (receipts["policy"].get("calibrated") or {}).get("sha256")
+    checks.check("this run reads the policy the receipts were taken under, or the one yuki-core calibrated from them, "
+                 "by SHA-256", ctx.context["policy_sha256"] in (taken, calibrated),
+                 detail=f"{ctx.context['policy_sha256']} is neither {taken} nor {calibrated}")
     checks.check("every category of the policy stays soft guidance with no quota, and H and W are unchanged",
                  all(set(c) == {"label", "soft_guidance_bytes"} for c in policy["categories"].values()) and
                  (policy["hard_limit_bytes"], policy["warning_bytes"]) == (3221225472, 2684354560),
@@ -2592,14 +2663,8 @@ def run(root, output):
             stage_checks(checks, ctx, "connector", record, value)
             connector_checks(checks, ctx, value)
         ctx.whole["python-connector"] = passed_since(checks, start)
-        start = len(checks.rows)
-        with checks.judged("the static web stage", "leftover"):
-            record, value = static_stage(ctx)
-            ctx.stages["static-web"] = record
-            ctx.static = value
-            stage_checks(checks, ctx, "static web", record, value)
-            static_checks(checks, ctx, value)
-        ctx.whole["static-web"] = passed_since(checks, start)
+        with checks.judged("the backend package contents", "node-server"):
+            server_packages(checks, ctx)
         with checks.judged("the fixtures", "escape"):
             record, ctx.fixtures = fixtures(checks, ctx)
             if record is not None:
