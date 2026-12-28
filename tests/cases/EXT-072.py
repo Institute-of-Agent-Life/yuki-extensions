@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 from unittest import mock
@@ -984,9 +985,64 @@ def test_run(stdout, exit_code):
             "results": [line for line in stdout.splitlines() if line.startswith("test result:")]}
 
 
-def build_section(checks, root, cargo, packages):
-    """A ci build of the workspace into the shared target, and every member's own tests there."""
-    built = cargo("build", "--workspace", "--profile", "ci", "--locked", "--offline", "--message-format", "json")
+def validate_build(root, lock_hash, expected, binaries):
+    if sha((root / "Cargo.lock").read_bytes()) != lock_hash:
+        raise ValueError("stale lock")
+    if set(binaries) != expected:
+        raise ValueError("missing member")
+    for path in binaries.values():
+        with path.open("rb") as stream:
+            header = stream.read(20)
+        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+            raise ValueError("wrong architecture")
+
+
+def timed_build(root, cargo, scope, env, timings):
+    args = ("--workspace",) if scope == "workspace" else ("-p", scope)
+    expected = set(MEMBERS.values()) if scope == "workspace" else {scope}
+    lock_hash = sha((root / "Cargo.lock").read_bytes())
+    for temperature in ("cold", "warm"):
+        start = time.monotonic_ns()
+        result = cargo("build", *args, "--profile", "ci", "--locked", "--offline",
+                       "--message-format", "json", env=env)
+        elapsed = time.monotonic_ns() - start
+        messages = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        units = [m for m in messages if m["reason"] == "compiler-artifact"]
+        binaries = {m["target"]["name"]: Path(m["executable"]) for m in units if m["executable"]}
+        validate_build(root, lock_hash, expected, binaries)
+        compiled = sum(not m["fresh"] for m in units)
+        timings.append(dict(scope=scope, cache=temperature, elapsed_ns=elapsed, compiled=compiled,
+                            fresh=len(units)-compiled, lock_sha256=lock_hash,
+                            binaries={name: sha(path.read_bytes()) for name, path in binaries.items()}))
+        if temperature == "cold":
+            cold = result
+            if compiled != len(units):
+                raise ValueError("cold build reused artifacts")
+        elif compiled or timings[-1]["binaries"] != timings[-2]["binaries"]:
+            raise ValueError("warm build did not reuse identical binaries")
+    return cold
+
+
+def build_section(checks, root, cargo, packages, timings):
+    """Use an empty target for the single package and release it before the workspace build."""
+    if cargo.host() != "x86_64-unknown-linux-gnu":
+        raise ValueError("expected Linux amd64")
+    with tempfile.TemporaryDirectory(dir=os.environ["CARGO_TARGET_DIR"]) as directory:
+        target = Path(directory)
+        timed_build(root, cargo, "yuki-setup", dict(os.environ, CARGO_TARGET_DIR=directory), timings)
+        wrong = target / "arm64"
+        wrong.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
+        lock = sha((root / "Cargo.lock").read_bytes())
+        for reason, digest, files in [("stale lock", "0"*64, {"setup": wrong}),
+                                      ("missing member", lock, {}),
+                                      ("wrong architecture", lock, {"setup": wrong})]:
+            try:
+                validate_build(root, digest, {"setup"}, files)
+            except ValueError as exc:
+                checks.equal("reject cached output with " + reason, str(exc), reason, "members")
+            else:
+                raise AssertionError(reason)
+    built = timed_build(root, cargo, "workspace", None, timings)
     harness = cargo("test", "--workspace", "--profile", "ci", "--locked", "--offline", "--no-run",
                     "--message-format", "json")
     artifacts, programs, units = {}, {}, {"compiled": 0, "fresh": 0}
@@ -1206,7 +1262,8 @@ def workspace_section(checks, root, cargo, report, proven):
     alone_section(checks, root, cargo)
     if meta is not None:
         with checks.judged("the workspace build", "gateway-identity"):
-            artifacts, programs, tests, units = build_section(checks, root, cargo, packages)
+            artifacts, programs, tests, units = build_section(checks, root, cargo, packages,
+                                                              members_report.setdefault("timings", []))
             gateway_member_section(checks, root, programs, tests)
             report["tests"] = summary = member_tests(tests)
             members_report["tests"] = {m: {"ran": summary["ran"].get(m, 0), "passed": len(t["passed"]),
