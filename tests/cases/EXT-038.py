@@ -191,4 +191,83 @@ def prepare(root, output):
 
 
 def run(root, output):
-    raise RuntimeError('EXT-038 full acceptance needs avatar/platform and full fault cases; use --preparation for the implemented shared role/SOUL candidate')
+    import os
+    import sys
+    import tempfile
+    import hashlib
+    from types import SimpleNamespace
+    if not __debug__:
+        raise RuntimeError("requires assertions")
+    sys.path[:0] = [str(root / "ci/v4"), str(root / "plugins/character/python")]
+    from case_kit import held_slot
+    from character_control import Applications, control, document_revision
+
+    held_slot(root, "EXT-038")
+    source = b"fixture-original"
+    version = hashlib.sha256(source).hexdigest()
+    active = document_revision(b"old")
+    calls = []
+    permitted = {"owner"}
+
+    def rpc(method, args):
+        if args["method"] == "character.public":
+            return {"id": "character", "display_name": "Alex"}
+        if args["handle"] not in permitted:
+            raise PermissionError()
+        assert method == "control.write"
+        if args["method"] == "character.soul.save":
+            assert args["body"]["expected_revision"] == active
+            return {"revision": document_revision(args["body"]["content"].encode()), "active_revision": active}
+        assert args["method"] == "character.soul.reload"
+        raise OSError("unavailable")
+
+    assert control(rpc, "Alex", "public")["id"] != "Alex"
+    command = {"request_id": str(uuid.uuid4()), "expected_revision": active, "content": ""}
+    saved = control(rpc, "owner", "save_soul", command)
+    assert saved["revision"] == document_revision(b"") != saved["active_revision"]
+    try:
+        control(rpc, "owner", "reload_soul", {"request_id": str(uuid.uuid4())})
+    except OSError:
+        pass
+    else:
+        raise AssertionError("reload failed")
+    permitted.clear()
+    for handle in ("Alex", "owner"):
+        try:
+            control(rpc, handle, "save_soul", command)
+        except PermissionError:
+            continue
+        raise AssertionError("unapproved character mutation")
+
+    def publish(character, revision, platform, account, operation, data):
+        assert data == source
+        calls.append(operation)
+        if platform == "offline":
+            raise TimeoutError()
+        return "applied" if platform == "chat" else "unsupported"
+
+    host = SimpleNamespace(authorized=lambda *args: True, read_asset=lambda *args: source,
+                           current=lambda key: (2, version), publish=publish, lookup=lambda *args: "applied")
+    with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
+        path = Path(directory) / "apply.db"
+        store = Applications(path)
+
+        def apply(platform):
+            return store.apply(character="character", revision=2, version=version, platform=platform, account="same",
+                               operation="key-" + platform, host=host)
+
+        assert [apply(p) for p in ("chat", "other", "offline")] == ["applied", "unsupported", "unknown"]
+        store.db.close()
+        store = Applications(path)
+        assert [apply(p) for p in ("chat", "other", "offline")] == ["applied", "unsupported", "applied"]
+        assert calls == ["key-chat", "key-other", "key-offline"]
+        host.authorized = lambda *args: False
+        try:
+            apply("chat")
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("revoked replay")
+        store.db.close()
+    return "character-application.json", dict(fixture="offline Host", saved=True, reloaded=False,
+        requests=calls, pending=["reference server device revocation", "live authorized platform application"])
