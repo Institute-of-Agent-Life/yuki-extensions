@@ -21,7 +21,6 @@ exclude = [
     "examples/scoped-session",
     "plugins/character",
     "plugins/client",
-    "plugins/codemode",
     "plugins/env",
     "plugins/local-agent",
     "plugins/media",
