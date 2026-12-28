@@ -1,4 +1,4 @@
-"""Consume actual versioned Host bytes with the Rust media processor and original decoders."""
+"""Verify the installed media wheel. Preserve the former Rust preparation path."""
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -348,7 +348,39 @@ def prepare(root, output, *, main_contract=None):
 def run(root, output):
     if os.environ.get("YUKI_MEDIA_SELECTED_ERASURE") == "1":
         return prepare(root, output, main_contract="core-038-selected-erasure")
+    import importlib.util
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(root / "ci/v4"))
+    import language_runner as lr
+    from case_kit import held_slot
+
+    held_slot(root, "EXT-031")
+    spec = importlib.util.spec_from_file_location("asr_case", root / "tests/cases/EXT-030.py")
+    shared = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shared)
+    unit = root / shared.UNIT
+    place = lr.formal_place("ext-031", root=root, scope=(shared.UNIT,))
+    try:
+        place.require(("uv", "python"))
+        built = lr.python_wheel(unit, place.work / "dist", place, place.lock)
+        worker = lr.worker(unit, built["wheel"], place.work / "runtime", place, place.lock)
+        wheel_hash = worker.describe()["wheel_sha256"]
+        place.run(["uv", "pip", "install", "--python", worker.python, "--require-hashes",
+                   "--only-binary", ":all:", "-r", unit / "inspection-requirements.txt"], place.work)
+        ctx = SimpleNamespace(root=root, lr=lr, lock=place.lock)
+        ffmpeg, pin = shared.fetch_ffmpeg(ctx, place)
+        place.run([worker.python, "-I", "-B", root / "tests/peers/media_fixtures.py", place.work], place.work)
+        probe = place.run([worker.python, "-I", "-B", root / "tests/peers/installed_media.py", ffmpeg],
+                          place.work)
+        report = json.loads(probe["stdout"])
+        (output / "native-video-fallback.json").write_text(json.dumps({
+            "host": "offline fixture", "outcomes": report["native_fixture"], "provider_calls": 0}, indent=2))
+    finally:
+        place.reclaim()
+    if place.escapes() or place.residue() or place.left_running:
+        raise RuntimeError("media inspection left uncontrolled resources")
     return "media-inspection.json", {
-        "status": "BLOCKED",
-        "card_status": "AWAITING_FIXED_MAIN_ERASURE_NATIVE_GATEWAY_AND_PUBLICATION",
-    }
+        "ffmpeg": pin, "wheel_sha256": wheel_hash,
+        "request_window": "frame and byte limits, source withdrawal and replay",
+        "installed": report["inspection"], "pending": ["live native video", "cross-repository Host ACL"]}
