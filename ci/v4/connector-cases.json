@@ -1,0 +1,1377 @@
+{
+  "T0007": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_absolute_callback_paths.py",
+    "native": false,
+    "test": "test_acp_callbacks_refuse_relative_paths"
+  },
+  "T0008": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_detach_keeps_scope.py",
+    "native": false,
+    "test": "test_acp_detach_mid_turn_keeps_the_scope"
+  },
+  "T0009": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_catalog_entries_are_complete_and_unique"
+  },
+  "T0010": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s1_s2_homebrew_wrapper_keeps_stable_path_across_upgrade"
+  },
+  "T0011": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s3_same_file_through_two_directories_is_one_candidate"
+  },
+  "T0012": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s4_every_nvm_version_is_listed_newest_first"
+  },
+  "T0013": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s5_custom_npm_prefix_is_searched"
+  },
+  "T0014": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s6_s7_non_executables_are_not_candidates"
+  },
+  "T0015": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s8_scanning_starts_no_process"
+  },
+  "T0016": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s9_windows_npm_agent_runs_through_node_exe"
+  },
+  "T0017": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s10_claude_in_nvm_is_found_without_path"
+  },
+  "T0018": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_s11_configure_takes_candidate_arguments_unless_given"
+  },
+  "T0019": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_r1_interpreter_beside_the_command_is_found_with_minimal_path"
+  },
+  "T0020": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_r2_diagnose_handshakes_without_creating_a_session"
+  },
+  "T0021": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_discovery.py",
+    "native": false,
+    "test": "test_r3_r4_failed_handshakes_report_a_problem_and_leave_no_process"
+  },
+  "T0022": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_driver.py",
+    "native": false,
+    "test": "test_real_acp_stdio_permissions_local_files_terminal_and_negotiation"
+  },
+  "T0023": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_driver.py",
+    "native": false,
+    "test": "test_optional_acp_session_directory_is_not_fabricated"
+  },
+  "T0024": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_driver.py",
+    "native": false,
+    "test": "test_incompatible_acp_version_is_not_reported_as_ready"
+  },
+  "T0025": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_driver.py",
+    "native": false,
+    "test": "test_acp_auth_refusal_before_prompt_is_not_an_unknown_execution"
+  },
+  "T0026": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_followup_idle.py",
+    "native": false,
+    "test": "test_i1_out_of_turn_updates_never_open_a_running_followup"
+  },
+  "T0027": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_followup_idle.py",
+    "native": false,
+    "test": "test_i2_out_of_turn_auto_approved_permission_leaves_no_running_followup"
+  },
+  "T0028": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_followup_idle.py",
+    "native": false,
+    "test": "test_i3_out_of_turn_scope_refused_callback_opens_no_followup"
+  },
+  "T0029": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_followup_idle.py",
+    "native": false,
+    "test": "test_i4_i5_out_of_turn_permissions_open_for_wait_and_close_once_answered"
+  },
+  "T0030": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_followup_idle.py",
+    "native": false,
+    "test": "test_i6_detached_owner_keeps_late_out_of_turn_permission_unowned"
+  },
+  "T0031": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_followup_idle.py",
+    "native": false,
+    "test": "test_i7_session_watch_receives_out_of_turn_progress_without_followup"
+  },
+  "T0032": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_acp_declares_scope_observe_and_release"
+  },
+  "T0033": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_unscoped_prompt_does_not_change_the_agent_mode"
+  },
+  "T0034": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_scoped_session_asks_and_the_connector_decides_only_inside_the_scope"
+  },
+  "T0035": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_codex_style_agent_gets_an_asking_mode"
+  },
+  "T0036": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_scope_is_refused_when_the_agent_offers_no_asking_mode"
+  },
+  "T0037": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_request_without_receiver_is_metadata_only_and_deny_only"
+  },
+  "T0038": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_agent_initiated_turn_belongs_to_the_held_owner"
+  },
+  "T0039": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_observe_watch_receives_metadata_only"
+  },
+  "T0040": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_release_closes_the_session_at_the_turn_boundary"
+  },
+  "T0041": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_phase2.py",
+    "native": false,
+    "test": "test_release_without_session_close_ends_the_agent_process"
+  },
+  "T0042": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_steer_reject_resume.py",
+    "native": false,
+    "test": "test_steer_joins_the_running_prompt_through_the_extension"
+  },
+  "T0043": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_steer_reject_resume.py",
+    "native": false,
+    "test": "test_a_steer_the_agent_did_not_take_is_not_admitted"
+  },
+  "T0044": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_steer_reject_resume.py",
+    "native": false,
+    "test": "test_without_the_extension_steer_and_queue_stay_unsupported"
+  },
+  "T0045": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_steer_reject_resume.py",
+    "native": false,
+    "test": "test_codex_style_reject_ends_the_prompt_by_its_own_stop_reason"
+  },
+  "T0046": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_steer_reject_resume.py",
+    "native": false,
+    "test": "test_gemini_style_reject_fails_only_that_tool"
+  },
+  "T0047": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_steer_reject_resume.py",
+    "native": false,
+    "test": "test_yuki_deny_of_an_unowned_wait_selects_the_agent_reject"
+  },
+  "T0048": {
+    "file": "packages/yuki-agent-connector/tests/test_acp_steer_reject_resume.py",
+    "native": false,
+    "test": "test_resume_without_session_list_uses_the_cwd_recorded_at_creation"
+  },
+  "T0049": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_key_combinations"
+  },
+  "T0050": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_unknown_keys_are_refused_on_both_paths"
+  },
+  "T0051": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_modifiers"
+  },
+  "T0052": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_unknown_modifiers_are_refused"
+  },
+  "T0053": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_pixel_coordinates_are_checked_against_the_image"
+  },
+  "T0054": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_normalized_coordinates_scale_both_axes_and_clamp_the_far_edge"
+  },
+  "T0055": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_mixed_conventions_within_range_follow_the_declared_one"
+  },
+  "T0056": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_zoom_regions"
+  },
+  "T0057": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_dx_dy_and_repeat_are_not_scaled"
+  },
+  "T0058": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_invalid_arguments_are_refused_before_any_geometry"
+  },
+  "T0059": {
+    "file": "packages/yuki-agent-connector/tests/test_action_grammar.py",
+    "native": false,
+    "test": "test_parsed_arguments"
+  },
+  "T0061": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_discovery.py",
+    "native": false,
+    "test": "test_current_npm_bin_is_discovered_without_launching_or_listing_old_versions"
+  },
+  "T0062": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_discovery.py",
+    "native": false,
+    "test": "test_npm_upgrade_refreshes_original_package_bin_and_retains_owner"
+  },
+  "T0063": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_discovery.py",
+    "native": false,
+    "test": "test_windows_javascript_bin_does_not_become_a_native_candidate"
+  },
+  "T0064": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_discovery.py",
+    "native": false,
+    "test": "test_existing_posix_path_symlink_keeps_source_and_original_instance"
+  },
+  "T0065": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_discovery.py",
+    "native": false,
+    "test": "test_all_original_sources_precede_added_npm_candidates"
+  },
+  "T0066": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_real_sdk_native_preset_permissions_completion_and_no_arbitrary_attach"
+  },
+  "T0067": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_profiles_readonly_discovery_are_process_isolated"
+  },
+  "T0068": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_server_revocation_does_not_exit_sdk_or_kill_its_original_native_execution"
+  },
+  "T0069": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_turn_started_by_the_cli_itself_makes_a_new_prompt_conflict_not_queue"
+  },
+  "T0070": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_input_appended_to_a_running_turn_gets_only_its_own_disposition"
+  },
+  "T0071": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_a_still_queued_input_is_never_withdrawn_by_interrupting_another_turn"
+  },
+  "T0072": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_unowned_permission_leaves_only_metadata_and_accepts_only_deny"
+  },
+  "T0073": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_detached_queued_input_starts_an_unowned_turn_whose_wait_stays_visible"
+  },
+  "T0074": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_detaching_the_turn_owner_turns_its_pending_wait_into_metadata_only"
+  },
+  "T0075": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_subagent_frames_after_the_turn_never_make_the_session_busy"
+  },
+  "T0076": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_input_merged_into_a_self_started_turn_owns_the_rest_of_it"
+  },
+  "T0077": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_input_written_while_the_session_is_still_opening_waits_for_it"
+  },
+  "T0078": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_driver.py",
+    "native": false,
+    "test": "test_input_actions_need_a_cli_that_replays_input_uuids"
+  },
+  "T0079": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_models.py",
+    "native": false,
+    "test": "test_instance_without_model_support_does_not_run_with_its_default"
+  },
+  "T0080": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_models.py",
+    "native": false,
+    "test": "test_selection_is_local_to_the_sdk_owner"
+  },
+  "T0081": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_models.py",
+    "native": false,
+    "test": "test_late_child_keeps_its_execution_and_never_creates_a_turn"
+  },
+  "T0082": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_task_frames_follow_the_turn_that_started_them"
+  },
+  "T0083": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_tasks_of_a_self_started_turn_belong_to_its_follow_up"
+  },
+  "T0084": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_a_task_started_before_an_explicit_prompt_stays_with_its_operation"
+  },
+  "T0085": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_a_task_started_after_a_merged_queue_belongs_to_the_turn_owner"
+  },
+  "T0086": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_frames_of_a_detached_owners_task_reach_nobody"
+  },
+  "T0087": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_a_task_started_in_a_turn_nobody_owns_reaches_nobody"
+  },
+  "T0088": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_a_task_of_a_self_started_turn_nobody_owns_reaches_nobody"
+  },
+  "T0089": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_input_taken_up_inside_a_held_follow_up_gets_only_its_merge_receipt"
+  },
+  "T0090": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_native_tasks.py",
+    "native": false,
+    "test": "test_an_ended_sdk_owner_keeps_no_task_descriptions"
+  },
+  "T0091": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_claude_declares_scope_observe_and_release"
+  },
+  "T0092": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_observe_watch_of_an_sdk_session_gets_metadata_only"
+  },
+  "T0093": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_observe_watch_of_a_terminal_session_follows_the_session_registry"
+  },
+  "T0094": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_unscoped_prompt_keeps_the_0_8_0_options"
+  },
+  "T0095": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_scope_sends_every_side_effect_through_the_connector_and_never_widens"
+  },
+  "T0096": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_network_scope_allows_fetch_but_never_cross_session_messages"
+  },
+  "T0097": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_session_live_in_another_process_is_refused_and_fork_keeps_the_original"
+  },
+  "T0098": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_registry_rows_of_exited_processes_do_not_block_resume"
+  },
+  "T0099": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_release_closes_the_sdk_owner_at_the_turn_boundary"
+  },
+  "T0100": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_release_keeps_an_owner_another_operation_still_holds"
+  },
+  "T0101": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_self_started_turn_belongs_to_the_held_owner_until_detach"
+  },
+  "T0102": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_idle_sdk_loss_reaches_the_owner_it_still_holds"
+  },
+  "T0103": {
+    "file": "packages/yuki-agent-connector/tests/test_claude_phase2.py",
+    "native": false,
+    "test": "test_session_view_lists_inputs_written_but_not_taken_up"
+  },
+  "T0110": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_discovery.py",
+    "native": false,
+    "test": "test_windows_npm_shim_resolves_its_installed_native_package_without_launching"
+  },
+  "T0111": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_discovery.py",
+    "native": false,
+    "test": "test_npm_source_survives_upgrade_without_changing_original_owner"
+  },
+  "T0112": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_discovery.py",
+    "native": false,
+    "test": "test_daemon_current_manifest_owns_executable_and_upgrade_identity"
+  },
+  "T0113": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_discovery.py",
+    "native": false,
+    "test": "test_daemon_package_uses_default_or_explicit_codex_home"
+  },
+  "T0114": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_discovery.py",
+    "native": false,
+    "test": "test_manual_path_does_not_follow_another_available_installation"
+  },
+  "T0115": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_discovery.py",
+    "native": false,
+    "test": "test_appx_npm_and_daemon_are_distinct_available_sources"
+  },
+  "T0116": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_proxy_does_not_require_task_directory_and_preserves_native_owner_paths"
+  },
+  "T0117": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_selected_cli_prepares_default_owner_then_uses_only_its_proxy"
+  },
+  "T0118": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_failed_daemon_preparation_and_owner_handshake_report_safe_error"
+  },
+  "T0119": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_cancelling_daemon_preparation_reaps_only_its_launcher"
+  },
+  "T0120": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_original_turn_steer_queue_cancel_and_detach_have_distinct_effects"
+  },
+  "T0121": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_native_request_exact_original_and_cannot_answer_twice"
+  },
+  "T0122": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_unrelated_turns_and_token_deltas_are_not_durable_progress"
+  },
+  "T0123": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_concurrent_local_turn_before_start_response_is_not_owned_by_remote"
+  },
+  "T0124": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_original_watch_ends_at_terminal_and_native_private_history_stays_local"
+  },
+  "T0125": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_explicit_old_execution_watch_does_not_attach_the_current_different_turn"
+  },
+  "T0126": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_consumed_queue_cancels_exact_original_turn_even_with_historical_queue_id"
+  },
+  "T0127": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_recover_exact_original_turn_cannot_take_current_other_turn_state"
+  },
+  "T0128": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_unbound_watch_recovery_keeps_gap_unknown_without_adopting_current_turn"
+  },
+  "T0129": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_driver.py",
+    "native": false,
+    "test": "test_start_progress_preserves_identity_without_native_items_or_repeated_prompt"
+  },
+  "T0130": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_file_change_scope.py",
+    "native": false,
+    "test": "test_codex_file_change_checks_every_path_and_fails_closed"
+  },
+  "T0131": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_permission_grants.py",
+    "native": false,
+    "test": "test_codex_permission_grants_are_turn_only_and_schema_valid"
+  },
+  "T0132": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_codex_declares_scope_observe_and_release"
+  },
+  "T0133": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_yuki_input_is_a_queue_item_attributed_by_client_id_never_turn_start"
+  },
+  "T0134": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_requests_of_user_tui_turns_reach_yuki_only_as_terminal_metadata"
+  },
+  "T0135": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_yuki_turn_request_is_answerable_and_observe_watch_sees_metadata_only"
+  },
+  "T0136": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_scope_narrows_thread_settings_for_yuki_turn_and_restores_them"
+  },
+  "T0137": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_scope_is_refused_when_thread_settings_cannot_be_set"
+  },
+  "T0138": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_release_unsubscribes_only_yuki_client_at_the_turn_boundary"
+  },
+  "T0139": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_session_view_lists_queued_inputs"
+  },
+  "T0140": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_yuki_prompt_queues_behind_a_running_user_turn"
+  },
+  "T0141": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_command_approval_kind_under_scope"
+  },
+  "T0142": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_file_change_approval_ignores_kind_k12"
+  },
+  "T0143": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_phase2.py",
+    "native": false,
+    "test": "test_reported_command_kind_answer_stays_one_time_k13"
+  },
+  "T0144": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_real_compound.py",
+    "native": true,
+    "test": "test_real_codex_judges_wrapped_compound_commands"
+  },
+  "T0145": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_real_scope.py",
+    "native": true,
+    "test": "test_k1_scoped_turn_reports_outside_writes_and_restores"
+  },
+  "T0146": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_real_scope.py",
+    "native": true,
+    "test": "test_k2_lost_restore_is_reported_and_the_next_scoped_end_restores"
+  },
+  "T0147": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_real_scope.py",
+    "native": true,
+    "test": "test_k3_user_turn_in_the_race_is_narrowed_and_not_yukis"
+  },
+  "T0148": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_settings_restore.py",
+    "native": false,
+    "test": "test_r1_restart_right_after_codex_applied_the_widening"
+  },
+  "T0149": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_settings_restore.py",
+    "native": false,
+    "test": "test_r2_restart_after_widening_before_the_receipt"
+  },
+  "T0150": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_settings_restore.py",
+    "native": false,
+    "test": "test_r3_refused_restore_is_retried_after_a_restart"
+  },
+  "T0151": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_settings_restore.py",
+    "native": false,
+    "test": "test_r4_restore_that_lost_the_owner_is_retried_on_reconnect"
+  },
+  "T0152": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_settings_restore.py",
+    "native": false,
+    "test": "test_r5_uncertain_widening_that_took_effect_is_restored"
+  },
+  "T0153": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_settings_restore.py",
+    "native": false,
+    "test": "test_r6_restart_keeps_the_scope_of_a_running_yuki_turn"
+  },
+  "T0154": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_settings_restore.py",
+    "native": false,
+    "test": "test_r7_restored_or_never_changed_threads_are_left_alone"
+  },
+  "T0155": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_settings_restore.py",
+    "native": false,
+    "test": "test_r7_refused_widening_leaves_nothing_to_restore"
+  },
+  "T0156": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_shell_wrapper.py",
+    "native": false,
+    "test": "test_codex_wrapped_command_is_judged_by_its_script"
+  },
+  "T0157": {
+    "file": "packages/yuki-agent-connector/tests/test_codex_shell_wrapper.py",
+    "native": false,
+    "test": "test_wildcard_still_approves_any_wrapper_w6"
+  },
+  "T0161": {
+    "file": "packages/yuki-agent-connector/tests/test_connector_stability_e2e.py",
+    "native": false,
+    "test": "test_handshake_and_close_classification_with_real_connector_process"
+  },
+  "T0162": {
+    "file": "packages/yuki-agent-connector/tests/test_connector_stability_e2e.py",
+    "native": false,
+    "test": "test_plain_run_prints_no_state_lines"
+  },
+  "T0163": {
+    "file": "packages/yuki-agent-connector/tests/test_connector_startup_owner.py",
+    "native": false,
+    "test": "test_missing_codex_executable_publishes_actual_start_error_in_catalog"
+  },
+  "T0164": {
+    "file": "packages/yuki-agent-connector/tests/test_connector_startup_owner.py",
+    "native": false,
+    "test": "test_protocol_rejection_is_distinct_from_revocation_and_keeps_native_owner"
+  },
+  "T0165": {
+    "file": "packages/yuki-agent-connector/tests/test_connector_startup_owner.py",
+    "native": false,
+    "test": "test_ready_instance_connects_and_later_ready_catalog_does_not_wait_for_slow_recovery"
+  },
+  "T0166": {
+    "file": "packages/yuki-agent-connector/tests/test_connector_startup_owner.py",
+    "native": false,
+    "test": "test_repeated_service_cancel_joins_initializing_driver_stop_before_return"
+  },
+  "T0194": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_codex_eof_reconnect_preserves_queue_and_rejects_old_connection_question"
+  },
+  "T0195": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_cancelled_rpc_response_does_not_disconnect_other_original_calls"
+  },
+  "T0196": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_recovery_send_on_closed_socket_keeps_original_unknown_without_stopping_owner"
+  },
+  "T0197": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_session_watch_crosses_turns_single_execution_ends_and_detach_removes_prompt"
+  },
+  "T0198": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_paginated_loaded_and_turns_find_original_and_missing_execution_stays_unknown"
+  },
+  "T0199": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_unknown_prompt_receipt_reconciles_client_id_without_dispatching"
+  },
+  "T0200": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_detach_joins_inflight_original_recovery_before_returning"
+  },
+  "T0201": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_session_recovery_follows_latest_turn_instead_of_pinning_previous_receipt"
+  },
+  "T0202": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_sdk_session_watch_survives_terminal_and_detach_stops_original_upload"
+  },
+  "T0203": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_claude_normal_eof_marks_original_unknown_without_fabricating_recovery"
+  },
+  "T0204": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_acp_initializing_owner_is_joined_when_start_is_cancelled"
+  },
+  "T0205": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_acp_process_exit_updates_native_status_and_clears_old_questions"
+  },
+  "T0206": {
+    "file": "packages/yuki-agent-connector/tests/test_driver_supervision.py",
+    "native": false,
+    "test": "test_meaningful_items_share_mapping_and_full_diff_is_not_uploaded"
+  },
+  "T0207": {
+    "file": "packages/yuki-agent-connector/tests/test_full_access.py",
+    "native": false,
+    "test": "test_only_a_scope_granting_everything_is_full"
+  },
+  "T0208": {
+    "file": "packages/yuki-agent-connector/tests/test_full_access.py",
+    "native": false,
+    "test": "test_full_scope_opens_claude_in_auto_mode_and_approves_what_it_escalates"
+  },
+  "T0209": {
+    "file": "packages/yuki-agent-connector/tests/test_full_access.py",
+    "native": false,
+    "test": "test_auto_mode_owner_refuses_an_input_that_is_not_full"
+  },
+  "T0210": {
+    "file": "packages/yuki-agent-connector/tests/test_full_access.py",
+    "native": false,
+    "test": "test_owner_opened_with_the_ask_override_accepts_a_full_input"
+  },
+  "T0211": {
+    "file": "packages/yuki-agent-connector/tests/test_full_access.py",
+    "native": false,
+    "test": "test_full_scope_gives_the_codex_thread_full_access_and_restores_it"
+  },
+  "T0212": {
+    "file": "packages/yuki-agent-connector/tests/test_full_access.py",
+    "native": false,
+    "test": "test_full_scope_is_refused_when_codex_thread_settings_cannot_be_set"
+  },
+  "T0213": {
+    "file": "packages/yuki-agent-connector/tests/test_full_access.py",
+    "native": false,
+    "test": "test_full_scope_keeps_the_acp_agent_mode_and_approves_every_request"
+  },
+  "T0214": {
+    "file": "packages/yuki-agent-connector/tests/test_full_access.py",
+    "native": true,
+    "test": "test_real_claude_full_scope_runs_bash_without_a_permission_request"
+  },
+  "T0215": {
+    "file": "packages/yuki-agent-connector/tests/test_home_relative_cwd.py",
+    "native": false,
+    "test": "test_claude_opens_in_the_expanded_home_directory"
+  },
+  "T0216": {
+    "file": "packages/yuki-agent-connector/tests/test_home_relative_cwd.py",
+    "native": false,
+    "test": "test_codex_starts_a_new_thread_in_the_expanded_home_directory"
+  },
+  "T0217": {
+    "file": "packages/yuki-agent-connector/tests/test_home_relative_cwd.py",
+    "native": false,
+    "test": "test_acp_creates_a_session_in_the_expanded_home_directory"
+  },
+  "T0219": {
+    "file": "packages/yuki-agent-connector/tests/test_instance_arguments.py",
+    "native": false,
+    "test": "test_desktop_arguments_preserve_native_profile_and_original_receipts"
+  },
+  "T0220": {
+    "file": "packages/yuki-agent-connector/tests/test_instance_arguments.py",
+    "native": false,
+    "test": "test_invalid_argument_shape_does_not_write_configuration"
+  },
+  "T0221": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_crash_window_remains_unknown_and_namespace_does_not_move"
+  },
+  "T0222": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_events_are_committed_before_send_and_ack_prunes_only_original"
+  },
+  "T0223": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_live_instance_edit_and_delete_preserve_original_work"
+  },
+  "T0224": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_recovery_requires_the_original_connection_source"
+  },
+  "T0225": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_detached_original_owner_is_released_only_after_real_work_finishes"
+  },
+  "T0226": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_duplicate_original_and_parameter_mismatch_never_dispatch_twice"
+  },
+  "T0227": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_queries_do_not_write_or_require_a_work"
+  },
+  "T0228": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_network_disconnect_leaves_native_dispatch_running_and_replays_events"
+  },
+  "T0229": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_detach_only_removes_its_original_observation"
+  },
+  "T0230": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_original_operation_query_is_flat_and_preserves_native_receipt_after_ack"
+  },
+  "T0231": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_native_acceptance_before_reply_is_recoverable_without_dispatch_replay"
+  },
+  "T0232": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_unknown_control_is_never_admitted_or_used_to_detach"
+  },
+  "T0233": {
+    "file": "packages/yuki-agent-connector/tests/test_journal_connector.py",
+    "native": false,
+    "test": "test_pipeline_sends_backlog_before_ack_and_replays_only_unacked_sequence"
+  },
+  "T0245": {
+    "file": "packages/yuki-agent-connector/tests/test_native_start_failure.py",
+    "native": false,
+    "test": "test_a_claude_cli_that_never_started_is_a_definite_failure"
+  },
+  "T0246": {
+    "file": "packages/yuki-agent-connector/tests/test_owner_catalog.py",
+    "native": false,
+    "test": "test_hello_lists_only_the_owners_this_process_holds"
+  },
+  "T0247": {
+    "file": "packages/yuki-agent-connector/tests/test_owner_catalog.py",
+    "native": false,
+    "test": "test_catalog_naming_a_new_owner_precedes_its_admission_on_the_wire"
+  },
+  "T0248": {
+    "file": "packages/yuki-agent-connector/tests/test_progress_queries.py",
+    "native": false,
+    "test": "test_codex_one_native_page_keeps_current_turn_separate_from_old_page"
+  },
+  "T0249": {
+    "file": "packages/yuki-agent-connector/tests/test_progress_queries.py",
+    "native": false,
+    "test": "test_codex_explicit_old_turn_reads_original_items_not_current_turn"
+  },
+  "T0250": {
+    "file": "packages/yuki-agent-connector/tests/test_progress_queries.py",
+    "native": false,
+    "test": "test_claude_tail_page_and_tool_details_do_not_become_oldest_thirty"
+  },
+  "T0251": {
+    "file": "packages/yuki-agent-connector/tests/test_progress_queries.py",
+    "native": false,
+    "test": "test_claude_explicit_execution_selects_its_user_and_tool_result_group"
+  },
+  "T0252": {
+    "file": "packages/yuki-agent-connector/tests/test_progress_queries.py",
+    "native": false,
+    "test": "test_attached_claude_and_acp_do_not_substitute_current_execution"
+  },
+  "T0253": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_hello_declares_protocol_five_and_connector_0_9_0"
+  },
+  "T0254": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_mutation_is_answered_by_a_receipt_event_never_a_response_frame"
+  },
+  "T0255": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_native_refusal_is_a_receipt_with_the_original_error_shape"
+  },
+  "T0256": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_reused_id_with_other_parameters_is_refused_as_receipt_without_touching_original"
+  },
+  "T0257": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_duplicate_command_never_executes_again_and_its_receipt_is_sent_again"
+  },
+  "T0258": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_receipt_lost_before_ack_is_retransmitted_after_reconnect"
+  },
+  "T0259": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_reads_and_device_resources_keep_their_rpc_response"
+  },
+  "T0260": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_controls_aimed_at_an_observe_watch_are_refused_before_any_driver"
+  },
+  "T0261": {
+    "file": "packages/yuki-agent-connector/tests/test_protocol5_receipts.py",
+    "native": false,
+    "test": "test_queue_naming_a_session_of_a_finished_operation_reaches_the_instance"
+  },
+  "T0262": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_loss_updates_projection_without_readmission_and_terminal_cannot_regress"
+  },
+  "T0263": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_unknown_admission_is_recoverable_even_without_response_session"
+  },
+  "T0264": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_session_observation_keeps_turn_identity_in_event_only"
+  },
+  "T0265": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_detach_is_not_resurrected_by_late_event_or_delayed_admission"
+  },
+  "T0266": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_old_journal_upgrade_preserves_scope_response_unknown_and_detach"
+  },
+  "T0267": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_producer_failure_ends_connection_instead_of_leaving_fake_online"
+  },
+  "T0268": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_early_milestone_allows_later_admission_to_supply_status"
+  },
+  "T0269": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_known_loss_wins_over_delayed_admission"
+  },
+  "T0270": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_lost_detach_response_query_advances_original_projection"
+  },
+  "T0271": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_stale_snapshot_cannot_replace_progress_but_original_terminal_still_counts"
+  },
+  "T0272": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_detach_after_native_terminal_keeps_terminal_and_stops_event_upload"
+  },
+  "T0273": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_command_journal_failure_closes_transport_and_preserves_uncertain_original"
+  },
+  "T0274": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_native_unavailability_does_not_prevent_local_detach"
+  },
+  "T0275": {
+    "file": "packages/yuki-agent-connector/tests/test_receipt_projection.py",
+    "native": false,
+    "test": "test_rejected_native_command_returns_same_ordered_receipt_as_get"
+  },
+  "T0276": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_b1_release_of_a_finished_delegation_closes_the_idle_claude_owner"
+  },
+  "T0277": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_b1_detached_finished_operation_owns_no_later_self_started_turn"
+  },
+  "T0278": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_b1_release_of_a_finished_acp_delegation_closes_its_session"
+  },
+  "T0279": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_m1_codex_scope_not_covering_the_thread_cwd_is_refused"
+  },
+  "T0280": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_m2_cancelled_queued_scoped_item_restores_the_thread_settings"
+  },
+  "T0281": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_m2_failed_restore_is_reported_not_silent"
+  },
+  "T0282": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_m2_m6_restart_recovers_queued_prompt_scope_and_original_settings"
+  },
+  "T0283": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_m3_mode_updates_start_no_followup_and_yuki_ends_followups_terminally"
+  },
+  "T0284": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_m4_input_merged_into_a_followup_keeps_the_followup_owner"
+  },
+  "T0285": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_m5_acp_owner_answer_must_not_persist_beyond_the_request"
+  },
+  "T0286": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_m5_codex_owner_answer_must_not_persist_beyond_the_request"
+  },
+  "T0287": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_s4_windows_access_denied_process_is_alive"
+  },
+  "T0288": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_s7_duplicate_detach_while_dispatching_sends_no_placeholder_receipt"
+  },
+  "T0289": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_s8_codex_item_paths_end_with_their_turn"
+  },
+  "T0290": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_s8_claude_scope_of_a_superseded_or_detached_operation_is_dropped"
+  },
+  "T0291": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_s8_failed_acp_restart_reports_the_instance_unavailable"
+  },
+  "T0292": {
+    "file": "packages/yuki-agent-connector/tests/test_review_fixes.py",
+    "native": false,
+    "test": "test_fork_receipt_names_the_new_session_and_its_origin"
+  },
+  "T0293": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_compound_commands.py",
+    "native": false,
+    "test": "test_inside_compound_commands"
+  },
+  "T0294": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_compound_commands.py",
+    "native": false,
+    "test": "test_outside_constructs"
+  },
+  "T0295": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_compound_commands.py",
+    "native": false,
+    "test": "test_lists_are_joined_and_never_split"
+  },
+  "T0296": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_compound_commands.py",
+    "native": false,
+    "test": "test_wildcard_is_unchanged"
+  },
+  "T0297": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_compound_commands.py",
+    "native": false,
+    "test": "test_claude_auto_approves_inside_compound_commands_and_reports_the_rest"
+  },
+  "T0298": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_compound_commands.py",
+    "native": false,
+    "test": "test_real_shells_run_only_granted_programs_inside_write_paths"
+  },
+  "T0299": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_compound_commands.py",
+    "native": true,
+    "test": "test_real_claude_bash_command_reaches_the_scope_verbatim"
+  },
+  "T0300": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": false,
+    "test": "test_c1_c2_narrowed_claude_scope_sends_mcp_tools_through_the_connector"
+  },
+  "T0301": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": false,
+    "test": "test_a1_narrowed_acp_session_reports_what_the_user_allowed"
+  },
+  "T0302": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": false,
+    "test": "test_a2_loaded_or_resumed_session_carries_the_override"
+  },
+  "T0303": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": false,
+    "test": "test_a3_unscoped_or_full_session_is_opened_without_the_override"
+  },
+  "T0304": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": false,
+    "test": "test_a4_session_held_without_the_override_refuses_a_narrowed_scope"
+  },
+  "T0305": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": false,
+    "test": "test_a5_session_opened_with_the_override_accepts_later_prompts"
+  },
+  "T0306": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": true,
+    "test": "test_r1_real_claude_reports_a_user_allowed_mcp_tool"
+  },
+  "T0307": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": true,
+    "test": "test_r2_real_claude_agent_acp_reports_user_allowed_tools"
+  },
+  "T0308": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": true,
+    "test": "test_h1_real_claude_reports_a_command_the_user_hook_allows"
+  },
+  "T0309": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_user_allow_rules.py",
+    "native": true,
+    "test": "test_h2_real_claude_agent_acp_reports_a_command_the_user_hook_allows"
+  },
+  "T0310": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_wildcard.py",
+    "native": false,
+    "test": "test_wildcard_allows_every_command"
+  },
+  "T0311": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_wildcard.py",
+    "native": false,
+    "test": "test_wildcard_keeps_empty_and_other_bounds"
+  },
+  "T0312": {
+    "file": "packages/yuki-agent-connector/tests/test_scope_wildcard.py",
+    "native": false,
+    "test": "test_prefixes_keep_their_meaning"
+  },
+  "T0343": {
+    "file": "tests/acceptance/test_a1_two_devices_multi_agent.py",
+    "native": true,
+    "test": "test_a1_two_devices_three_executors_in_one_group"
+  },
+  "T0344": {
+    "file": "tests/acceptance/test_a2_observe_regression.py",
+    "native": true,
+    "test": "test_a2_observe_tells_the_user_and_injects_nothing"
+  },
+  "T0345": {
+    "file": "tests/acceptance/test_a4_codex_realtime_sharing.py",
+    "native": true,
+    "test": "test_a4_tui_and_yuki_alternate_and_queue_on_one_thread"
+  },
+  "T0346": {
+    "file": "tests/acceptance/test_a5_claude_live_session.py",
+    "native": true,
+    "test": "test_a5_live_terminal_session_is_refused_and_fork_leaves_it_unchanged"
+  },
+  "T0347": {
+    "file": "tests/acceptance/test_a6_handoff_round_trip.py",
+    "native": true,
+    "test": "test_a6_claude_handoff_round_trip"
+  },
+  "T0348": {
+    "file": "tests/acceptance/test_a6_handoff_round_trip.py",
+    "native": true,
+    "test": "test_a6_codex_handoff_round_trip"
+  },
+  "T0349": {
+    "file": "tests/acceptance/test_a6_handoff_round_trip.py",
+    "native": true,
+    "test": "test_a6_acp_handoff_round_trip"
+  },
+  "T0350": {
+    "file": "tests/acceptance/test_a7_executor_gone.py",
+    "native": true,
+    "test": "test_a7_executor_gone_is_told_once_and_never_redispatched"
+  },
+  "T0351": {
+    "file": "tests/acceptance/test_a8_restart_windows.py",
+    "native": true,
+    "test": "test_a8_restart_windows_keep_ids_counts_and_inputs"
+  },
+  "T0494": {
+    "file": "tests/integration/test_claude_connector_cross_version_e2e.py",
+    "native": false,
+    "test": "test_protocol_outside_the_range_never_pairs_and_the_connector_parks"
+  },
+  "T0495": {
+    "file": "tests/integration/test_claude_connector_cross_version_e2e.py",
+    "native": false,
+    "test": "test_silent_claude_cli_never_holds_the_work_on_any_connector_version"
+  },
+  "T0496": {
+    "file": "tests/integration/test_claude_connector_cross_version_e2e.py",
+    "native": false,
+    "test": "test_delegation_without_scope_runs_claude_in_auto_mode"
+  },
+  "T0802": {
+    "file": "tests/integration/test_external_agent_protocol5.py",
+    "native": false,
+    "test": "test_protocol_4_connector_is_refused"
+  },
+  "T0803": {
+    "file": "tests/integration/test_external_agent_protocol5.py",
+    "native": false,
+    "test": "test_receipt_settles_before_ack_and_a_replay_changes_nothing"
+  },
+  "T0804": {
+    "file": "tests/integration/test_external_agent_protocol5.py",
+    "native": false,
+    "test": "test_a_device_never_settles_an_operation_it_does_not_hold"
+  },
+  "T0805": {
+    "file": "tests/integration/test_external_agent_protocol5.py",
+    "native": false,
+    "test": "test_source_cleanup_registers_its_control_and_its_receipt_settles_the_target"
+  },
+  "T0955": {
+    "file": "tests/integration/test_local_codex_bridge_live.py",
+    "native": true,
+    "test": "test_real_connector_codex_owner_file_tools_and_original_work"
+  },
+  "T4586": {
+    "file": "tests/integration/test_local_device_transport.py",
+    "native": false,
+    "test": "test_status_preserves_this_connections_reported_version"
+  }
+}
