@@ -962,6 +962,11 @@ def release_negatives(checks, core_tools, lock, work):
               "incomplete dependency list": dict(lock, files={p: s for p, s in files.items()
                                                                if p != "ci/v4/clean.py"}),
               "changed policy digest": dict(lock, files=wrong)}
+    for path_name in ("ci/win_budget.py", "ci/win_docker.py", "docs/taskbook/main/audit/execution-cards.json"):
+        trials["missing " + path_name] = dict(lock, files={n: h for n, h in files.items() if n != path_name})
+    trials["stale roots"] = dict(lock, files={**files, "ci/v4/roots.json": "0" * 64})
+    trials["wrong taskbook"] = dict(lock, files={**files, "docs/taskbook/main/audit/execution-cards.json":
+                                                files["docs/taskbook/v4.1/execution-ledger.json"]})
     rejected = {}
     for reason, candidate in trials.items():
         path.write_text(json.dumps(candidate), encoding="utf-8")
@@ -1000,6 +1005,8 @@ def core_contract(checks, core_tools, root):
     closure = {"ci/v4/budget.py", "ci/v4/inventory.py", "ci/v4/budget-policy.json", "ci/v4/roots.json"}
     closure.update({"ci/v4/clean.py", "docs/taskbook/v4.1/audit/card-registry.json",
                     "docs/taskbook/v4.1/execution-ledger.json"})
+    closure.update({"ci/win_budget.py", "ci/win_docker.py", "docs/taskbook/main/audit/execution-cards.json",
+                    "docs/taskbook/main/audit/implementation-baseline.json"})
     checks.check("the lock covers budget.py's import closure, the policy and the roots",
                  closure <= set(lock["files"]))
     forked = [p for p in ("ci/v4/budget-policy.json", "ci/v4/roots.json", "ci/v4/budget.py", "ci/v4/inventory.py")
@@ -1192,6 +1199,14 @@ def run(root, output):
             (output / name).write_bytes((json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
             return value
 
+        current = json.loads(tools.files["docs/taskbook/main/audit/execution-cards.json"])
+        baseline = json.loads(tools.files["docs/taskbook/main/audit/implementation-baseline.json"])
+        checks.equal("the active taskbook includes 60 extension cards",
+                     sum(k.startswith("EXT-") for k in current), 60)
+        checks.equal("EXT-071 uses the same upstream as the main baseline",
+                     current["EXT-071"]["upstream"], baseline["upstream"])
+        checks.equal("the measured slot agrees with the main project policy",
+                     policy["hard_limit_bytes"], baseline["slot_hard_limit_bytes"])
         emit("tool-lock-negative.json", negatives)
         emit("core-tools.json", {"lock": lock, "source": tools.source, "verified_files": sorted(lock["files"])})
         replay, fixture_repo, fixture_map = cleanup_fixture(checks, tools, phase0, work / "cleanup")
