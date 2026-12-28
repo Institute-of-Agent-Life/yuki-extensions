@@ -1,4 +1,4 @@
-"""Real Rust wire4 catalog, current core device authority and original Connector."""
+"""Python wire 5 catalog. Keep the Rust wire 4 preparation as historical evidence."""
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -250,5 +250,7 @@ def prepare(root, output):
 
 
 def run(root, output):
-    return "device-catalog.json", {"status": "BLOCKED", "card_status": "AWAITING_PUBLISHED_AUTHORITY_TUPLE",
-        "reason": "The real Rust wire4 consumer is a local unpublished candidate; stable producer/consumer publication is pending."}
+    sys.path.insert(0, str(root / "ci/v4"))
+    from wire_consumer import verify
+
+    return verify(root, output, "EXT-011")
