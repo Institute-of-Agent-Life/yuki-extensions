@@ -1,6 +1,6 @@
 {
   "repo": "yuki-core",
-  "commit": "452b48a41adc34bb117bd7e3fb675bb2fa2446c0",
+  "commit": "eee2dacbba8f876366a6c6e5858a91a915a7fd7a",
   "files": {
     "ci/v4/budget.py": "3a93cdf95471d869f96813d23a3c012fa8239636a9752a30ccda829420498849",
     "ci/v4/inventory.py": "67e262af0fac61b1cbaf4628055cabcf883da688217b23dcc6348f55f32b0437",
@@ -8,6 +8,10 @@
     "ci/v4/budget-policy.json": "a41eb6da1b50d9f4ee5451c8de938b03c7fcef94362974dfa42573a6ae9491d3",
     "ci/v4/roots.json": "41775ce86fddc497af388ba7c557e0aa2867c2de4bd283b621541b81d4e35bb7",
     "docs/taskbook/v4.1/audit/card-registry.json": "039c67b28be28465b1cf393ba26a2c1657b0ec4e98f5005d06751816798168b8",
-    "docs/taskbook/v4.1/execution-ledger.json": "3a15f4f7b4f2a10a6109d65ba107fe3cf65f48dd738b9fb7be54364b0c97e426"
+    "docs/taskbook/v4.1/execution-ledger.json": "3a15f4f7b4f2a10a6109d65ba107fe3cf65f48dd738b9fb7be54364b0c97e426",
+    "ci/win_budget.py": "091c91e09bb4ba50ae0ec5bd089854cd288b2d999b8c7de8f359c03489bdb8c8",
+    "ci/win_docker.py": "fc6e73476750b3d09ebb9192e89360c11a1092e535b21f3bf7055a1e414c8b90",
+    "docs/taskbook/main/audit/execution-cards.json": "bda08d2f741eb29347c54d0e71ebfa1f09ed9fbea92f3fc514d023ec539c8091",
+    "docs/taskbook/main/audit/implementation-baseline.json": "9a84feee05a15b33d35b02112b5f01579bc52e6bbc224be3b3775f06373339d3"
   }
 }
