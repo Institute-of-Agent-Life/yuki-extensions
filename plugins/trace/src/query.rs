@@ -48,26 +48,6 @@ pub fn parameters(value: &Value) -> Result<Value, &'static str> {
     )
 }
 
-pub fn export_parameters(text: &str) -> Result<Value, &'static str> {
-    let mut fields = text.split_whitespace();
-    match fields.next() {
-        Some("/ai/trace/export") => (),
-        Some("/ai") if fields.next() == Some("trace") && fields.next() == Some("export") => (),
-        _ => return Err("use /ai trace export <turn|work|event> <id> [--content]"),
-    }
-    let kind = fields.next().ok_or("trace kind is required")?;
-    let identity = fields.next().ok_or("original trace identity is required")?;
-    let content = match fields.next() {
-        None => false,
-        Some("--content") => true,
-        Some(_) => return Err("unknown trace export option"),
-    };
-    if fields.next().is_some() {
-        return Err("too many trace export arguments");
-    }
-    parameters(&json!({"kind":kind,"identity":identity,"content":content}))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,22 +81,5 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             assert!(parameters(&request).is_err());
         }
-    }
-
-    #[test]
-    fn export_defaults_to_metadata_and_requires_an_explicit_content_flag() {
-        let base = "/ai trace export event 17";
-        assert_eq!(export_parameters(base).unwrap()["content"], false);
-        assert_eq!(
-            export_parameters(&format!("{base} --content")).unwrap()["content"],
-            true
-        );
-        assert!(export_parameters(&format!("{base} true")).is_err());
-        assert!(export_parameters(&format!("{base} --content --content")).is_err());
-        assert!(export_parameters("/ai/trace/export participant 17").is_err());
-        assert_eq!(
-            export_parameters("/ai/trace/export event 17").unwrap(),
-            export_parameters(base).unwrap()
-        );
     }
 }

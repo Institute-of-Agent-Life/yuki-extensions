@@ -1,8 +1,7 @@
 id = "trace"
 version = "0.1.0-alpha.2"
 program = "yuki-trace"
-grants = ["command.invoke", "control.invoke", "tool.call"]
-commands = ["/ai/trace/export"]
+grants = ["control.invoke", "tool.call"]
 
 [[tools]]
 name = "trace_query"

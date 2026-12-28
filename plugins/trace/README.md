@@ -1,8 +1,8 @@
-# Trace query and export candidate
+# Trace query candidate
 
 This independent Rust plugin queries one page of the original core timeline.
 It consumes unpublished CORE-037 `1e7b89362b6f` and SDK alpha.11. Install the
-plugin's declared grants and `trace_query` tool in the Host. The complete
+plugin's declared grants and `trace_query` tool in the Host. The
 isolated installation is exercised by `tests/cases/EXT-037.py`.
 
 ```json
@@ -16,27 +16,15 @@ Host-issued tool handle. The plugin cannot supply another actor or role. The
 Host rechecks current authority and sources; rejected reads return an error.
 Pages are bounded to 20 rows, and cursor values are returned by the core.
 
-For the export-capable Host, register `/ai/trace/export` with
-`command.invoke`. Enter `/ai trace export <turn|work|event> <id>` for
-metadata or add `--content` to request the separately authorized payload.
-The original command receipt returns a versioned artifact descriptor.
-On the Host's private operator interface, use `ingress claim <event>` to
-look up the original execution and actor. Read the receipt with
-`effect read <execution> command:<event> <actor>`, then use the returned
-handle, version and path with `tools read-artifact <execution> <actor> <json>`.
-The Host checks authority and expiry again on read,
-omits transport references and credentials, and clears the artifact when its
-original source is erased.
+Chat commands cannot export traces. Use the authorized admin interface. The Rust reader
+only supports trace.read. EXT-037 verifies its parameter checks offline.
 
-The candidate keeps no private database, result cache or background writer.
-It does not subscribe to body events. It reads no core database and performs
-no model, tool-effect, usage or authorization reconstruction. Missing trace
-rows do not establish whether a business effect or paid request completed.
+The Python timeline accepts typed Host metadata, discards payloads and keeps numeric
+summaries behind a separate permission check. Supply an authorization callback for
+the current reader and revalidate it on each call. A trace can be missing even when
+an effect succeeded. Request the original receipt to establish the effect outcome.
 
-Full EXT-037 still needs opt-in subscriptions, a bounded private store,
-drop counters and delayed-writer erasure through the producer's public
-source-retention and current-scope contract. The control intake did not
-receive an automatic forget callback after reading a trace page. That
-observation is not a claim that metadata-only reads must register a store.
-The candidate does not claim cleanup ownership or acknowledge an unperformed
-private-store erasure. It must not be presented as full-card acceptance.
+Use trace_import.import_page with the original versioned yuki.trace.export/1 result.
+Import preserves the earlier of the original expiry and the configured retention
+deadline measured from creation. The default retention is 14 days. Keep 30 if explicitly
+configured. Apply forget events before importing or draining delayed diagnostics.
