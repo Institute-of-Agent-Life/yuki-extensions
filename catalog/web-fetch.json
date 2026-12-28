@@ -11,16 +11,19 @@
   ],
   "runtime_files": [
     "plugin.toml",
-    "plugin-read-webpage.toml"
+    "plugin-read-webpage.toml",
+    "plugin-webpage-read.toml"
   ],
   "source": {
     "repository": "Institute-of-Agent-Life/yuki-extensions",
-    "baseline": "329ca7c487414d2f54ddd98ff4727446ed2446cd",
+    "baseline": "704dd0bb48d25cd2997aa7cb1deb61aa456221d8",
     "upstream_path": "src/yuki/web/page_extractor.py",
     "sdk_contract": "compat/base/source.lock.json"
   },
   "check_paths": [
     "tests/cases/EXT-028.py",
+    "tests/cases/EXT-082.py",
+    "tests/peers/installed_page_reader.py",
     "tests/peers/read_webpage.py",
     "compat/base/source.lock.json",
     "compat/base/yuki-plugin-sdk-1.0.0-alpha.14.crate",

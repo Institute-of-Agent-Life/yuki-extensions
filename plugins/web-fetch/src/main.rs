@@ -101,6 +101,7 @@ fn main() -> Result<(), Error> {
         .map(|d| d.name.as_str())
         .collect();
     let legacy_enabled = names.contains(&"read_webpage");
+    let internal_enabled = names.contains(&"webpage_read");
     let fetch_enabled = names.contains(&"web_fetch");
     let mut calls = handshake(&mut input, &mut out, binding)?;
     let mut pending = std::collections::HashMap::<Id, PageCall>::new();
@@ -116,6 +117,9 @@ fn main() -> Result<(), Error> {
                         .map(|url| PageRequest::Fetch(url.into()))
                         .ok_or("invalid_url"),
                     ("tool.call", Some("read_webpage")) if legacy_enabled => {
+                        legacy::Request::parse(arguments).map(PageRequest::Legacy)
+                    }
+                    ("tool.call", Some("webpage_read")) if internal_enabled => {
                         legacy::Request::parse(arguments).map(PageRequest::Legacy)
                     }
                     _ => {

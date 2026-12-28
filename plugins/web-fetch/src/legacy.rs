@@ -20,6 +20,13 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(arguments: &Value) -> Result<Self, &'static str> {
+        let fields = arguments.as_object().ok_or("invalid_arguments")?;
+        if fields
+            .keys()
+            .any(|key| !matches!(key.as_str(), "url" | "question"))
+        {
+            return Err("invalid_arguments");
+        }
         let input = arguments["url"].as_str().ok_or("invalid_url")?.trim();
         let (_, location) = input.split_once("://").ok_or("invalid_url")?;
         let authority_end = location.find(['/', '?', '#']).unwrap_or(location.len());
@@ -55,7 +62,7 @@ impl Request {
             _ => {}
         }
         let question = match &arguments["question"] {
-            Value::Null => DEFAULT_QUESTION,
+            Value::Null if !fields.contains_key("question") => DEFAULT_QUESTION,
             Value::String(value) if value.is_empty() => DEFAULT_QUESTION,
             Value::String(value) => value,
             _ => return Err("invalid_question"),
