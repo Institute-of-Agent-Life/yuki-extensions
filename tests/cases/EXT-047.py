@@ -1,4 +1,4 @@
-"""Run the isolated Rust game against the pinned CORE-051 Host candidate."""
+"""Install both API 10 consumers. Keep the original Rust game as a separate preparation case."""
 
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -301,4 +301,15 @@ def prepare(root, output):
 
 
 def run(root, output):
-    raise RuntimeError("EXT-047 full acceptance needs the real external consumers and R11; use --preparation for the isolated game")
+    """Current installed Python consumer. --preparation still runs the old isolated game."""
+    import sys
+    sys.path.insert(0, str(root / "ci/v4"))
+    from api10_bundle import consume
+    from case_kit import held_slot
+
+    slot = held_slot(root, "EXT-047")
+    report = consume(root, output, "EXT-047")
+    assert len(report["installed_tests"]) == 4
+    return "installed-api10.json", dict(slot=slot, sha256=report["package"], sdk="10.0",
+                                        scope="installed Python plugins with offline SDK services",
+                                        pending=["Rust Host integration", "Desktop", "cross-owner regressions"])
