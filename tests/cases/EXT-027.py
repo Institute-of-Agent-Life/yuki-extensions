@@ -1,4 +1,4 @@
-"""Real Rust subscription outbox against the pinned notification Host."""
+"""Installed API 10 poller. Keep the old Rust outbox as an independent preparation case."""
 import json,os,sqlite3,sys,time,threading,uuid
 from contextlib import closing, contextmanager
 from collections import deque
@@ -390,4 +390,15 @@ def prepare(root,out):
  finally:
   server.shutdown();server.server_close();(out/'model.json').write_text(json.dumps(calls,ensure_ascii=False,indent=2),encoding='utf-8');(out/'operator.json').write_text(json.dumps(ops,ensure_ascii=False,indent=2),encoding='utf-8')
 
-def run(root,out):return prepare(root,out)
+def run(root, out):
+    sys.path.insert(0, str(root / "ci/v4"))
+    from api10_bundle import consume
+    from case_kit import held_slot
+
+    slot = held_slot(root, "EXT-027")
+    report = consume(root, out, "EXT-027")
+    definitions = {name.split("[", 1)[0] for name in report["installed_tests"]}
+    assert len(definitions) == 15
+    return "installed-monitor.json", dict(slot=slot, sha256=report["package"], definitions=sorted(definitions),
+                                          scope="API 10 poller with isolated Host services",
+                                          pending=["live Host notification and platform delivery"])
