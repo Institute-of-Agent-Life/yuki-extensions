@@ -45,6 +45,7 @@ def prepare(root, output):
 
 
 def run(root, output):
-    return "connector-address-continuity.json", {"status": "BLOCKED",
-        "card_status": "AWAITING_PUBLISHED_EXT011", "reason":
-        "Functional address continuity has a real Windows preparation entry; EXT-011 producer/consumer publication remains pending."}
+    sys.path.insert(0, str(root / "ci/v4"))
+    from wire_consumer import verify
+
+    return verify(root, output, "EXT-070")
