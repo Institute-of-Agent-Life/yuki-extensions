@@ -1,5 +1,12 @@
 id = "media"
-version = "0.1.0-alpha.2"
-program = "yuki-media"
-grants = ["media.process", "media.open", "media.publish", "forget.owner"]
-env = ["YUKI_MEDIA_PYTHON", "YUKI_MEDIA_FFMPEG", "YUKI_MEDIA_TEMP", "YUKI_MEDIA_ASR_ROUTE"]
+version = "0.2.0a1"
+program = "yuki-plugin-media"
+# media.process serves Main's transcript call; media.open reads the original, media.publish the WAV FFmpeg made from
+# it; llm.complete and llm.result buy and read the transcript on the installation's auxiliary route.
+grants = ["media.process", "media.open", "media.publish", "llm.complete", "llm.result", "forget.owner"]
+# The cleanup-only entry: with an erasure pending the Host starts the worker with these arguments under
+# YUKI_PLUGIN_START_MODE=erasure_only, and starts media again only once it is acknowledged.
+erasure_args = []
+# Transcription is optional: without a route the worker answers asr_not_configured and buys nothing. The route's model
+# and frozen profile are the Host's, named by the installation revision it sends with every call.
+env = ["YUKI_MEDIA_ASR_ROUTE", "YUKI_MEDIA_FFMPEG"]
