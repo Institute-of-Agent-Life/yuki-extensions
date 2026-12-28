@@ -31,6 +31,10 @@ use the selected manifest's `[[tools]]` entry as `[[plugins.tools]]`. The
 Host pins the declaration per execution and requires approval when an existing
 installation changes it. The package's default declaration is `web_fetch`.
 
+For a Host that exposes `read_webpage` to the model and dispatches the internal
+RPC `webpage_read`, select `plugin-webpage-read.toml`. The worker checks the
+exact name in the Host binding. Granting one name leaves the other disabled.
+
 The selected name reads the explicit URL through the same direct reader. It
 normalizes the optional question and returns the v4 source ID, original URL,
 and extracted text. The source ID preserves the path and query as submitted,
