@@ -375,6 +375,14 @@ def published_drift(root, inputs, record=None, read=None):
 
 def download(tag, name):
     """A published package's bytes, from its GitHub Release."""
+    # The win container cannot reach GitHub's release CDN. Its SSH client can
+    # carry the original packages. archive_drift hashes every byte in either case.
+    if os.environ.get("YUKI_V4_HOST") == "win" and (folder := os.environ.get("YUKI_EXT072_RELEASE_DIR")):
+        root = Path(folder).resolve(strict=True)
+        package = (root / tag / name).resolve(strict=True)
+        if not package.is_relative_to(root) or not package.is_file():
+            raise ValueError("invalid carried release package")
+        return package.read_bytes()
     from download_http import read_get
     return read_get(RELEASES + f"{tag}/{name}", timeout=120)
 
