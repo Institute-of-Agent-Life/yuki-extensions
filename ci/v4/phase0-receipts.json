@@ -10,7 +10,12 @@
     "sha256": "d5b5c208504f5c941779c5baf970e6ef66530e79989a73010fbdb4b8279fd075",
     "roots_sha256": "96003300c7aafde5edf4710e7c223bf67bc49e5b4866d8b67a27b701ef64baac",
     "unchanged_at": "be53e33bcebd5a840603b58cbf62b97b49d12e2a",
-    "note": "each host keeps the policy SHA-256 it was measured under, with where that is read; a proposal that moves the policy leaves them as they are"
+    "note": "each host keeps the policy SHA-256 it was measured under, with where that is read; a proposal that moves the policy leaves them as they are",
+    "calibrated": {
+      "commit": "97a180aa3007edc0ddfc7412c52e40fadfd343c2",
+      "sha256": "a41eb6da1b50d9f4ee5451c8de938b03c7fcef94362974dfa42573a6ae9491d3",
+      "note": "the policy yuki-core #169 wrote at commit, applying the proposal these receipts made; its parent holds sha256 above"
+    }
   },
   "cards": {
     "CORE-061": {

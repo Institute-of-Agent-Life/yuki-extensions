@@ -17,8 +17,8 @@
         "source": "the Mac's uv 0.12.0 (b88d7c5c4 2026-07-28 aarch64-apple-darwin), read 2026-12-07"
       },
       "linux-x86_64": {
-        "uv_sha256": null,
-        "pending": "hjw is not reachable from this card; its first Linux run records the digest"
+        "uv_sha256": "b6e3cb5b4858d920c63e1d88e31a7a4d8f567073ee4e5e4a1889f93984dc28ea",
+        "source": "PyPI uv 0.12.0 manylinux x86_64 wheel, SHA-256 cbff74f884846d794713670faf8abe10db3bd70c43b01e63223f74eb7d958689"
       },
       "linux-arm64": {
         "uv_sha256": "75e1347575e3b9047e6a5435c2c2b9aefacb524b9d069b3bfebea74309548eff",
@@ -40,8 +40,9 @@
       "linux-x86_64": {
         "by": "the Node prefix, whose bin yuki-core's roots register for hjw's Linux platform (path_prepend)",
     "prefix": "/opt/yuki-v41/node",
-        "node_sha256": null,
-        "pending": "hjw is not reachable from this card; its first Linux run records the digest"
+        "node_sha256": "e5207b0c9f178fe6b5caf8f5bab550b9f589a3f8e0e802165340e8bbf7f90927",
+        "npm_sha256": "8e5f6f3429f8cdbe693cdc29904e9d5a7b127a494bd15c804bd54c7403bfcbe7",
+        "source": "node-v22.17.1-linux-x64.tar.xz from nodejs.org, SHA-256 ff04bc7c3ed7699ceb708dbaaf3580d899ff8bf67f17114f979e83aa74fc5a49"
       },
       "linux-arm64": {
         "node_sha256": "13983bc18e26c431a8c33c453ec4c972aa1a2468aa41896047c088c840ecc014",
