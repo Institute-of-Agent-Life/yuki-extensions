@@ -1,7 +1,9 @@
 mod archive;
+mod authority;
 mod config;
 mod install;
 mod oci;
+mod upgrade;
 use std::{
     collections::HashMap,
     env, fs,
@@ -27,6 +29,15 @@ fn run() -> Result<(), Error> {
     let cmd = cli
         .next()
         .ok_or("use init or doctor with --archive FILE --dir DIRECTORY")?;
+    if cmd == "verify-release" {
+        let dir=cli.next().ok_or("missing release directory")?;
+        let pin=cli.next().ok_or("missing release digest")?;
+        if cli.next().is_some() {return Err("unexpected argument".into());}
+        return upgrade::verify(Path::new(&dir), &pin);
+    }
+    if cmd == "authority" && cli.next().is_none() {
+        return authority::run();
+    }
     if !["init", "doctor", "native"].contains(&cmd.as_str()) {
         return Err("use init, doctor or native".into());
     }
