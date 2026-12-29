@@ -264,10 +264,12 @@ impl Gateway<'_> {
                 if self.send
                     && matches!(method.as_str(), "gateway.dispatch_part" | "gateway.recall")
                 {
-                    if (method == "gateway.recall" && !self.recall_enabled) || self.claim.is_some() {
+                    if method == "gateway.recall" && !self.recall_enabled {
                         return emit(out,&json!({"jsonrpc":"2.0","id":id,"result":{"state":"failed"}}));
                     }
-                    match receipts::Claim::begin(self.directory,self.namespace,self.bot,&method,&params)? {
+                    match receipts::Claim::begin(
+                        self.directory, self.namespace, self.bot, &method, &params, self.claim.is_some(),
+                    )? {
                         Ok(claim) => self.claim=Some(claim),
                         Err(result) => return emit(out,&json!({"jsonrpc":"2.0","id":id,"result":result})),
                     }

@@ -153,7 +153,13 @@ pub struct Pending {
 }
 
 enum Receipt {
-    Message(String),
+    Message {
+        bot: i64,
+        chat: String,
+        topic: Option<i64>,
+        kind: &'static str,
+        reply: Option<i64>,
+    },
     Recall,
 }
 
@@ -219,7 +225,13 @@ impl Pending {
             .map_err(|_| json!({"state":"unknown"}))?;
         Ok(Self {
             id,
-            receipt: Receipt::Message(chat.into()),
+            receipt: Receipt::Message {
+                bot,
+                chat: chat.into(),
+                topic,
+                kind: "text",
+                reply,
+            },
             transfer,
         })
     }
@@ -264,7 +276,13 @@ impl Pending {
         )?;
         Ok(Self {
             id,
-            receipt: Receipt::Message(chat.into()),
+            receipt: Receipt::Message {
+                bot,
+                chat: chat.into(),
+                topic,
+                kind: field,
+                reply,
+            },
             transfer,
         })
     }
@@ -291,8 +309,25 @@ impl Pending {
         }
         match self.receipt {
             Receipt::Recall if response["result"] == true => json!({"state":"confirmed"}),
-            Receipt::Message(chat) => {
+            Receipt::Message { bot, chat, topic, kind, reply } => {
                 let message = &response["result"];
+                // Some Bot API responses omit optional metadata. Never bind a
+                // contradictory response to this part, even for the same chat.
+                if message.get("from").is_some_and(|sender| sender["id"] != bot)
+                    || message.get("message_thread_id").is_some_and(|id| {
+                        topic.is_none() || id.as_i64() != topic
+                    })
+                    || message.get("reply_to_message").is_some_and(|target| {
+                        reply.is_some() && target["message_id"].as_i64() != reply
+                    })
+                    || ["text", "photo", "document", "animation", "sticker", "video", "audio"]
+                        .iter()
+                        .any(|&field| field != kind && message.get(field).is_some()
+                            // Telegram also includes a document for animations.
+                            && !(kind == "animation" && field == "document"))
+                {
+                    return json!({"state":"unknown"});
+                }
                 if message["chat"]["id"]
                     .as_i64()
                     .is_some_and(|id| id.to_string() == chat)

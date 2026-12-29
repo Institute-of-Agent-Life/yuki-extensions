@@ -13,7 +13,7 @@ fn hash(value: &Value) -> String {
 }
 
 impl Claim {
-    pub fn begin(dir: &Path, namespace: &str, bot: i64, method: &str, params: &Value) -> Result<Result<Self,Value>,Error> {
+    pub fn begin(dir: &Path, namespace: &str, bot: i64, method: &str, params: &Value, busy: bool) -> Result<Result<Self,Value>,Error> {
         let args = &params["arguments"];
         if crate::social::route(args,bot).is_err() {
             return Ok(Err(json!({"state":"failed"})));
@@ -39,6 +39,11 @@ impl Claim {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
+        }
+        // A second invocation of the in-flight key must read the durable
+        // unknown above. Only a genuinely new operation needs the free slot.
+        if busy {
+            return Ok(Err(json!({"state":"failed"})));
         }
         // The per-bot process lock covers this transition and every cursor update.
         claim.save(&json!({"state":"unknown"}))?;
@@ -67,7 +72,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tg-receipts-{}",std::process::id()));
         fs::create_dir(&dir).unwrap();
         let mut params=json!({"handle":"one","arguments":{"route":{"chat":"-12","bot":"101"},"part":{"text":"private"}}});
-        let begin = |bot,p:&Value| Claim::begin(&dir,"fixture",bot,"gateway.dispatch_part",p).unwrap();
+        let begin = |bot,p:&Value| Claim::begin(&dir,"fixture",bot,"gateway.dispatch_part",p,false).unwrap();
         let first = begin(101,&params).unwrap();
         assert_eq!(begin(101,&params).err().unwrap()["state"],"unknown");
         let sent = json!({"state":"confirmed","locator":"-12:99"});
