@@ -154,3 +154,11 @@ def run(root, output):
             "reason": "The card lacks an imported compatible SnowLuma image, a readiness test that can run before QQ login, and an authorized runner for the image's ptrace and seccomp requirements.",
         },
     }
+
+
+def managed(root, output, binary=None):
+    """Run the current installer contract independently of legacy release archives."""
+    import sys
+    sys.path.insert(0, str(root / "ci/v4"))
+    from manager_check import verify
+    return "managed-updates.json", verify(root, output, ["040"], binary)
