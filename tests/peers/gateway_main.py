@@ -9,6 +9,49 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+@contextmanager
+def bot_process(binary, directory, api, bot, extra=()):
+    grants = ["gateway.inbound", "gateway.send", "gateway.recall", *extra]
+    binding = dict(namespace=f"tg.bot{bot}", grants=grants, manifest_revision="f"*64, declarations=[])
+    proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        env=dict(os.environ, YUKI_PLUGIN_BINDING=json.dumps(binding), YUKI_TELEGRAM_BOT_ID=str(bot),
+                 YUKI_TELEGRAM_TOKEN=f"{bot}:fixture", YUKI_TELEGRAM_STATE=str(directory),
+                 YUKI_TELEGRAM_API=f"http://127.0.0.1:{api.server_port}"))
+    messages = queue.Queue()
+
+    def pump():
+        for line in proc.stdout:
+            messages.put(json.loads(line))
+        messages.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def read():
+        msg = messages.get(timeout=8)
+        assert msg, ("gateway stopped", proc.poll())
+        return msg
+
+    def send(**message):
+        proc.stdin.write(json.dumps(dict(jsonrpc="2.0", **message)).encode() + b"\n")
+        proc.stdin.flush()
+
+    try:
+        init = read()
+        revisions = ["initialize", *grants, "gateway.plan_send", "gateway.dispatch_part"]
+        send(id=init["id"], result={**{k:binding[k] for k in ("namespace","grants","manifest_revision")}, "schema_revision": 1, "version": {"major": 1, "minor": 0},
+            "features": ["initialize"], "extension_points": [], "host_schema_revision": 2,
+            "method_revisions": [{"name": name, "revision": 1} for name in revisions]})
+        yield send, read
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+
+
 def telegram(binary, directory):
     directory.mkdir(parents=True)
     effects = []
@@ -55,47 +98,8 @@ def telegram(binary, directory):
     api = ThreadingHTTPServer(("127.0.0.1", 0), API)
     threading.Thread(target=api.serve_forever, daemon=True).start()
 
-    @contextmanager
     def connect(bot):
-        grants = ["gateway.inbound", "gateway.send", "gateway.recall"]
-        binding = dict(namespace=f"tg.bot{bot}", grants=grants, manifest_revision="f"*64, declarations=[])
-        proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            env=dict(os.environ, YUKI_PLUGIN_BINDING=json.dumps(binding), YUKI_TELEGRAM_BOT_ID=str(bot),
-                     YUKI_TELEGRAM_TOKEN=f"{bot}:fixture", YUKI_TELEGRAM_STATE=str(directory),
-                     YUKI_TELEGRAM_API=f"http://127.0.0.1:{api.server_port}"))
-        messages = queue.Queue()
-
-        def pump():
-            for line in proc.stdout:
-                messages.put(json.loads(line))
-            messages.put(None)
-
-        threading.Thread(target=pump, daemon=True).start()
-
-        def read():
-            msg = messages.get(timeout=8)
-            assert msg, ("gateway stopped", proc.poll())
-            return msg
-
-        def send(**message):
-            proc.stdin.write(json.dumps(dict(jsonrpc="2.0", **message)).encode() + b"\n")
-            proc.stdin.flush()
-
-        try:
-            init = read()
-            revisions = ["initialize", *grants, "gateway.plan_send", "gateway.dispatch_part"]
-            send(id=init["id"], result={**{k:binding[k] for k in ("namespace","grants","manifest_revision")}, "schema_revision": 1, "version": {"major": 1, "minor": 0},
-                "features": ["initialize"], "extension_points": [], "host_schema_revision": 2,
-                "method_revisions": [{"name": name, "revision": 1} for name in revisions]})
-            yield send, read
-        finally:
-            proc.stdin.close()
-            try:
-                proc.wait(timeout=6)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                raise
+        return bot_process(binary, directory, api, bot)
 
     def deliver(bot, send, read):
         route = {"bot": str(bot), "chat": "-17"}

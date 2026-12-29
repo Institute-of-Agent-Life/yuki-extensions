@@ -22,6 +22,7 @@
     "tests/peers/telegram_media_wire.py",
     "tests/peers/telegram_text_delivery.py",
     "tests/cases/EXT-004.py",
+    "tests/peers/gateway_main.py",
     "compat/base/source.lock.json",
     "compat/base/yuki-plugin-sdk-1.0.0-alpha.14.crate",
     "compat/gateway-refusal/source.lock.json",
