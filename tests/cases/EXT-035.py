@@ -575,7 +575,7 @@ def exercise_tool_receipts(peer, root, working, output, host, binary, declaratio
             "foreign_wrong_source_missing_and_oversize_denied_before_model": True}
 
 
-def prepare(root, output):
+def historical_rust_prepare(root, output):
     spec = importlib.util.spec_from_file_location("paired_maintenance", root/"tests/cases/EXT-034.py")
     peer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(peer)
@@ -602,7 +602,26 @@ def prepare(root, output):
                      "true foreground and quota policy consumer", "published installation tuple"]}
 
 
-def run(root, output):
-    name, result = prepare(root, output)
+def historical_rust_run(root, output):
+    name, result = historical_rust_prepare(root, output)
     result["status"] = "BLOCKED"
     return name, result
+
+
+def prepare(root, output):
+    if not __debug__:
+        raise RuntimeError("assertions required")
+    sys.path[:0] = [str(root / "ci/v4"), str(root / "plugins/memory-maintenance/python"),
+                    str(root / "tests/peers")]
+    from case_kit import held_slot
+    from maintenance_workflow import exercise
+    slot = held_slot(root, "EXT-035")
+    result = exercise("EXT-035")
+    result.update(slot=slot, card_status="BLOCKED")
+    return "reflection-scope.json", result
+
+
+def run(root, output):
+    name, result = prepare(root, output)
+    from maintenance_workflow import accept
+    return name, accept(root, output, result)

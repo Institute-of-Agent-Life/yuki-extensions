@@ -282,7 +282,7 @@ def check(root, output, working, executable, plugin, declaration, evidence):
                 "explicit_resume_same_receipt": True, "loopback_requests": 1}
 
 
-def prepare(root, output):
+def historical_rust_prepare(root, output):
     system, arch = target()
     cache = Path(os.environ["YUKI_CRATE_CACHE"])
     lock_path = root / "plugins/memory-maintenance/Cargo.lock"
@@ -329,7 +329,26 @@ def prepare(root, output):
     }
 
 
-def run(root, output):
-    name, result = prepare(root, output)
+def historical_rust_run(root, output):
+    name, result = historical_rust_prepare(root, output)
     result["status"] = "BLOCKED"
     return name, result
+
+
+def prepare(root, output):
+    if not __debug__:
+        raise RuntimeError("assertions required")
+    sys.path[:0] = [str(root / "ci/v4"), str(root / "plugins/memory-maintenance/python"),
+                    str(root / "tests/peers")]
+    from case_kit import held_slot
+    from maintenance_workflow import exercise
+    slot = held_slot(root, "EXT-034")
+    result = exercise("EXT-034")
+    result.update(slot=slot, card_status="BLOCKED")
+    return "episode-workflow.json", result
+
+
+def run(root, output):
+    name, result = prepare(root, output)
+    from maintenance_workflow import accept
+    return name, accept(root, output, result)
