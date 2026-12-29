@@ -77,8 +77,10 @@ to the review arguments. The timer needs
 `participation.sources` and `participation.self_propose` in addition to the
 existing feedback and source grants. Install the original receiving stage
 under `[plugins.participation.self_scenes]` for the same group entry.
-`--owner legacy` and `--owner off` keep the ordinary review worker and leave
-the timer inactive.
+Use `--owner off` to disable autonomous proposals while keeping ordinary
+review. An old `--owner legacy` configuration also disables proposals.
+Only the semantic controller can submit new opportunities. A missing
+observation, a timeout or a generation change never starts local scoring.
 
 The Rust worker samples the pinned library every two seconds after successful
 activation of the scene. It reads the current conversation generation and

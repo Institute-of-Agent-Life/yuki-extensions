@@ -21,14 +21,28 @@ const INSTRUCTION_END: &str = concat!(
 
 fn proposal_params(frame: &Value, entry: &str, generation: u64) -> Result<Value> {
     let key = frame["key"].as_str().ok_or("missing original SELF key")?;
+    if key.trim().is_empty() || entry.is_empty() || generation == 0 || frame["type"] != "propose" {
+        return Err("invalid semantic proposal".into());
+    }
     let mut params = json!({"entry":entry,"key":key,"expected_generation":generation});
     let (origin, references) = match frame["kind"].as_str() {
-        Some("intrinsic") => (
+        Some("intrinsic") if frame.get("sources").is_none() && frame.get("source_guard").is_none() => (
             "这是你自己的工作唤醒，没有新的真人请求；不要把旧消息当成刚发生。",
             Vec::new(),
         ),
         Some("conversation") => {
             let sources: Vec<i64> = serde_json::from_value(frame["sources"].clone())?;
+            let guards = frame["source_guard"].as_array().ok_or("missing semantic supports")?;
+            let mut checked = std::collections::HashSet::new();
+            for guard in guards {
+                let event = guard["event"].as_i64().filter(|event| *event>0).ok_or("invalid support")?;
+                if !checked.insert(event) || guard["version"].as_str().is_none_or(str::is_empty) {
+                    return Err("ambiguous semantic support".into());
+                }
+            }
+            if sources.is_empty() || !sources.iter().all(|id| checked.remove(id)) {
+                return Err("unverified conversation source".into());
+            }
             let references = sources
                 .iter()
                 .map(|event| json!({"kind":"event","id":event.to_string()}))
@@ -94,6 +108,9 @@ impl<'a> Timer<'a> {
             .as_u64()
             .filter(|value| *value > 0)
             .ok_or("missing original SELF generation")?;
+        if self.generation.is_some_and(|old| generation < old) {
+            return Err("stale semantic generation".into());
+        }
         if page["entry"] != entry {
             return Err("SELF source page was from another entry".into());
         }
@@ -134,6 +151,9 @@ impl<'a> Timer<'a> {
         if next != last {
             return Err("SELF cursor differs from the source list".into());
         }
+        if self.generation.is_some_and(|previous| previous != generation) || self.resumed {
+            self.bridge = None;
+        }
         if self.bridge.is_none() {
             self.bridge = Some(self.engine.tick_reader()?);
         }
@@ -142,7 +162,7 @@ impl<'a> Timer<'a> {
             .as_mut()
             .ok_or("missing original SELF controller")?;
         let early = self.resumed || self.generation != Some(generation);
-        let can_sample = items.len() < 8 && !early;
+        let can_sample = self.engine.autonomous() && items.len() < 8 && !early && host.erasures.is_empty();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         bridge.send(&json!({
             "action":"tick","checkpoint":self.engine.tick_checkpoint(),
@@ -184,5 +204,28 @@ impl<'a> Timer<'a> {
                 _ => return Err("unexpected original SELF controller frame".into()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_guarded_conversation_proposals_reach_the_host() {
+        let candidate=json!({"type":"propose","key":"one","kind":"conversation","sources":[7],
+            "source_guard":[{"event":7,"version":"v1"},{"event":8,"version":"support"}]});
+        let admitted=proposal_params(&candidate,"group",2).unwrap();
+        assert_eq!(admitted["expected_generation"],2);
+        assert_eq!(admitted["source_guard"],candidate["source_guard"]);
+        for (field,value) in [
+            ("type",json!("legacy")),("kind",json!("local")),("key",json!("")),
+            ("sources",json!([4])),("sources",json!([])),("sources",json!([7,7])),
+            ("source_guard",json!([{"event":7,"version":""}])),
+        ] {
+            let mut stale=candidate.clone();
+            stale[field]=value;
+            assert!(proposal_params(&stale,"group",2).is_err());
+        }
+        assert!(proposal_params(&candidate,"group",0).is_err());
     }
 }

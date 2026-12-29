@@ -27,6 +27,19 @@ pub(super) struct Engine {
     _lock: File,
 }
 
+fn semantic_owner(owner: &[String]) -> Result<bool> {
+    match owner {
+        [] => Ok(false),
+        [option, mode] if option == "--owner" => match mode.as_str() {
+            "semantic" => Ok(true),
+            // Read historical installations without restoring the retired local scorer.
+            "legacy" | "off" => Ok(false),
+            _ => Err("invalid participation owner".into()),
+        },
+        _ => Err("expected --owner semantic or --owner off".into()),
+    }
+}
+
 impl Engine {
     pub(super) fn open(args: &[String]) -> Result<Self> {
         let [
@@ -46,19 +59,7 @@ impl Engine {
         if flag != "--review" || args.iter().any(String::is_empty) {
             return Err("invalid original review configuration".into());
         }
-        let autonomous = match owner {
-            [] => false,
-            [option, mode] if option == "--owner" => match mode.as_str() {
-                "semantic" => true,
-                "legacy" | "off" => false,
-                _ => return Err("invalid participation owner".into()),
-            },
-            _ => {
-                return Err(
-                    "optional participation owner requires --owner <legacy|semantic|off>".into(),
-                );
-            }
-        };
+        let autonomous = semantic_owner(owner)?;
         let checkpoint = PathBuf::from(checkpoint);
         let filename = checkpoint
             .file_name()
@@ -408,5 +409,19 @@ impl<W: io::Write> Host<W> {
         }
         bridge.send(&outcome)?;
         bridge.require_done()
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+    #[test]
+    fn only_explicit_semantic_can_start_the_timer() {
+        assert!(!semantic_owner(&[]).unwrap());
+        for owner in ["legacy","off","semantic"] {
+            let args = ["--owner".into(),owner.into()];
+            assert_eq!(semantic_owner(&args).unwrap(),owner=="semantic");
+        }
+        assert!(semantic_owner(&["--owner".into(),"local".into()]).is_err());
     }
 }
