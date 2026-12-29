@@ -1,6 +1,7 @@
 """EXT-082. Build release candidates under the inherited win Docker lease, then test installed bytes."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -128,6 +129,18 @@ def run(root, output):
         validate(installed, manifest)
         assert not checks.failures()
         assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+        # Optional, same-slot consumers use the original verified ZIP, never a reconstructed package.
+        retained = os.environ.get("YUKI_EXT_082_ZIP")
+        if retained:
+            target = output / "packages/candidate.zip"
+            if Path(retained) != target or target.parent.is_symlink():
+                raise ValueError("YUKI_EXT_082_ZIP must be the absolute output/packages/candidate.zip")
+            target.parent.mkdir(exist_ok=True)
+            with archive.open("rb") as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+            with target.open("rb") as stored:
+                if hashlib.file_digest(stored, "sha256").hexdigest() != digest:
+                    raise ValueError("retained candidate differs")
     base = json.loads((root / "compat/stable-1.0/freeze.json").read_bytes())
     write(output / "polyglot-release-schema.json", manifest)
     write(output / "immutable-consumer-witness.json",
@@ -136,7 +149,7 @@ def run(root, output):
     write(output / "b0-witness-history-index.json",
           dict(historical_only=True, freeze=base["evidence_commit"], prior_sha256=base["witness_sha256"]))
     write(output / "release-retention-receipt.json",
-          dict(published=False, candidate_sha256=digest, retained="hashes and test receipts only",
+          dict(published=False, candidate_sha256=digest, retained="packages/candidate.zip" if retained else "hashes and test receipts only",
                temporary_directory_removed=not work.exists()))
     return "release-check.json", dict(slot=slot, scope="local candidate; fixture Host and HTTP origin",
                                       published=False, logical_operations=["read_webpage"], checks=checks.rows)

@@ -90,8 +90,9 @@ def members(kind, stream):
                 names = [info.name, info.linkname, info.uname, info.gname, *map(str, info.pax_headers.values())]
                 yield names, pack.extractfile(info) if info.isreg() else None
     else:
-        opener = {"gzip": gzip.GzipFile, "bzip2": bz2.BZ2File, "xz": lzma.LZMAFile}[kind]
-        with opener(fileobj=stream) as member:
+        # A nested member can be a w+b spool. Never infer compression mode from it.
+        opener = {"gzip": gzip.open, "bzip2": bz2.open, "xz": lzma.open}[kind]
+        with opener(stream, "rb") as member:
             yield [], member
 
 
