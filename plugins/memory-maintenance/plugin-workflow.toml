@@ -1,0 +1,20 @@
+id = "memory-workflow"
+version = "0.1.0-alpha.10"
+program = "python3"
+args = ["-I", "-B", "python/worker.py"]
+erasure_args = ["-I", "-B", "python/worker.py"]
+grants = [
+    "maintenance.history.page", "maintenance.tool.page", "maintenance.evidence",
+    "maintenance.model.open", "maintenance.extract.preview", "maintenance.extract.apply",
+    "llm.complete", "llm.result", "forget.owner",
+]
+env = ["YUKI_MEMORY_WORKFLOW_JOBS", "MEMORY_DREAM_ENABLED", "MEMORY_DREAM_MAX_MODEL_CALLS_PER_RUN",
+       "MEMORY_DREAM_MAX_CLUSTERS_PER_RUN", "MEMORY_DREAM_MAX_OUTPUT_TOKENS",
+       "MEMORY_DREAM_TIMEZONE", "MEMORY_DREAM_SCHEDULE_HOUR", "MEMORY_DREAM_POLL_SECONDS",
+       "MEMORY_SELF_REFLECTION_SCHEDULE_HOURS", "MEMORY_SELF_REFLECTION_MAX_BATCHES_PER_RUN", "MEMORY_SELF_REFLECTION_MAX_SESSIONS_PER_RUN"]
+
+
+# Opt in only on a Host with these three revision-1 methods. Keep both grant
+# lists explicit so the original profile can still start on earlier Hosts.
+[dream]
+methods = ["maintenance.dream.begin", "maintenance.dream.publish", "maintenance.dream.rollback"]

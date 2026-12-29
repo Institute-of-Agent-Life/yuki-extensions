@@ -196,3 +196,79 @@ from the same installed entry with the pending batch. The model can use them
 for context. New evidence still requires the primary event or a selected
 tool receipt. A retry retains the pending selection and the original cursor.
 Cross-entry Person and Space windows need the corresponding Host projection.
+
+## Python workflow profile
+
+The same package includes `plugin-workflow.toml` and the three files in
+`python/`. Use an absolute Python 3.12 program and resolve the final argument
+of both argument lists against the installed package. The worker uses the
+standard library, Linux advisory locks and the system Asia/Shanghai timezone.
+Give it a separate operator-owned directory with mode 0700 in
+`YUKI_MEMORY_WORKFLOW_JOBS`. Keep the Rust quality profile for audit, FTS and
+reembedding. Disable the historical rebuild and reflection profiles before
+transferring work. The Python process locks its queue and never reads a Host DB.
+
+The Host must install an explicit maintenance scope, entry, actor, write subject
+and auxiliary route for the selected purposes (`reflect`, `distill`, `dream`).
+The Host controls provider access, daily reflection limits, foreground
+deferral and actual output token limits. Set route max_output to the deployment's
+configured limit, including any existing 4096 override. Pass only selectors in
+atomic, uniquely named `.job` files. For example, a new reflection batch uses
+
+```json
+{"action":"preview","kind":"reflection","job":"batch-1","scope":"own","route":"review","events":[101]}
+```
+
+Review the original Host preview before submitting a separate apply job with
+the original job and preview IDs and the approved ordinal list. An empty list
+settles an empty choice. A retry uses the same IDs and list in a fresh file.
+The worker stores the original request and apply receipt references in
+`workflow.sqlite`. Keep this file across upgrades. The Host checks current
+visibility and grants on every new commit. `status` reads a checkpoint only.
+
+After a forget request the worker stops normal jobs and keeps its Host session
+open to acknowledge all pending erasures. Once the Host confirms no pending
+obligations, restart the worker through the Host to resume normal processing.
+
+Transfer a retired queue by submitting `archive` with `rows` and the last
+pre-upgrade event ID as `watermark`. The archive saves row fingerprints and
+states. It cannot dispatch. A new `episode` plan references the applied
+reflection job in its `episode` field and repeats its exact event IDs.
+An `import` plan supplies the original paid request ID as `imported` for the
+Host to verify. Missing or inaccessible receipts cannot authorize a new call.
+
+An external scheduler can submit `night` or `reflect-batch` with a `plans`
+array of preview arguments. The worker rotates scopes and reserves one shared
+Dream budget by Shanghai day starting at 05:00. Disabled Dream skips the window.
+Use `unread` with `scope` and `route` to obtain plans from committed episodes
+after the migration watermark. The worker selects only this workflow's
+acknowledged episodes. Retrying a claimed plan requires its original job ID.
+
+To enable automatic model previews, atomically install a private
+`night.schedule` file containing an array such as
+`[{"scope":"own","route":"review"}]`. This authorizes calls on the selected
+Host routes, which can incur charges. The worker checks the most recent
+scheduled day at startup and every `MEMORY_DREAM_POLL_SECONDS` (at most
+60 seconds). It writes one `scheduled-YYYY-MM-DD.job` review window per day,
+rotating scopes and preserving unfinished episode IDs on retry. Review the
+matching result before applying anything. Removing the schedule stops future
+windows. Existing jobs remain in the queue. Set `MEMORY_DREAM_ENABLED=false`
+to disable automatic previews and stop dispatching queued night windows.
+
+For a Host supporting Dream revision 1, add the three methods in
+`[dream].methods` to the installation grants and the scope methods. Keep
+`maintenance.evidence`, `maintenance.extract.apply` and a write subject.
+Submit `dream.begin` with `scope`, `run` and an ordered list of `jobs`. After
+review and apply, submit `dream.publish` with the same scope and run and
+`status` set to `completed`, `partial_failed` or `failed`. List failed job
+IDs in `failed`. The Host transaction determines the publication time and
+state-event watermark. After an interrupted reply, resubmit the same settlement.
+For `dream.rollback` specify the scope and exactly one `operation` or `run`.
+A scoped publication does not publish resident profiles across audiences.
+
+Run `tests/peers/workflow_runtime.py` in the controlled Docker slot with
+`--host` pointing to the Rust candidate, `--package` to this package and
+`--out` to an evidence directory. The fixture binds a local model peer and
+exercises the real Host, worker, original receipts, restarts and erasure.
+Add `--dream` to exercise publication and rollback with the new grants.
+The fixture records provider billing as untested.
