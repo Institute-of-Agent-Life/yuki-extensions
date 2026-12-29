@@ -138,8 +138,8 @@ pub fn normalize(payload: &Value, app: &str, tenant: &str) -> Result<Option<Valu
     let sender = event["sender"]["sender_id"]["open_id"]
         .as_str()
         .ok_or("missing original open_id")?;
-    let id = raw["message_id"].as_str().ok_or("missing message id")?;
-    let chat = raw["chat_id"].as_str().ok_or("missing original chat")?;
+    let id = crate::segments::native(&raw["message_id"])?;
+    let chat = crate::segments::native(&raw["chat_id"])?;
     let group = match raw["chat_type"].as_str() {
         Some("group") => Some(chat),
         Some("p2p") => None,

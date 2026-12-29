@@ -246,6 +246,9 @@ impl Client {
         if recall {
             return json!({"state":"confirmed"});
         }
+        Self::message_receipt(&value)
+    }
+    fn message_receipt(value: &Value) -> Value {
         match segments::native(&value["data"]["message_id"]) {
             Ok(native_id) => json!({"state":"confirmed", "locator":native_id}),
             Err(_) => json!({"state":"unknown"}),
@@ -314,5 +317,18 @@ impl Client {
             self.page = None;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    #[test]
+    fn upload_key_and_native_delivery_are_different_receipts() {
+        for data in [json!(null),json!({"image_key":"img_01"}),json!({"message_id":""}),json!({"message_id":9})] {
+            assert_eq!(Client::message_receipt(&json!({"data":data}))["state"],"unknown");
+        }
+        assert_eq!(Client::message_receipt(&json!({"data":{"message_id":"om_9"}})),
+                   json!({"state":"confirmed","locator":"om_9"}));
     }
 }

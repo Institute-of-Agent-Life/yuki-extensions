@@ -19,6 +19,11 @@ pub fn native(value: &Value) -> Result<&str, Error> {
 
 fn route<'a>(cfg: &Config, args: &'a Value) -> Result<(&'a str, &'a str, Option<&'a str>), Error> {
     let route = &args["route"];
+    if route.get("tenant").is_some_and(|tenant| tenant != cfg.tenant.as_str())
+        || route.get("platform").is_some_and(|domain| domain != cfg.domain.as_str())
+        || route.get("application").is_some_and(|app| app != cfg.app.as_str()) {
+        return Err("foreign original installation".into());
+    }
     if route["bot"] != cfg.app {
         return Err("wrong original application".into());
     }
@@ -229,6 +234,18 @@ mod tests {
     }
     fn args() -> Value {
         json!({"route":{"bot":"cli_original","scope":"group","chat":"oc_original","topic":"thread","topic_root":"om_root"},"message":{"text":"你好"}})
+    }
+    #[test]
+    fn explicit_origin_cannot_be_rebound_to_the_same_chat_id() {
+        let mut request = args();
+        request["route"]["tenant"]=json!("tenant");
+        request["route"]["platform"]=json!("feishu");
+        assert!(plan(&config(),&request).is_ok());
+        for (field,value) in [("platform","lark"),("tenant","foreign"),("application","foreign")] {
+            let mut changed=request.clone();
+            changed["route"][field]=json!(value);
+            assert!(plan(&config(),&changed).is_err());
+        }
     }
     #[test]
     fn unicode_and_json_escaping_keep_the_original_text() {
