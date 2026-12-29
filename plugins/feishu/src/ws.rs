@@ -74,6 +74,11 @@ pub struct Assembler {
 impl Assembler {
     pub fn payload(&mut self, f: &Frame, now: Instant) -> Result<Option<Vec<u8>>, &'static str> {
         const MAX: usize = 2 * 1024 * 1024;
+        for name in ["type","message_id","seq","sum"] {
+            if f.headers.iter().filter(|header| header.key==name).count()>1 {
+                return Err("ambiguous_fragment_header");
+            }
+        }
         self.groups.retain(|_, v| v.deadline > now);
         let count: usize = f
             .header("sum")
@@ -109,15 +114,20 @@ impl Assembler {
             size: 0,
         });
         if group.slots.len() != count {
+            self.groups.remove(&key);
             return Err("fragment_conflict");
         }
         match &group.slots[index] {
-            Some(old) if old != data => return Err("fragment_conflict"),
+            Some(old) if old != data => {
+                self.groups.remove(&key);
+                return Err("fragment_conflict");
+            }
             None => {
-                group.size += data.len();
-                if group.size > MAX {
+                if group.size + data.len() > MAX {
+                    self.groups.remove(&key);
                     return Err("fragment_capacity");
                 }
+                group.size += data.len();
                 group.slots[index] = Some(data.to_vec());
             }
             _ => {}
@@ -131,5 +141,29 @@ impl Assembler {
             bytes.extend(slot);
         }
         Ok(Some(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicting_fragment_invalidates_the_original_partial_message() {
+        let mut assembly = Assembler::default();
+        let now = Instant::now();
+        let frame = |index: &str, data: u8| Frame {
+            headers:[("type","event"),("message_id","same"),("sum","2"),("seq",index)]
+                .into_iter().map(|(key,value)| Header{key:key.into(),value:value.into()}).collect(),
+            payload:Some(vec![data]), ..Default::default()
+        };
+        assert_eq!(assembly.payload(&frame("0",1),now),Ok(None));
+        assert_eq!(assembly.payload(&frame("0",1),now),Ok(None));
+        assert!(assembly.payload(&frame("0",2),now).is_err());
+        assert_eq!(assembly.payload(&frame("1",3),now),Ok(None));
+        assert_eq!(assembly.payload(&frame("0",2),now),Ok(Some(vec![2,3])));
+        let mut duplicate=frame("0",1);
+        duplicate.headers.push(Header{key:"sum".into(),value:"1".into()});
+        assert!(assembly.payload(&duplicate,now).is_err());
     }
 }
