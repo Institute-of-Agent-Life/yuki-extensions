@@ -107,6 +107,21 @@ pub fn normalize(update: &Value, bot: i64, username: &str) -> Result<Value, &'st
         .unwrap_or(&raw["sender_chat"]);
     let sender = integer(author, "id")?.to_string();
     let mut segments = content(raw, bot, username)?;
+    // Strip only the address of this Bot from an actual leading Bot command.
+    // Keep other bots' commands as data. The Host authorizes all group controls.
+    let mut foreign = false;
+    if let Some(text) = raw["text"].as_str()
+        && let Some((name, address)) = text.split_whitespace().next().and_then(|word| word.split_once('@'))
+        && name == "/ai" && text.starts_with("/ai@") {
+        if address.eq_ignore_ascii_case(username) && !username.is_empty() {
+            let rest = &text[4+address.len()..];
+            if segments.len() == 1 && segments[0]["type"] == "text" {
+                segments[0]["text"] = json!(format!("/ai{rest}"));
+            }
+        } else {
+            foreign = true;
+        }
+    }
     let body = !segments.is_empty();
     if let Some(reply) = raw.get("reply_to_message") {
         let reply_chat = reply["chat"]["id"].as_i64().unwrap_or(chat);
@@ -124,8 +139,8 @@ pub fn normalize(update: &Value, bot: i64, username: &str) -> Result<Value, &'st
     if let Some(title) = raw["new_chat_title"].as_str() {
         segments.push(json!({"type":"text","text":title}));
     }
-    let ordinary = body && !edited && migration.is_none() && author["is_bot"] != true;
-    let kind = if migration.is_some() || !body {
+    let ordinary = body && !foreign && !edited && migration.is_none() && author["is_bot"] != true;
+    let kind = if migration.is_some() || !body || foreign {
         "data"
     } else if edited {
         "edit"
@@ -154,6 +169,19 @@ pub fn normalize(update: &Value, bot: i64, username: &str) -> Result<Value, &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addressed_group_command_is_bound_to_the_receiving_bot() {
+        let update = json!({"update_id":5,"message":{"message_id":8,"chat":{"type":"supergroup","id":-25},
+            "from":{"id":19},"date":123,"text":"/ai@SnowBot admin group current enable"}});
+        let mine = normalize(&update,101,"snowbot").unwrap();
+        assert_eq!(mine["segments"][0]["text"],"/ai admin group current enable");
+        assert_eq!(mine["space"],"-25");
+        assert_eq!(mine["accept"],true);
+        let foreign = normalize(&update,102,"other").unwrap();
+        assert_eq!(foreign["accept"],false);
+        assert_eq!(foreign["kind"],"data");
+    }
 
     #[test]
     fn utf16_caption_tracks_native_mentions_after_an_astral_scalar() {

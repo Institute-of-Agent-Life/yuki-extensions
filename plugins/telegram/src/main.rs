@@ -2,6 +2,7 @@ mod activity;
 mod attachment;
 mod ingress;
 mod media;
+mod receipts;
 mod social;
 mod transport;
 
@@ -58,10 +59,11 @@ fn frame(input: &HostInput) -> Result<Vec<u8>, Error> {
 fn initialize(
     input: &HostInput,
     out: &mut impl Write,
-) -> Result<(Calls, String, bool, bool, bool), Error> {
+) -> Result<(Calls, String, bool, bool, bool, bool), Error> {
     let binding: Binding = serde_json::from_str(&env::var("YUKI_PLUGIN_BINDING")?)?;
     let namespace = binding.namespace.clone();
     let media_grant = binding.grants.iter().any(|g| g == "gateway.media");
+    let recall_grant = binding.grants.iter().any(|g| g == "gateway.recall");
     let send_grant = binding.grants.iter().any(|g| g == "gateway.send");
     let activity_grant = binding.grants.iter().any(|g| g == "gateway.activity");
     let offer = binding.offer();
@@ -93,7 +95,10 @@ fn initialize(
                         ms.iter()
                             .any(|m| m["name"] == "gateway.activity" && m["revision"] == 1)
                     });
-                return Ok((Calls::negotiated(init)?, namespace, media, send, activity));
+                let recall = recall_grant && init["method_revisions"].as_array().is_some_and(|ms| {
+                    ms.iter().any(|m| m["name"] == "gateway.recall" && m["revision"] == 1)
+                });
+                return Ok((Calls::negotiated(init)?, namespace, media, send, activity, recall));
             }
             Received::Response { result: Err(_), .. } => return Err("initialize refused".into()),
             Received::Notification => {}
@@ -148,6 +153,9 @@ struct Gateway<'a> {
     enabled: bool,
     send: bool,
     activity_enabled: bool,
+    recall_enabled: bool,
+    directory: &'a Path,
+    claim: Option<receipts::Claim>,
     activity: activity::Activity,
     pending: Option<social::Pending>,
     reading: Option<attachment::Read>,
@@ -155,6 +163,9 @@ struct Gateway<'a> {
 }
 
 impl Gateway<'_> {
+    fn settle(&mut self, result: &Value) -> Result<(),Error> {
+        self.claim.take().ok_or("missing dispatch claim")?.save(result)
+    }
     fn callback(
         &mut self,
         incoming: Incoming,
@@ -205,6 +216,7 @@ impl Gateway<'_> {
                     }
                     Err(_) => "failed",
                 };
+                self.settle(&json!({"state":state}))?;
                 emit(
                     out,
                     &json!({"jsonrpc":"2.0","id":dispatch,"result":{"state":state}}),
@@ -218,6 +230,7 @@ impl Gateway<'_> {
                     self.media = media::Media::default();
                     self.activity.clear();
                     if let Some(read) = self.reading.take() {
+                        self.settle(&json!({"state":"failed"}))?;
                         emit(
                             out,
                             &json!({"jsonrpc":"2.0","id":read.dispatch,"result":{"state":"failed"}}),
@@ -226,6 +239,7 @@ impl Gateway<'_> {
                     if let Some(upload) = self.pending.take() {
                         let dispatch = upload.id.clone();
                         drop(upload);
+                        self.claim = None;
                         emit(
                             out,
                             &json!({"jsonrpc":"2.0","id":dispatch,"result":{"state":"unknown"}}),
@@ -250,9 +264,14 @@ impl Gateway<'_> {
                 if self.send
                     && matches!(method.as_str(), "gateway.dispatch_part" | "gateway.recall")
                 {
-                    let result = if self.pending.is_some() || self.reading.is_some() {
-                        json!({"state":"failed"})
-                    } else if method == "gateway.recall" {
+                    if (method == "gateway.recall" && !self.recall_enabled) || self.claim.is_some() {
+                        return emit(out,&json!({"jsonrpc":"2.0","id":id,"result":{"state":"failed"}}));
+                    }
+                    match receipts::Claim::begin(self.directory,self.namespace,self.bot,&method,&params)? {
+                        Ok(claim) => self.claim=Some(claim),
+                        Err(result) => return emit(out,&json!({"jsonrpc":"2.0","id":id,"result":result})),
+                    }
+                    let result = if method == "gateway.recall" {
                         match social::Pending::recall(
                             id.clone(),
                             &params["arguments"],
@@ -288,6 +307,7 @@ impl Gateway<'_> {
                             Err(result) => result,
                         }
                     };
+                    self.settle(&result)?;
                     return emit(out, &json!({"jsonrpc":"2.0","id":id,"result":result}));
                 }
                 let reply = if self.enabled && method == "gateway.media" {
@@ -324,9 +344,11 @@ impl Gateway<'_> {
             && let Some(request) = self.pending.take()
         {
             let id = request.id.clone();
+            let result = request.finish();
+            self.settle(&result)?;
             emit(
                 out,
-                &json!({"jsonrpc":"2.0","id":id,"result":request.finish()}),
+                &json!({"jsonrpc":"2.0","id":id,"result":result}),
             )?;
         }
         Ok(())
@@ -352,7 +374,7 @@ impl Gateway<'_> {
 
 fn main() -> Result<(), Error> {
     let (input, mut out) = (host_input(), io::stdout().lock());
-    let (mut calls, namespace, enabled, send, activity_enabled) = initialize(&input, &mut out)?;
+    let (mut calls, namespace, enabled, send, activity_enabled, recall_enabled) = initialize(&input, &mut out)?;
     if env::var("YUKI_PLUGIN_START_MODE").as_deref() == Ok("erasure_only") {
         // All retained media bytes and upload pipes belong to the previous process.
         // A cleanup-only instance acknowledges before opening any Bot connection.
@@ -426,6 +448,9 @@ fn main() -> Result<(), Error> {
         enabled,
         send,
         activity_enabled,
+        recall_enabled,
+        directory: &dir,
+        claim: None,
         activity: activity::Activity::default(),
         pending: None,
         reading: None,
@@ -457,7 +482,17 @@ fn main() -> Result<(), Error> {
                 continue;
             }
         };
-        for update in batch.as_array().ok_or("invalid Telegram batch")? {
+        let rows = batch.as_array().ok_or("invalid Telegram batch")?;
+        // Validate the entire page before confirming any of it. Telegram IDs can have gaps.
+        let mut previous = None;
+        for row in rows {
+            let id = row["update_id"].as_i64().filter(|v| *v>=0).ok_or("invalid update_id")?;
+            if previous.is_some_and(|last| id<=last) {
+                return Err("unordered Telegram page".into());
+            }
+            previous=Some(id);
+        }
+        for update in rows {
             let id = update["update_id"]
                 .as_i64()
                 .filter(|id| *id >= 0)
