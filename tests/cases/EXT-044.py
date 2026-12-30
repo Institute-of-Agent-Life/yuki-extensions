@@ -115,7 +115,7 @@ merge_ms=2
                 wait(lambda: host.http(lookup, token, params=request)["found"], "missing cancel receipt")
                 saved = host.http(lookup, token, params=request)
                 check(saved["operation_kind"] == "client.work_cancel" and saved["target"] == current["work_id"]
-                      and saved["result"]["state"] == "cancelled", "wrong cancellation receipt")
+                      and saved["status"] == "succeeded" and saved["result"]["state"] == "cancelled", "wrong cancellation receipt")
     host.config.write_text(host.base)
     with host.running():
         check(host.http(lookup, token, params=request) == saved, "cold start changed the cancellation receipt")
