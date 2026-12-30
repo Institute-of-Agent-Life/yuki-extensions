@@ -185,6 +185,8 @@ merge_ms=2
     faults = {name: record(name, fault_profile, host, name) for name in ("compact", "fallback", "hold")}
     workflow = record("workflow", workflow_service, root, host)
     monitor = record("monitor-package", subscription_package, root, host)
+    from backend_optional_workers import UNITS, exercise as optional_worker
+    optional = {name: record(name, optional_worker, root, host, name) for name in UNITS}
     if failures:
         raise ExceptionGroup("EXT-042 failed combinations", failures)
     session = connector["protocol_session"]
@@ -201,6 +203,7 @@ merge_ms=2
                                          images=session["images"], delegation=session["delegation"]),
                           "lexical-only": dict(memory_workflow=workflow, ingress="QQ replay and model continuation"),
                           "subscription": dict(offline=monitor, live=session["subscription"]),
+                          "optional": optional,
                           "full": dict(verified_together=session["subscription"]["together"],
                                        pending="remaining upstream optional services")},
                 enabled_tools=sorted(tools),
@@ -214,7 +217,7 @@ merge_ms=2
 
 def run(root, output, *, preparation=False):
     return stage(root, "EXT-042", "consumer-transcripts.json", lambda host: verify(root, host, output),
-                 needs=(*RELEASE, "YUKI_EXT_078"), preparation=preparation)
+                 needs=(*RELEASE, "YUKI_EXT_078", "YUKI_OPTIONAL_WORKERS"), preparation=preparation)
 
 
 def prepare(root, output):
