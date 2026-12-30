@@ -234,16 +234,24 @@ def same_tree_receipts(host):
     tree = os.environ.get("YUKI_HOST_TREE")
     if not proof.is_dir() or not tree:
         return dict(pending=["same-tree isolation receipts missing for T1313/1314/1315/1317/4668"])
-    if tree != "c886e8dba8af8f8946150a959f86a499b59f2b79":
-        return dict(pending=["PR 185 isolation receipts concern another source tree"])
+    receipts = {
+        "c886e8dba8af8f8946150a959f86a499b59f2b79": (
+            "bd23284414bfccf42e468147cb7d2a1b6c86f3c8",
+            "fad736589a729ca6b030324b0a60d464e172decaa799c975762349fe5a8de67f"),
+        "16334d3f18194f11f1f8d120868df176a7b9db76": (
+            "31b8f9207c5cbaccbd6d71463ee25cc2e36050ba",
+            "970231b46357efb24c21056852582967332174ff9236a871313770aa211f08cf"),
+    }
+    if tree not in receipts:
+        return dict(pending=["isolation receipts concern another source tree"])
+    commit, receipt_digest = receipts[tree]
     archive = proof / "win-docker.json"
-    check(digest(archive) == "fad736589a729ca6b030324b0a60d464e172decaa799c975762349fe5a8de67f",
-          "PR 185 container receipt changed")
+    check(digest(archive) == receipt_digest, "container receipt changed")
     container = json.loads(archive.read_bytes())
     check((container["host"], container["engine"], container["platform"]) == ("win", "docker", "linux/amd64"),
           "wrong health isolation environment")
     suite = proof / "suite.json"
-    check(digest(suite) == container["suite_sha256"], "PR 185 suite digest mismatch")
+    check(digest(suite) == container["suite_sha256"], "suite digest mismatch")
     verified = json.loads(suite.read_bytes())
     check(verified["verified"] and not verified["failed"] and not verified["not_finished"],
           "incomplete isolation suite")
@@ -270,7 +278,7 @@ def same_tree_receipts(host):
         report = json.loads(path.read_bytes())
         source = report["source"]
         check(report["card"] == card and report["status"] == "verified" and report["exit_code"] == 0
-              and source["commit"] == "bd23284414bfccf42e468147cb7d2a1b6c86f3c8" and not source["dirty"]
+              and source["commit"] == commit and not source["dirty"]
               and report["schema_version"] == host.identity["schema"], card + " wrong source or schema")
         for filename in implementation:
             check(digest(root / "host" / filename) == source["files"][filename], "health source drift: " + filename)
@@ -285,7 +293,7 @@ def same_tree_receipts(host):
             for test in ("public_probes_finish_while_both_history_readers_are_blocked", "public_health_does_not_require_history_tables_or_provider_access",
                          "r01_unknown_close_stops_new_writers_while_reader_works"):
                 check("test store::tests::" + test + " ... ok" in tests, "missing isolated " + test)
-    check(len(services) == 1, "PR 185 service differed between isolation cards")
+    check(len(services) == 1, "service differed between isolation cards")
     return dict(scope="same source tree, independent CI binaries, supplementary evidence only",
                 git_tree=tree, commit=source["commit"], suite_sha256=container["suite_sha256"], manifests=manifests,
                 service_sha256=services.pop(), writer_tests_sha256=digest(writer), assertions=required)
