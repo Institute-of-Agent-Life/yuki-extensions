@@ -11,7 +11,13 @@ import httpx
 
 from yuki.admin_api.cli import add_admin_parser, admin_command
 from yuki.client_sdk.cli import add_client_parser, run_client_command
-from yuki.config import CommandUnavailable, Settings
+from yuki.config import Settings
+from yuki.deployment_cli import (
+    add_deployment_parsers,
+    deployment_command,
+    migrate_legacy,
+    setup_command,
+)
 from yuki.http_environment import load_http_environment
 from yuki.memory_cli import add_memory_parser, memory_command
 from yuki.plugin_cli import add_model_parser, add_plugin_parser, model_command, plugin_command
@@ -21,6 +27,7 @@ from yuki.secret_cli import add_secret_parser, secret_command
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="yuki")
     commands = parser.add_subparsers(dest="command", required=True)
+    add_deployment_parsers(commands)
     add_secret_parser(commands)
     add_plugin_parser(commands)
     add_model_parser(commands)
@@ -44,9 +51,11 @@ def manage(args: argparse.Namespace) -> int:
         return asyncio.run(model_command(settings, args))
     if args.command == "memory":
         return memory_command(settings, args)
-    if args.admin_command == "model" and args.model_action == "migrate-legacy":
-        raise CommandUnavailable("admin model migrate-legacy", "尚未接到 yuki-core import-models")
-    return asyncio.run(admin_command(settings, args))
+    if args.command == "admin":
+        if args.admin_command == "model" and args.model_action == "migrate-legacy":
+            return migrate_legacy(settings, args.revision)
+        return asyncio.run(admin_command(settings, args))
+    return deployment_command(settings, args)
 
 
 def refusal(error: httpx.HTTPStatusError) -> str:
@@ -60,7 +69,15 @@ def refusal(error: httpx.HTTPStatusError) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["setup"]:
+        # yuki-setup reads its own arguments, so none are parsed or changed on the way.
+        try:
+            return setup_command(Settings(), arguments[1:])
+        except (RuntimeError, OSError) as error:
+            print(error, file=sys.stderr)
+            return 1
+    args = build_parser().parse_args(arguments)
     if args.command == "client":
         return run_client_command(args)
     if args.command == "acp":

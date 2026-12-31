@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from yuki.config import Settings
@@ -21,9 +22,23 @@ class HostRefused(RuntimeError):
         return str(self).partition(":")[0]
 
 
-def core(settings: Settings, *arguments: str, environment: Mapping[str, str] | None = None) -> str:
+class CoreFailed(RuntimeError):
+    """`yuki-core` itself failed: the Host is stopped, or a command on its files was refused."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"yuki-core：{reason}")
+        self.reason = reason
+
+
+def core(
+    settings: Settings,
+    *arguments: str,
+    data: Path | None = None,
+    environment: Mapping[str, str] | None = None,
+    result_on_failure: bool = False,
+) -> str:
     """The standard output of one `yuki-core --data DIR ...` run."""
-    argv = [settings.core_binary, "--data", str(settings.core_data), *arguments]
+    argv = [settings.core_binary, "--data", str(data or settings.core_data), *arguments]
     if any(len(item.encode()) > MAX_ARGUMENT for item in argv):
         raise ValueError("参数超过单个命令行参数的上限（128 KiB）")
     try:
@@ -38,7 +53,7 @@ def core(settings: Settings, *arguments: str, environment: Mapping[str, str] | N
         )
     except FileNotFoundError:
         raise RuntimeError(f"找不到 {settings.core_binary}；用 YUKI_CORE_BIN 指定它") from None
-    if done.returncode == 0:
+    if done.returncode == 0 or (result_on_failure and done.stdout.strip()):
         return done.stdout
     raise _failure(done.stderr, done.returncode)
 
@@ -56,8 +71,8 @@ def _failure(stderr: str, code: int) -> RuntimeError:
                     return HostRefused(str(json.loads(reason)))
                 except ValueError:
                     return HostRefused(reason)
-            return RuntimeError(f"yuki-core：{error}")
-    return RuntimeError(f"yuki-core 以状态 {code} 退出")
+            return CoreFailed(error)
+    return CoreFailed(f"以状态 {code} 退出")
 
 
 def operator(settings: Settings, *arguments: str) -> Any:

@@ -752,3 +752,133 @@ def test_both_yuki_packages_load_from_separate_places():
 
     assert yuki.__version__ == "4.2.1"
     assert secrets.__file__.rsplit("/", 2)[0] != client.__file__.rsplit("/", 1)[0]
+
+
+def test_gateway_doctor_needs_no_host(capsys):
+    assert main(["gateway", "doctor", "--provider", "snowluma"]) == 0
+    payload = shown(capsys)
+    assert payload["reverse_ws_paths"] == ["/onebot/v11/snowluma/ws"]
+    assert len(payload["core_actions"]) == 7 and payload["live_probe"] == "not_run"
+    assert payload["core_actions"][0] == {
+        "action": "send_private_msg",
+        "effect": "send",
+        "provider_capability": "send_private",
+        "required_parameters": ["user_id", "message"],
+    }
+
+
+def test_init_db(core, capsys):
+    read = ("operator", "control", "read", "character.get")
+    core.reply(*read, value="No such file or directory (os error 2)", ok=False)
+    core.reply("init", value={"status": "initialized", "schema_version": 1})
+    core.reply("migrate", value={"status": "migrated", "schema_version": 1})
+    assert main(["init-db"]) == 0
+    assert shown(capsys)["status"] == "initialized"
+    (core.data / "yuki.toml").write_text("format_version = 1\n")
+    assert main(["init-db", "--character-name", "Yuki"]) == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out)["status"] == "migrated" and "启动 Host" in output.err
+    assert [call[0] for call in core.calls()] == ["operator", "init", "operator", "migrate"]
+
+    character = {"id": "c", "display_name": "Yuki", "revision": 1, "avatar_revision": 0}
+    core.reply(*read, value=character)
+    core.reply("operator", "control", "write", "character.update", value={**character, "revision": 2})
+    assert main(["init-db"]) == 0
+    assert main(["init-db", "--character-name", "新名"]) == 0
+    assert [call[2] for call in core.calls()] == ["read", "read", "write"]
+    core.reply(*read, value={**character, "revision": 2})
+    assert main(["init-db", "--character-name", "另一個"]) == 0
+    assert [call[2] for call in core.calls()] == ["read"]
+
+
+def test_setup_reaches_yuki_setup_unchanged(core, monkeypatch, capsys):
+    from yuki import deployment_cli
+
+    runs = []
+    monkeypatch.setattr(deployment_cli.os, "execvp", lambda *call: runs.append(call))
+    for argv in (
+        [],
+        ["validate", "--deployment-root", "/a b", "--unknown=1"],
+        ["--url", "snowluma", "environment-check", "--network"],
+        ["--help"],
+    ):
+        assert main(["setup", *argv]) == 0
+        assert runs.pop() == ("yuki-setup", ["yuki-setup", *argv])
+    assert not core.calls()
+
+    core.reply("setup", value={})
+    assert main(["setup", "--deployment-root", "/deploy", "snowluma", "--image", "repo/x:1"]) == 0
+    assert main(["setup", "snowluma", "--disable", "--deployment-root", "/deploy"]) == 0
+    assert "已在 .env 停用附带 SnowLuma" in capsys.readouterr().out
+    assert core.calls() == [
+        ["setup", "snowluma", "--deployment-root=/deploy", "--image=repo/x:1"],
+        ["setup", "snowluma", "--deployment-root=/deploy", "--disable"],
+    ]
+    assert not runs
+
+
+def test_snowluma_config_takes_the_token_out_of_sight(core, tmp_path, capfd):
+    (tmp_path / ".env").write_text(f"onebot_access_token={SECRET}\n")
+    core.reply("render-snowluma-config", value={})
+    assert main(["render-snowluma-config", "--output", "onebot.json"]) == 0
+    row = json.loads((core.directory / "calls.jsonl").read_text())
+    assert row["token"] == SECRET and SECRET not in " ".join(row["argv"])
+    output = capfd.readouterr()
+    assert SECRET not in output.out + output.err
+    assert main(["render-snowluma-runtime", "--output", "x"]) == 1
+    assert "不可用" in capfd.readouterr().err
+
+
+LEGACY_CORE = """#!{python}
+import json, os, pathlib, stat, sys
+data = pathlib.Path(sys.argv[2])
+options = dict(item.split("=", 1) for item in sys.argv[4:] if "=" in item)
+capture = pathlib.Path(options["--environment"])
+with open({here!r} + "/legacy.jsonl", "a") as log:
+    log.write(json.dumps({{
+        "argv": sys.argv[1:],
+        "mode": stat.S_IMODE(capture.stat().st_mode),
+        "names": sorted(json.loads(capture.read_text())),
+    }}) + "\\n")
+if "--inspect" in sys.argv:
+    print(json.dumps({{"ok": True, "revision": 7}}))
+elif "--resume" in sys.argv:
+    print(json.dumps({{"ok": True, "status": "reconciled"}}))
+else:
+    data.mkdir()
+    (data / "import-intent.json").write_text(json.dumps({{"source_revision": 7}}))
+    print(json.dumps({{"ok": False, "partial": True, "error_category": "write_unconfirmed"}}))
+    sys.exit(1)
+"""
+
+
+def test_migrate_legacy_resumes_and_leaves_no_captured_environment(tmp_path, monkeypatch, capfd):
+    binary = tmp_path / "legacy-core"
+    binary.write_text(LEGACY_CORE.format(python=sys.executable, here=str(tmp_path)))
+    binary.chmod(0o755)
+    folder = tmp_path / "webui-config"
+    folder.mkdir()
+    monkeypatch.setenv("YUKI_CORE_BIN", str(binary))
+    monkeypatch.setenv("LLM_API_KEY", SECRET)
+    monkeypatch.setenv("YUKI_CONTROL_CREDENTIAL", CREDENTIAL)
+    capture = folder / ".yuki-core-models.environment.json"
+    migrate = ["admin", "model", "migrate-legacy"]
+    assert main(migrate) == 1
+    assert json.loads(capfd.readouterr().out)["partial"] is True and capture.exists()
+    assert main(migrate) == 0
+    output = capfd.readouterr()
+    destination = folder / "yuki-core-models"
+    assert json.loads(output.out) == {"ok": True, "status": "reconciled", "destination": str(destination)}
+    assert not capture.exists()
+    runs = [json.loads(line) for line in (tmp_path / "legacy.jsonl").read_text().splitlines()]
+    assert [[item for item in run["argv"] if item in ("--inspect", "--resume", "--revision=7")] for run in runs] == [
+        ["--inspect"],
+        ["--revision=7"],
+        ["--revision=7", "--resume"],
+    ]
+    for run in runs:
+        assert run["mode"] == 0o600 and "LLM_API_KEY" in run["names"]
+        assert "YUKI_CONTROL_CREDENTIAL" not in run["names"] and SECRET not in " ".join(run["argv"])
+    assert SECRET not in output.out + output.err
+    assert main(migrate) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "destination_exists"
