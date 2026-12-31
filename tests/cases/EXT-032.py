@@ -1,7 +1,22 @@
+"""Drawing in the media plugin, and the sticker collection on the original Manager and its real index."""
+import json
 import sys
+
+# Upstream 4.2.1's own test files, copied unchanged, and the ones whose fixtures are fitted to this plugin.
+UNCHANGED = ("test_sticker_cache_open_race", "test_sticker_file_facts", "test_sticker_active_index",
+             "test_sticker_search_terms", "test_emoji_media_facts")
+FITTED = ("test_sticker_library", "test_sticker_catalog_edits", "test_sticker_deletion", "test_emoji_chain_repairs")
 
 
 def run(root, output):
-    sys.path.insert(0, str(root / "tests/peers"))
+    sys.path[:0] = [str(root / "tests/peers"), str(root / "ci/v4")]
     from drawing_host import installed
+    from environment_consumer import BRIDGE, STICKERS, exercise
+
+    suites = [f"tests/unit/{name}.py" for name in (*UNCHANGED, *FITTED)]
+    bridge = "tests/test_sticker_bridge.py"
+    name, result = exercise(root, "EXT-032", "sticker-collection.json", [bridge, *suites],
+                            [*STICKERS, *BRIDGE, *suites],
+                            ["paid descriptions of a new sticker", "Telegram and app stickers"], sdk=True, pictures=True)
+    (output / name).write_text(json.dumps(result, ensure_ascii=False))
     return "drawing-receipts.json", installed(root, "EXT-032")
