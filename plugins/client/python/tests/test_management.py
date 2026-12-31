@@ -1,8 +1,11 @@
 """The management half of the `yuki` command, against a loopback HTTP Host and a recording `yuki-core`."""
 
+import fcntl
 import json
+import sqlite3
 import sys
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
@@ -849,6 +852,8 @@ def test_the_pairing_link_install_sh_prints(monkeypatch):
 
 LEGACY_CORE = """#!{python}
 import json, os, pathlib, stat, sys
+assert sys.argv[1:] == ["--arguments-stdin"]
+sys.argv[1:] = json.load(sys.stdin)
 data = pathlib.Path(sys.argv[2])
 options = dict(item.split("=", 1) for item in sys.argv[4:] if "=" in item)
 capture = pathlib.Path(options["--environment"])
@@ -900,3 +905,68 @@ def test_migrate_legacy_resumes_and_leaves_no_captured_environment(tmp_path, mon
     assert SECRET not in output.out + output.err
     assert main(migrate) == 1
     assert json.loads(capfd.readouterr().out)["error_category"] == "destination_exists"
+
+
+def test_migrate_legacy_works_on_a_copy_and_captures_only_model_settings(tmp_path, monkeypatch, capfd):
+    binary = tmp_path / "legacy-core"
+    # This one also retires a row of the database it is given, and leaves the importer's final record.
+    retire = """import sqlite3
+used = sqlite3.connect(options["--database"])
+if "--resume" in sys.argv:
+    used.execute("DELETE FROM overrides"); used.commit()
+    (data / "reconciliation.json").write_text(json.dumps({{"ok": True, "status": "reconciled"}}))
+if "--inspect" in sys.argv:"""
+    body = LEGACY_CORE.replace('if "--inspect" in sys.argv:', retire, 1)
+    binary.write_text(body.format(python=sys.executable, here=str(tmp_path)))
+    binary.chmod(0o755)
+    folder, database = tmp_path / "webui-config", tmp_path / "old.db"
+    folder.mkdir()
+    (folder / "model_profiles.toml").write_text('[profiles.main]\napi_key_env = "MY_PROVIDER_KEY"\n')
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("CREATE TABLE overrides(id INTEGER); INSERT INTO overrides VALUES(1);")
+    monkeypatch.setenv("YUKI_CORE_BIN", str(binary))
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{database}")
+    for name in ("LLM_API_KEY", "MY_PROVIDER_KEY", "UNRELATED_SECRET"):
+        monkeypatch.setenv(name, SECRET)
+    migrate = ["admin", "model", "migrate-legacy"]
+    capture = folder / ".yuki-core-models.environment.json"
+
+    # A file at that name that this command did not leave stays, and nothing is imported.
+    capture.write_text("someone else's")
+    capture.chmod(0o644)
+    assert main(migrate) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "foreign_import_file"
+    assert capture.read_text() == "someone else's"
+    capture.unlink()
+
+    with open(f"{database}.application.lock", "ab") as running:
+        fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert main(migrate) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "application_active"
+    assert not list(folder.glob(".yuki-core-models.*"))
+
+    before = database.read_bytes()
+    assert main(migrate) == 1
+    assert main(migrate) == 0
+    capfd.readouterr()
+    runs = [json.loads(line) for line in (tmp_path / "legacy.jsonl").read_text().splitlines()]
+    assert len(runs) == 3
+    for run in runs:
+        assert {"LLM_API_KEY", "MY_PROVIDER_KEY"} <= set(run["names"]) and "UNRELATED_SECRET" not in run["names"]
+        assert f"--database={database}" not in run["argv"]
+    assert database.read_bytes() == before
+    assert not list(folder.glob(".yuki-core-models.*"))
+    assert main(migrate) == 0
+    assert json.loads(capfd.readouterr().out)["replayed"] is True
+
+
+def test_migrate_legacy_leaves_no_capture_when_the_program_cannot_start(tmp_path, monkeypatch, capfd):
+    (tmp_path / "webui-config").mkdir()
+    monkeypatch.setenv("YUKI_CORE_BIN", str(tmp_path / "missing"))
+    monkeypatch.setenv("LLM_API_KEY", SECRET)
+    try:
+        code = main(["admin", "model", "migrate-legacy"])
+    except (RuntimeError, SystemExit):
+        code = 1
+    assert code != 0 and SECRET not in capfd.readouterr().out
+    assert not list((tmp_path / "webui-config").iterdir())

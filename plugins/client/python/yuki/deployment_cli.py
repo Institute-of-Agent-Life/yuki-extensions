@@ -5,7 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
+import stat
+import tomllib
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -156,46 +160,130 @@ def migrate_legacy(settings: Settings, revision: int | None) -> int:
     return 0 if result.get("ok") is True else 1
 
 
+# The settings yuki-core's legacy importer reads. Nothing else of this process is written down.
+_IMPORTED_SETTINGS = ("LLM_", "MEMORY_EMBEDDING_", "VISION_", "ASR_", "WEB_")
+
+
+def _model_environment(profile: Path) -> dict[str, str]:
+    """The model settings of this process, with the variables the model file itself names."""
+    named: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            named.update(v for k, v in value.items() if k.endswith("_env") and isinstance(v, str))
+            for item in value.values():
+                walk(item)
+
+    try:
+        walk(tomllib.loads(profile.read_text("utf-8")))
+    except (OSError, ValueError):
+        pass  # The importer reports the file itself.
+    named.discard("YUKI_CONTROL_CREDENTIAL")
+    return {k: v for k, v in os.environ.items() if k in named or k.upper().startswith(_IMPORTED_SETTINGS)}
+
+
+def _private(path: Path) -> bool:
+    """Whether this is a private regular file with one name, as this command leaves it."""
+    try:
+        found = path.lstat()
+    except FileNotFoundError:
+        return False
+    private = os.name == "nt" or found.st_mode & 0o077 == 0
+    return stat.S_ISREG(found.st_mode) and found.st_nlink == 1 and private
+
+
+def _create(path: Path) -> int:
+    return os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+
+def _copy_stopped(database: Path, copy: Path) -> bool:
+    """Copy a stopped installation's database, WAL included. False when its Bot still runs."""
+    with open(f"{database}.application.lock", "a+b") as held:
+        if os.name != "nt":
+            import fcntl
+
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        os.close(_create(copy))
+        with (
+            closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(copy)) as target,
+        ):
+            source.backup(target)
+            target.execute("PRAGMA journal_mode=DELETE")
+    return True
+
+
+def _import_intent(destination: Path) -> dict[str, Any] | None:
+    try:
+        intent = json.loads((destination / "import-intent.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return intent if isinstance(intent, dict) and isinstance(intent.get("source_revision"), int) else None
+
+
 def _import_models(settings: Settings, revision: int | None) -> dict[str, Any]:
     profile = Path(settings.get("MODEL_PROFILES_FILE", "webui-config/model_profiles.toml")).absolute()
     url = settings.get("DATABASE_URL", "sqlite+aiosqlite:///./data/yuki.db")
-    scheme, _, database = url.partition(":///")
-    if scheme not in {"sqlite", "sqlite+aiosqlite"} or not database:
+    scheme, _, name = url.partition(":///")
+    if scheme not in {"sqlite", "sqlite+aiosqlite"} or not name:
         return {"ok": False, "error_category": "unsupported_legacy_database"}
+    original = Path(name).absolute()
     destination = profile.with_name("yuki-core-models")
-    # yuki-core takes the old process environment as a file. It holds keys, so it is private and temporary.
+    # yuki-core takes the old process environment as a file, and retires the rows it imported. The
+    # environment holds keys, and the rows belong to the installation: both are private copies here.
     capture = profile.with_name(".yuki-core-models.environment.json")
-    resume = destination.exists() and capture.exists()
+    copy = profile.with_name(".yuki-core-models.source.sqlite")
+    parts = [capture, copy, *(Path(f"{copy}{end}") for end in ("-journal", "-wal", "-shm", ".application.lock"))]
+    finished = destination / "reconciliation.json"
+    if finished.is_file():
+        try:
+            result = json.loads(finished.read_text("utf-8"))
+        except ValueError:
+            result = {}
+        if isinstance(result, dict) and result.get("ok") is True:
+            return {**result, "destination": str(destination), "replayed": True}
+    intent = _import_intent(destination) if _private(capture) else None
+    resume = intent is not None
     if destination.exists() and not resume:
         return {"ok": False, "error_category": "destination_exists", "destination": str(destination)}
     if not resume:
-        capture.unlink(missing_ok=True)
-        ambient = {k: v for k, v in os.environ.items() if k != "YUKI_CONTROL_CREDENTIAL"}
-        with os.fdopen(os.open(capture, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
-            json.dump(ambient, file)
-    arguments = [
-        "import-models",
-        f"--profile={profile}",
-        f"--database={Path(database).absolute()}",
-        f"--environment={capture}",
-        "--stopped-copy",
-        *([f"--dotenv={Path('.env').absolute()}"] if Path(".env").is_file() else []),
-    ]
-
-    def run(*more: str) -> dict[str, Any]:
-        return json.loads(core(settings, *arguments, *more, data=destination, result_on_failure=True))
+        # A run that was killed left its own private files. Anything else there is not ours to remove.
+        if any(os.path.lexists(path) and not _private(path) for path in parts[:2]):
+            return {"ok": False, "error_category": "foreign_import_file"}
+        for path in parts:
+            path.unlink(missing_ok=True)
 
     done = False
     try:
-        if resume and revision is None:
-            intent = json.loads((destination / "import-intent.json").read_text("utf-8"))
-            revision = intent["source_revision"]
-        elif revision is None:
-            revision = run("--inspect")["revision"]
+        if not resume:
+            if original.is_file() and not _copy_stopped(original, copy):
+                return {"ok": False, "error_category": "application_active"}
+            with os.fdopen(_create(capture), "w", encoding="utf-8") as file:
+                json.dump(_model_environment(profile), file)
+        arguments = [
+            "import-models",
+            f"--profile={profile}",
+            f"--database={copy if copy.exists() else original}",
+            f"--environment={capture}",
+            "--stopped-copy",
+            *([f"--dotenv={Path('.env').absolute()}"] if Path(".env").is_file() else []),
+        ]
+
+        def run(*more: str) -> dict[str, Any]:
+            return json.loads(core(settings, *arguments, *more, data=destination, result_on_failure=True))
+
+        if revision is None:
+            revision = intent["source_revision"] if intent else run("--inspect")["revision"]
         result = run(f"--revision={revision}", *(["--resume"] if resume else []))
         done = result.get("ok") is True
         return {**result, "destination": str(destination)}
+    except sqlite3.Error:
+        return {"ok": False, "error_category": "legacy_database_unreadable"}
     finally:
-        # An interrupted import resumes only with the same capture.
-        if done or not destination.exists():
-            capture.unlink(missing_ok=True)
+        # An interrupted import resumes only with the same capture and the same copy.
+        if done or _import_intent(destination) is None:
+            for path in parts:
+                path.unlink(missing_ok=True)
