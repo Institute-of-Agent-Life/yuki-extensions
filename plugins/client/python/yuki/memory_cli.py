@@ -469,7 +469,9 @@ def _episodes(settings: Settings, action: str, args: argparse.Namespace) -> Outc
     except HostRefused as error:
         if error.code != "no_index_row":
             raise
-        return {"error": error.code, "owner": str(error).partition(": ")[2]}, 1
+        # Asked for, not read out of the refusal: its text may repeat what was typed.
+        found = operator(settings, "memory", "episodes", "show", entry)
+        return {"error": error.code, "owner": found["owner"]}, 1
 
 
 def _cited(error: HostRefused) -> list[int]:

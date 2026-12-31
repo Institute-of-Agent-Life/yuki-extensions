@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -11,7 +10,6 @@ from typing import Any
 from yuki import __version__
 from yuki.admin_api.client import admin_client, mutate, plugin_mutation, read
 from yuki.config import CommandUnavailable, Settings
-from yuki.host_cli import operator
 
 PLUGIN_API_VERSION = "10.0"
 STAT_FIELDS = (
@@ -223,8 +221,7 @@ async def model_command(settings: Settings, args: argparse.Namespace) -> int:
             if not bundle.get("valid"):
                 raise ValueError("Host 的模型档案无效")
             if args.model_command == "routes":
-                facts = await asyncio.to_thread(operator, settings, "profiles", "fallbacks")
-                result = _routes(bundle, facts)
+                result = _routes(bundle, await read(client, "models/fallbacks"))
             else:
                 result = _profiles(bundle)
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -6,6 +6,8 @@ because it looks harmless: only the codes and sentences known to be fixed text a
 
 from __future__ import annotations
 
+import errno
+import os
 import re
 
 # The codes of the Host's HTTP refusals.
@@ -45,7 +47,12 @@ CODES = HTTP_CODES | frozenset(
     " source_profile_missing source_revision_changed stopped_copy_required"
     " unsupported_dotenv_interpolation unsupported_dotenv_quotes unsupported_dotenv_syntax"
     " unsupported_embedding_document_template unsupported_legacy_schema"
-    " unsupported_legacy_vision_provider unsupported_model_task unsupported_profile_feature".split()
+    " unsupported_legacy_vision_provider unsupported_model_task unsupported_profile_feature"
+    # command secrets
+    " invalid_name invalid_value secret_file_full secret_owner_required secret_place_in_use"
+    " secret_unavailable short_secret"
+    # an error of yuki-core that it does not describe
+    " internal_error".split()
 )
 SENTENCES = frozenset(
     {
@@ -88,22 +95,25 @@ NUMBERED = re.compile(
     r"|not_offered: \d+"
     r"|no rows returned by a query( that expected to return at least one row)?"
 )
-# The operating system's own words, as Rust prints them.
-SYSTEM = re.compile(r"[A-Z][A-Za-z ]{2,60} \(os error \d{1,5}\)")
-FACTS = re.compile(r"\[(\d+(, \d+)*)?\]")
-OWNER = re.compile(r"(space|private):[A-Za-z0-9:_-]{1,128}|self")
+# How Rust prints an error of the operating system. Only the number is taken from it.
+SYSTEM = re.compile(r".*\(os error (\d{1,5})\)", re.DOTALL)
+FACTS = re.compile(r"\[(\d{1,19}(, \d{1,19})*)?\]")
+# The refusals whose fact numbers a command reads back. No other code is printed with what follows it.
+CITING = frozenset({"unavailable_fact", "too_many", "duplicate_fact"})
 WRITER = "data directory writer unavailable"
 HIDDEN = "原因不在可公开的列表里，没有显示"
 
 
 def core_text(text: str) -> str | None:
     """An error of yuki-core as far as it may be printed, or None."""
-    if text in CODES or text in SENTENCES or NUMBERED.fullmatch(text) or SYSTEM.fullmatch(text):
+    if text in CODES or text in SENTENCES or NUMBERED.fullmatch(text):
         return text
+    if system := SYSTEM.fullmatch(text):
+        number = int(system[1])
+        return f"{os.strerror(number)} (os error {number})" if number in errno.errorcode else None
     code, found, detail = text.partition(": ")
     if code == WRITER:
         return code
     if not found or code not in CODES:
         return None
-    # Only what the commands read back: the facts, or the owner, of a refusal.
-    return text if FACTS.fullmatch(detail) or OWNER.fullmatch(detail) else code
+    return text if code in CITING and FACTS.fullmatch(detail) else code

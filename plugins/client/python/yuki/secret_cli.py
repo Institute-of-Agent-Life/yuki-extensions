@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Mapping
-from pathlib import Path
-from typing import Any
 
-from yuki.config import CommandUnavailable, Settings, from_environment
+from yuki.config import Settings, from_environment
 from yuki.host_cli import HostRefused, operator
+
+# Upstream's own words for its codes.
+REFUSALS = {
+    "invalid_name": "名称用大写英文字母开头，后接大写字母、数字或下划线。",
+    "short_secret": "密钥太短，遮盖时会误删正常输出，至少需要四个字符。",
+    "invalid_value": "密钥必须是单行文本。",
+    "secret_owner_required": "需要当前可用的本人身份。",
+    "secret_file_full": "密钥文件容量不足。",
+    "secret_unavailable": "无法访问私有密钥文件。",
+}
 
 
 def add_secret_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -21,32 +28,14 @@ def add_secret_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPa
 
 
 async def secret_command(settings: Settings, args: argparse.Namespace) -> int:
-    try:
-        from yuki.sandbox.command_secrets import CommandSecrets, SecretError
-    except ModuleNotFoundError as error:
-        if (error.name or "").partition(".")[0] != "yuki":
-            raise
-        raise CommandUnavailable("secret set", "没有安装 yuki 的 env 包") from None
     value = from_environment(args.from_env)
-
-    async def identity(person: str) -> Mapping[str, Any]:
-        try:
-            return await asyncio.to_thread(operator, settings, "person", "get", "--", person)
-        except HostRefused as error:
-            if "no rows returned" in str(error):
-                return {}
-            raise
-
-    # The Host clears forgotten people from this file, so it says which file that is.
-    held = await asyncio.to_thread(operator, settings, "privacy", "command-secrets")
+    # The Host checks the person and writes the file under the lock that forgetting a person takes.
+    stored = ("privacy", "store-secret", "--", args.person_id, args.name, value)
     try:
-        store = CommandSecrets(identity, Path(held["file"]))
-        await store.store(args.person_id, args.name, value)
-    except SecretError as error:
-        raise SystemExit(str(error)) from None
-    # The person may have been forgotten while the value was being written.
-    held = await asyncio.to_thread(operator, settings, "privacy", "command-secrets")
-    if not held["cleared"]:
-        raise RuntimeError("密钥已写入，但 Host 还不能清除已遗忘人物的密钥；它会继续重试")
+        await asyncio.to_thread(operator, settings, *stored)
+    except HostRefused as error:
+        if (message := REFUSALS.get(error.code)) is None:
+            raise
+        raise SystemExit(message) from None
     print("密钥已保存。")
     return 0

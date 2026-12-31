@@ -64,7 +64,8 @@ def core(
 def _failure(stderr: str, code: int) -> RuntimeError:
     for line in reversed(stderr.splitlines()):
         try:
-            error = json.loads(line)["error"]
+            report = json.loads(line)
+            error = report["error"]
         except (ValueError, KeyError, TypeError):
             continue
         if isinstance(error, str):
@@ -75,7 +76,8 @@ def _failure(stderr: str, code: int) -> RuntimeError:
                 except ValueError:
                     pass
                 return HostRefused(core_text(reason) or f"refused: {HIDDEN}")
-            return CoreFailed(core_text(error) or HIDDEN)
+            # A sentence the core marks as public is its own: it repeats nothing it was given.
+            return CoreFailed(error if report.get("public") is True else core_text(error) or HIDDEN)
     return CoreFailed(f"以状态 {code} 退出")
 
 
