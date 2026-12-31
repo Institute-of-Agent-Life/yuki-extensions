@@ -445,6 +445,8 @@ impl Document {
 mod tests {
     use super::*;
 
+    const CASES: &str = include_str!("../../inputs/dotenv-cases.json");
+
     #[test]
     fn values_decode_quotes_and_leave_comments_out() {
         let values = Document::new(
@@ -516,83 +518,37 @@ mod tests {
         );
     }
 
+    /// The same table as in yuki-core, which has its own copy of this parser.
+    fn cases(kind: &str) -> Vec<serde_json::Value> {
+        let table: serde_json::Value = serde_json::from_str(CASES).unwrap();
+        table[kind].as_array().unwrap().clone()
+    }
+
     /// What python-dotenv 1.2.2's `dotenv_values` gives for the same text, name by name.
     #[test]
     fn a_file_reads_as_python_dotenv_reads_it() {
         let process = |name: &str| (name == "OUTSIDE").then(|| "process".to_owned());
-        for (text, expected) in [
-            ("A = 1\n", &[("A", "1")][..]),
-            ("  export   A =  1  \n", &[("A", "1")]),
-            ("exportA=1\n", &[("EXPORTA", "1")]),
-            ("'A'=1\n", &[("A", "1")]),
-            ("A=1 # note\n", &[("A", "1")]),
-            ("A=1#kept\n", &[("A", "1#kept")]),
-            ("A= # value\n", &[("A", "# value")]),
-            ("A='1' # note\n", &[("A", "1")]),
-            ("A='1' rest\nB=2\n", &[("B", "2")]),
-            ("A='it\\'s \\n'\n", &[("A", "it's \\n")]),
-            ("A=\"x\\ty\\q\\u0041\"\n", &[("A", "x\ty\\q\\u0041")]),
-            (
-                "A=\"one\r\ntwo\"\r\nB=2\r\n",
-                &[("A", "one\ntwo"), ("B", "2")],
-            ),
-            ("A=\"open\nB=2\n", &[("B", "2")]),
-            ("A=\"C:\\\"\nB=2\n", &[("A", "C:\\"), ("B", "2")]),
-            ("A=1\nA\n", &[]),
-            ("A=1\na=2\n", &[("A", "2")]),
-            ("=1\nB=2", &[("B", "2")]),
-            ("A B=1\nC=2\n", &[("C", "2")]),
-            ("\n\n# A=1\n\nB=2\n\n", &[("B", "2")]),
-            (
-                "A=1\nB=${A}-${OUTSIDE}-${NO:-d}-${NO}-$A-${A:x}\n",
-                &[("A", "1"), ("B", "1-process-d--$A-${A:x}")],
-            ),
-            (
-                "OUTSIDE=file\nB='${OUTSIDE}'\n",
-                &[("OUTSIDE", "file"), ("B", "file")],
-            ),
-        ] {
-            let values = Document::new(text).values_in(&process);
-            assert_eq!(values.iter().collect::<Vec<_>>(), expected, "{text:?}");
+        for case in cases("reads") {
+            let values = Document::new(case[0].as_str().unwrap()).values_in(&process);
+            let found: Vec<_> = values.iter().collect();
+            assert_eq!(serde_json::json!(found), case[1], "{}", case[0]);
         }
     }
 
     #[test]
     fn an_edit_finds_the_setting_that_reading_finds() {
-        for (text, expected) in [
-            ("A = 1\nB=2\n", "A=9\nB=2\n"),
-            (
-                "\nexport A = '1'  # why\r\nB=2\n",
-                "\nexport A=9  # why\r\nB=2\n",
-            ),
-            ("'A'=1\n", "'A'=9\n"),
-            ("A\nB=2\n", "A=9\nB=2\n"),
-            ("A=1\n\n A = 3 # last\nB=2\n", "A=9\n\nB=2\n"),
-            ("B=${A}\n", "B=${A}\n\nA=9\n"),
-            ("", "A=9\n"),
-        ] {
-            let new = Document::new(text).with("A", "9").unwrap();
-            assert_eq!(new, expected, "{text:?}");
+        for case in cases("edits") {
+            let new = Document::new(case[0].as_str().unwrap()).with("A", "9");
+            let new = new.unwrap();
+            assert_eq!(new, case[1].as_str().unwrap(), "{}", case[0]);
             assert_eq!(Document::new(&new).values().get("A"), "9");
         }
-        let same = "A = \"9\"  # as written\n";
-        assert_eq!(Document::new(same).with("A", "9").unwrap(), same);
     }
 
     #[test]
     fn a_written_value_reads_back_or_is_refused() {
-        for value in [
-            "C:\\",
-            "a\\",
-            "it's $5 \"x\"",
-            " blank ",
-            "two\nlines",
-            "#x",
-            "é #",
-            "\\n",
-            "'",
-            "\"",
-        ] {
+        for value in cases("writes") {
+            let value = value.as_str().unwrap();
             let new = Document::new("Z='z'\n").with("A", value).unwrap();
             let values = Document::new(&new).values();
             assert_eq!((values.get("A"), values.get("Z")), (value, "z"), "{new}");

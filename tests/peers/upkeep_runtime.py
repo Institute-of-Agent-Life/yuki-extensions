@@ -228,6 +228,10 @@ def exercise(host, package, out, work):
         assert merged["scope_type"] == "person" and len(merged["memories"]) == 2
         assert "in this group" not in json.dumps(merged) and all(row["evidence"] for row in merged["memories"])
         assert owner.rows("SELECT count(*) FROM memory_distill_unread") == [(0,)]
+        # Each result belongs to an episode that rests on a message the result quotes.
+        assert owner.rows("SELECT count(*) FROM memory_distill_results") != [(0,)]
+        assert owner.rows("SELECT count(*) FROM memory_distill_results r WHERE NOT EXISTS(SELECT 1 FROM memory_evidence a"
+                          " JOIN memory_evidence b ON b.event=a.event WHERE a.fact=r.fact AND b.fact=r.episode)") == [(0,)]
         now = owner.rows(live)
         assert sorted(kind for kind, _ in now) == ["person", "person_group"], now
         assert owner.rows("SELECT count(*) FROM memory_equivalences") == [(1,)]
