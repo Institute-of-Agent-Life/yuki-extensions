@@ -75,6 +75,8 @@ struct Saved {
     key: bool,
 }
 
+const PLUGIN_SWITCH: &str = "PLUGIN_SYSTEM_ENABLED";
+
 /// The answers so far. Nothing of them is written before the last page.
 #[derive(Clone)]
 struct Draft {
@@ -95,6 +97,8 @@ struct Draft {
     /// What the model file itself switches on or off, whatever the settings say.
     own_search: Option<bool>,
     own_vision: Option<bool>,
+    /// Whether added plugins run where the settings do not say; None where that is not known.
+    runs_plugins: Option<bool>,
 }
 
 fn configured(value: &str) -> &str {
@@ -129,6 +133,7 @@ impl Draft {
             searches: true,
             own_search: None,
             own_vision: None,
+            runs_plugins: Some(false),
         }
     }
 
@@ -421,30 +426,32 @@ fn plugin_states(
     Ok(states)
 }
 
-/// What Enter answers to the plugin switch. A Host that ran added plugins before the switch was off by default keeps
-/// them on without the variable, so there an answer of "no" would switch them off.
-fn plugins_on(place: &Place, ui: &mut Terminal, draft: &Draft, offers: &[plugins::Offer]) -> bool {
-    const SWITCH: &str = "PLUGIN_SYSTEM_ENABLED";
-    if draft.saved.is_none() || offers.is_empty() || !draft.values.get(SWITCH).is_empty() {
-        return draft.on(SWITCH, false);
+/// Whether a deployment that is set up runs added plugins where its settings do not say. A Host that ran some before
+/// the switch was off by default goes on with them. None where the Host cannot be asked.
+fn plugins_kept(place: &Place, draft: &Draft) -> Result<Option<bool>, Stop> {
+    let offers = plugins::offered(place.root)?;
+    if !draft.values.get(PLUGIN_SWITCH).trim().is_empty() || offers.is_empty() {
+        return Ok(Some(false));
     }
-    let Ok(states) = (place.plugins)() else {
-        ui.warning(
-            ".env 没有写 PLUGIN_SYSTEM_ENABLED，也读不到 Bot 的插件状态；已有插件可能正在运行，选“否”会把它们关闭",
-        );
-        return false;
+    let runs = |states: plugins::States| {
+        let on = |offer: &plugins::Offer| states.get(&offer.id).is_some_and(|state| state.enabled);
+        offers.iter().any(on)
     };
-    offers
-        .iter()
-        .any(|offer| states.get(&offer.id).is_some_and(|state| state.enabled))
+    Ok((place.plugins)().ok().map(runs))
 }
 
 fn plugin(place: &Place, ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     ui.info("插件是本地可信代码；必须逐个查看权限并批准。");
     let offers = plugins::offered(place.root)?;
-    let on = plugins_on(place, ui, draft, &offers);
+    if draft.runs_plugins.is_none() {
+        ui.warning(
+            ".env 没有写 PLUGIN_SYSTEM_ENABLED，也读不到 Bot 的插件状态；已有插件可能正在运行，选“否”会把它们关闭",
+        );
+    }
+    let on = draft.on(PLUGIN_SWITCH, draft.runs_plugins.unwrap_or(false));
     let enabled = ui.confirm("启用 Plugin 系统？", on)?;
-    draft.switch("PLUGIN_SYSTEM_ENABLED", enabled);
+    draft.switch(PLUGIN_SWITCH, enabled);
+    draft.runs_plugins = Some(enabled);
     let first = draft.saved.is_none();
     draft.plugins = None;
     let mut choice = plugins::Choice::from(change::now(place.root, plugins::PENDING)?);
@@ -807,7 +814,10 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
         ("Embedding", embedding),
         ("Web", web_on && draft.can_search()),
         ("Vision", vision),
-        ("Plugin", draft.on("PLUGIN_SYSTEM_ENABLED", false)),
+        (
+            "Plugin",
+            draft.on(PLUGIN_SWITCH, draft.runs_plugins.unwrap_or(false)),
+        ),
         ("Automation", automation),
     ] {
         let text = format!("{name}：{}", state(on));
@@ -1125,7 +1135,10 @@ fn sections(ui: &mut Terminal, draft: &Draft) -> Result<Vec<Page>, Stop> {
         (
             Page::Plugin,
             "plugin",
-            switch("Plugin", "PLUGIN_SYSTEM_ENABLED", false),
+            match draft.runs_plugins {
+                None => "Plugin（未设置，读不到 Bot 的状态）".to_owned(),
+                Some(on) => switch("Plugin", PLUGIN_SWITCH, on),
+            },
         ),
         (
             Page::Automation,
@@ -1242,8 +1255,9 @@ fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
         draft.own_vision = found.vision;
         draft
     } else {
-        let (draft, whole) = standing(root, &document)?;
+        let (mut draft, whole) = standing(root, &document)?;
         complete = whole;
+        draft.runs_plugins = plugins_kept(place, &draft)?;
         draft
     };
     draft.set("YUKI_VERSION", RELEASE);
@@ -2033,8 +2047,11 @@ mod tests {
         let unset = env.replace("PLUGIN_SYSTEM_ENABLED=false\n", "");
         assert_ne!(unset, env);
         fs::write(root.join(".env"), unset).unwrap();
+        let left = told(root, &[""]);
+        assert!(left.output.contains("Plugin（开启）"), "{}", left.output);
         let done = told(root, &["5", "", "", "y"]);
         assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("Plugin：开启"), "{}", done.output);
         let env = Document::load(root).unwrap().values();
         assert_eq!(env.get("PLUGIN_SYSTEM_ENABLED"), "true");
         let pending: Value =
