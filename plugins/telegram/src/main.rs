@@ -29,22 +29,30 @@ fn emit(out: &mut impl Write, msg: &Value) -> Result<(), Error> {
     Ok(out.flush()?)
 }
 
-type HostInput = Receiver<io::Result<Vec<u8>>>;
+/// Frames of the Host's, each with when it came: the time a question may take runs from there, whatever the loop is
+/// doing then.
+type HostInput = Receiver<(Instant, io::Result<Vec<u8>>)>;
+
+/// More than the questions the Host has open at once, so that none waits unseen in the pipe.
+const FRAMES: usize = 256;
 
 fn host_input() -> HostInput {
-    let (tx, rx) = mpsc::sync_channel(8);
+    frames(io::BufReader::new(io::stdin()))
+}
+
+fn frames(mut input: impl io::BufRead + Send + 'static) -> HostInput {
+    let (tx, rx) = mpsc::sync_channel(FRAMES);
     thread::spawn(move || {
-        let mut input = io::stdin().lock();
         loop {
             match read_frame(&mut input) {
                 Ok(Some(frame)) => {
-                    if tx.send(Ok(frame)).is_err() {
+                    if tx.send((Instant::now(), Ok(frame))).is_err() {
                         break;
                     }
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    let _ = tx.send(Err(error));
+                    let _ = tx.send((Instant::now(), Err(error)));
                     break;
                 }
             }
@@ -54,7 +62,7 @@ fn host_input() -> HostInput {
 }
 
 fn frame(input: &HostInput) -> Result<Vec<u8>, Error> {
-    Ok(input.recv()??)
+    Ok(input.recv()?.1?)
 }
 
 fn initialize(
@@ -159,6 +167,11 @@ const LEAST: Duration = Duration::from_secs(5);
 fn left(since: Instant) -> Option<u32> {
     let left = PATIENCE.saturating_sub(since.elapsed());
     (left >= LEAST).then(|| u32::try_from(left.as_secs()).unwrap_or_default())
+}
+
+/// Whether that time is over, also for what is with Telegram already.
+fn spent(since: Instant) -> bool {
+    since.elapsed() >= PATIENCE
 }
 
 /// Whether what depends on the messages `own` goes when `forgotten` do. Where either is not said, it does.
@@ -309,6 +322,7 @@ impl Gateway<'_> {
     fn callback(
         &mut self,
         incoming: Incoming,
+        since: Instant,
         calls: &mut Calls,
         out: &mut impl Write,
     ) -> Result<(), Error> {
@@ -393,11 +407,11 @@ impl Gateway<'_> {
                     // Not part of what is sent, and so not of the fingerprint its receipt is found by.
                     let arguments = params["arguments"].as_object_mut();
                     let sources = arguments.and_then(|a| a.remove("sources")).unwrap_or_default();
-                    let asked = Waiting { id, method, params, since: Instant::now(), sources };
+                    let asked = Waiting { id, method, params, since, sources };
                     return self.deliver(asked, calls, out);
                 }
                 if self.enabled && method == "gateway.media" {
-                    return match self.media.page(&id, self.namespace, self.bot, &params) {
+                    return match self.media.page(&id, self.namespace, self.bot, &params, since) {
                         Ok(Some(page)) => answer(out, &id, &page),
                         Ok(None) => Ok(()),
                         Err(why) => no_media(out, &id, &why),
@@ -419,8 +433,12 @@ impl Gateway<'_> {
         let mut index = 0;
         while index < self.deliveries.len() {
             let Delivery { stage, since, .. } = &mut self.deliveries[index];
+            let mut lost = false;
             let ended = match stage {
-                Stage::Sending(request) => request.ready(),
+                Stage::Sending(request) => request.ready() || {
+                    lost = spent(*since);
+                    lost
+                },
                 // Pages that do not come in time leave nothing of the send with Telegram.
                 Stage::Reading(_) => left(*since).is_none(),
             };
@@ -430,6 +448,13 @@ impl Gateway<'_> {
             }
             let Delivery { claim, stage, .. } = self.deliveries.remove(index);
             let (id, result) = match stage {
+                Stage::Sending(request) if lost => {
+                    // It may have arrived, and its claim already says unknown.
+                    let id = request.id.clone();
+                    drop(request);
+                    answer(out, &id, &json!({"state":"unknown"}))?;
+                    continue;
+                }
                 Stage::Sending(request) => (request.id.clone(), request.finish()),
                 Stage::Reading(read) => (read.dispatch, json!({"state":"failed"})),
             };
@@ -458,8 +483,8 @@ impl Gateway<'_> {
         match input.recv_timeout(Duration::from_millis(25)) {
             Err(RecvTimeoutError::Disconnected) => Ok(false),
             Err(RecvTimeoutError::Timeout) => Ok(true),
-            Ok(raw) => {
-                self.callback(calls.receive(&raw?)?, calls, out)?;
+            Ok((since, raw)) => {
+                self.callback(calls.receive(&raw?)?, since, calls, out)?;
                 Ok(true)
             }
         }
@@ -472,7 +497,7 @@ fn main() -> Result<(), Error> {
     if env::var("YUKI_PLUGIN_START_MODE").as_deref() == Ok("erasure_only") {
         // All retained media bytes and upload pipes belong to the previous process.
         // A cleanup-only instance acknowledges before opening any Bot connection.
-        while let Ok(raw) = input.recv() {
+        while let Ok((_, raw)) = input.recv() {
             if let Incoming::Call { id, method, params } = calls.receive(&raw?)? {
                 if method != "forget.request" {
                     return Err("unsupported cleanup callback".into());
@@ -603,8 +628,8 @@ fn main() -> Result<(), Error> {
             emit(&mut out, &request)?;
             loop {
                 gateway.poll_delivery(&mut calls, &mut out)?;
-                let raw = match input.recv_timeout(Duration::from_millis(50)) {
-                    Ok(raw) => raw?,
+                let (since, raw) = match input.recv_timeout(Duration::from_millis(50)) {
+                    Ok((since, raw)) => (since, raw?),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 };
@@ -625,7 +650,7 @@ fn main() -> Result<(), Error> {
                     Incoming::Result { id: returned, .. } if returned == request_id => {
                         return Err("gateway admission failed".into());
                     }
-                    other => gateway.callback(other, &mut calls, &mut out)?,
+                    other => gateway.callback(other, since, &mut calls, &mut out)?,
                 }
             }
             commit_cursor(&dir, &cursor, next)?;
@@ -646,6 +671,16 @@ mod tests {
         // Too late to begin: nothing of it reaches Telegram.
         assert_eq!(left(ago(46)), None);
         assert_eq!(left(ago(80)), None);
+        // What Telegram has by then is given up too.
+        assert!(!spent(ago(48)) && spent(ago(50)));
+    }
+
+    #[test]
+    fn a_question_is_as_old_as_its_arrival_not_as_the_look_at_it() {
+        let input = frames(io::Cursor::new(b"{}\n".to_vec()));
+        thread::sleep(Duration::from_millis(80));
+        let (since, raw) = input.recv().unwrap();
+        assert!(raw.is_ok() && since.elapsed() >= Duration::from_millis(50));
     }
 
     #[test]
