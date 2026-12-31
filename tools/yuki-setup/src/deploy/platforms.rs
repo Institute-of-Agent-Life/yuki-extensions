@@ -3,7 +3,7 @@
 //! pair the Host reads: `data/platforms.toml` and `data/platforms.secrets.json`. A pair that
 //! upstream 4.2 already saved in `webui-config/` is copied there instead.
 use super::{
-    add,
+    add, change,
     environment::{Document, Values},
     owner, replace,
 };
@@ -28,18 +28,33 @@ struct Bundle {
     secrets: Option<Vec<u8>>,
 }
 
+/// The Host reads neither file of the pair when it has another name.
+fn single(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::nlink(meta) == 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
 fn read(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() <= LIMIT => Ok(Some(fs::read(path)?)),
-        Ok(_) => Err("平台文档不是普通文件或过大".into()),
+        Ok(meta) if meta.is_file() && meta.len() <= LIMIT && single(&meta) => {
+            Ok(Some(fs::read(path)?))
+        }
+        Ok(_) => Err("平台文档不是普通文件、还有别的硬链接或过大".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
 /// The Host opens the credentials only as one private file, and would not start otherwise.
-fn check_private(path: &Path) -> Result<(), Error> {
-    let meta = match fs::symlink_metadata(path) {
+fn check_private(root: &Path, folder: &str) -> Result<(), Error> {
+    let meta = match fs::symlink_metadata(root.join(folder).join(SECRETS)) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -47,14 +62,14 @@ fn check_private(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     let private = {
         use std::os::unix::fs::MetadataExt;
-        meta.nlink() == 1 && meta.mode() & 0o077 == 0
+        meta.mode() & 0o077 == 0
     };
     #[cfg(not(unix))]
     let private = true;
-    if meta.is_file() && private {
+    if meta.is_file() && single(&meta) && private {
         Ok(())
     } else {
-        Err("data/platforms.secrets.json 必须是只有所有者能读写（0600）且没有其他链接的普通文件；未做任何修改".into())
+        Err(format!("{folder}/{SECRETS} 必须是只有所有者能读写（0600）且没有其他链接的普通文件；未做任何修改").into())
     }
 }
 
@@ -169,14 +184,16 @@ fn move_document(root: &Path, process: &dyn Fn(&str) -> Option<String>) -> Resul
     let present = |path: &Path| fs::symlink_metadata(path).is_ok();
     let kept = || Ok(json!({"migrated":[],"preserved":true}));
     let host = root.join("data");
-    check_private(&host.join(SECRETS))?;
+    check_private(root, "data")?;
     if present(&host.join(DOCUMENT)) {
         return kept();
     }
     let saved = root.join("webui-config");
     let copied = present(&saved.join(DOCUMENT)) || present(&saved.join(SECRETS));
     let source = if copied {
-        Bundle::saved(&saved).map(|bundle| (bundle, Vec::new()))
+        check_private(root, "webui-config")
+            .and_then(|()| Bundle::saved(&saved))
+            .map(|bundle| (bundle, Vec::new()))
     } else {
         let file = if root.join(".env").is_file() {
             Document::load(root)?.settings()
@@ -226,8 +243,22 @@ fn move_document(root: &Path, process: &dyn Fn(&str) -> Option<String>) -> Resul
     Ok(result)
 }
 
+/// Where the Host has its pair: beside the document PLATFORMS_FILE names, as the Compose file names one in
+/// webui-config, once that document is there; before that in its data directory.
+fn folder(root: &Path) -> Result<String, Error> {
+    let mut named = super::setting(root, "PLATFORMS_FILE", "")?;
+    if named.is_empty() && root.join("docker-compose.yml").is_file() {
+        named = format!("webui-config/{DOCUMENT}");
+    }
+    let below = Path::new(named.strip_prefix("/app/").unwrap_or(&named));
+    let place = below.parent().and_then(Path::to_str).unwrap_or_default();
+    let used = !place.is_empty() && root.join(below).is_file();
+    Ok(if used { place } else { "data" }.to_owned())
+}
+
 /// The platform pair as setup finds it, and as the answers make it.
 pub(super) struct Pair {
+    folder: String,
     found: Bundle,
     sections: BTreeMap<String, toml::Table>,
     keys: BTreeMap<String, String>,
@@ -246,12 +277,14 @@ pub(super) struct Change {
 impl Pair {
     /// The Host's own pair, or else the one upstream 4.2 saved.
     pub(super) fn load(root: &Path) -> Result<Self, Error> {
-        let host = root.join("data");
-        check_private(&host.join(SECRETS))?;
+        let folder = folder(root)?;
+        let host = root.join(&folder);
+        check_private(root, &folder)?;
         let refused = "平台文档无法读取";
         let saved = |directory: &Path| Bundle::saved(directory).map_err(|_| refused);
         let found = saved(&host)?;
         let source = if found.document.is_none() && found.secrets.is_none() {
+            check_private(root, "webui-config")?;
             saved(&root.join("webui-config"))?
         } else {
             saved(&host)?
@@ -272,10 +305,15 @@ impl Pair {
         };
         Ok(Self {
             changed: found.document.is_none() && source.document.is_some(),
+            folder,
             found,
             sections,
             keys,
         })
+    }
+
+    pub(super) fn folder(&self) -> &str {
+        &self.folder
     }
 
     pub(super) fn enabled(&self, platform: &str) -> bool {
@@ -322,26 +360,29 @@ impl Pair {
         names.filter(|name| self.enabled(name)).collect()
     }
 
-    /// Secrets first, as `move_document` writes them: a platform is never on without its credential.
-    pub(super) fn save(&self, root: &Path) -> Result<(), Error> {
+    /// Both files as they are to be written, if the answers change them. Secrets first, as `move_document`
+    /// writes them: a platform is never on without its credential.
+    pub(super) fn files(&self, root: &Path) -> Result<Vec<change::File>, Error> {
         if !self.changed {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let host = root.join("data");
-        let account = owner(if host.is_dir() { &host } else { root })?;
         let secrets = serde_json::to_vec(&json!({"version":1,"keys":self.keys}))?;
         let document = toml::to_string(&self.sections)?.into_bytes();
-        for (name, content, found) in [
+        let files = [
             (SECRETS, secrets, &self.found.secrets),
             (DOCUMENT, document, &self.found.document),
-        ] {
-            let path = host.join(name);
-            let unchanged = || read(&path).is_ok_and(|now| now == *found);
-            if !replace(&path, &content, 0o600, account, &unchanged)? {
-                return Err(format!("data/{name} 刚被另一个程序写入，已保留；请重跑").into());
+        ];
+        let files = files.into_iter().map(|(file, after, before)| {
+            let name = format!("{}/{file}", self.folder);
+            change::File {
+                mode: change::mode(&root.join(&name), 0o600),
+                name,
+                before: before.clone(),
+                after,
+                backed: false,
             }
-        }
-        Ok(())
+        });
+        Ok(files.collect())
     }
 }
 
@@ -433,6 +474,50 @@ mod tests {
     }
 
     #[test]
+    fn answers_go_to_the_pair_the_host_has() {
+        let work = deployment("");
+        let root = work.path();
+        assert_eq!(Pair::load(root).unwrap().folder(), "data");
+        let saved = "[telegram]\nenabled = false\n";
+        fs::write(root.join("webui-config/platforms.toml"), saved).unwrap();
+        // Without Compose nothing names it: it is only copied from.
+        let pair = Pair::load(root).unwrap();
+        assert_eq!(
+            (pair.folder(), pair.files(root).unwrap().len()),
+            ("data", 2)
+        );
+        for (file, text) in [
+            ("docker-compose.yml", "services: {}\n"),
+            (".env", "PLATFORMS_FILE=/app/webui-config/platforms.toml\n"),
+        ] {
+            let before = fs::read(root.join(".env")).unwrap();
+            fs::write(root.join(file), text).unwrap();
+            fs::write(root.join("data/platforms.toml"), "").unwrap();
+            let mut pair = Pair::load(root).unwrap();
+            assert_eq!(pair.folder(), "webui-config");
+            assert!(pair.files(root).unwrap().is_empty());
+            let on = Change {
+                enabled: true,
+                settings: Vec::new(),
+                secret: Some(("TELEGRAM_BOT_TOKEN", "token".into())),
+            };
+            pair.change("telegram", &on).unwrap();
+            let files = pair.files(root).unwrap();
+            let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+            assert_eq!(
+                names,
+                [
+                    "webui-config/platforms.secrets.json",
+                    "webui-config/platforms.toml"
+                ]
+            );
+            assert_eq!(files[1].before.as_deref(), Some(saved.as_bytes()));
+            fs::remove_file(root.join(file)).unwrap();
+            fs::write(root.join(".env"), before).unwrap();
+        }
+    }
+
+    #[test]
     fn a_value_compose_inlined_is_used_when_the_file_has_none() {
         let work = deployment("OTHER=1\n");
         let inlined = |name: &str| (name == "TELEGRAM_BOT_TOKEN").then(|| " 123:token ".to_owned());
@@ -448,6 +533,32 @@ mod tests {
         fs::write(saved.join(DOCUMENT), "[telegram]\nenabled = false\n").unwrap();
         let secrets = r#"{"version": 1, "keys": {"TELEGRAM_BOT_TOKEN": "saved"}}"#;
         fs::write(saved.join(SECRETS), secrets).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| {
+                let mode = fs::Permissions::from_mode(mode);
+                fs::set_permissions(saved.join(SECRETS), mode).unwrap();
+            };
+            // As the original, which reads no credentials that others can read or that have another name.
+            let refused = || {
+                for error in [
+                    migrate(work.path(), &none).map(|_| ()),
+                    Pair::load(work.path()).map(|_| ()),
+                ] {
+                    let error = error.unwrap_err().to_string();
+                    assert!(error.contains("webui-config/platforms.secrets.json"));
+                }
+                assert_eq!(fs::read_dir(work.path().join("data")).unwrap().count(), 0);
+            };
+            set(0o644);
+            refused();
+            set(0o600);
+            let other = work.path().join("other");
+            fs::hard_link(saved.join(SECRETS), &other).unwrap();
+            refused();
+            fs::remove_file(other).unwrap();
+        }
         let result = migrate(work.path(), &none).unwrap();
         assert_eq!(result["copied_from"], "webui-config");
         let host = work.path().join("data");

@@ -335,6 +335,10 @@ impl Document {
         }
     }
 
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Whether the file still holds what was read, so that replacing it loses nobody's change.
     pub(super) fn current(&self, path: &Path) -> bool {
         fs::read_to_string(path).is_ok_and(|text| text == self.text)

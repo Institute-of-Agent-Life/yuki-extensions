@@ -59,8 +59,8 @@ fn read_line(input: &mut dyn Read) -> io::Result<Option<String>> {
         .map_err(|_| io::Error::other("输入不是 UTF-8 文本"))
 }
 
-/// The terminal of this process, or whatever standard input is. A secret is asked on the terminal itself, as
-/// upstream's getpass does, and is not shown while it is typed.
+/// Standard input, for every answer: a secret taken from anywhere else would leave its own line behind as the
+/// answer to the next question. A terminal does not show a secret while it is typed.
 pub(super) struct Console;
 
 #[cfg(unix)]
@@ -71,11 +71,22 @@ mod mode {
     };
     use std::{io, os::fd::BorrowedFd};
 
+    /// Around a secret whatever else was typed or pasted goes, as with upstream's getpass: it may be the rest of
+    /// it.
+    fn when(secret: bool) -> OptionalActions {
+        if secret {
+            OptionalActions::Flush
+        } else {
+            OptionalActions::Drain
+        }
+    }
+
     /// How a terminal takes one answer. Ctrl-C ends the line instead of this program, so that the mode it had
     /// before always comes back.
     pub(super) struct Mode<'a> {
         terminal: BorrowedFd<'a>,
-        before: Termios,
+        before: Option<Termios>,
+        secret: bool,
     }
 
     impl<'a> Mode<'a> {
@@ -84,20 +95,33 @@ mod mode {
             let mut asked = before.clone();
             asked.local_modes.remove(LocalModes::ISIG);
             asked.special_codes[SpecialCodeIndex::VEOL] = INTERRUPT;
-            let when = if secret {
+            if secret {
                 asked.local_modes.remove(LocalModes::ECHO);
-                OptionalActions::Flush
-            } else {
-                OptionalActions::Drain
-            };
-            tcsetattr(terminal, when, &asked)?;
-            Ok(Self { terminal, before })
+            }
+            tcsetattr(terminal, when(secret), &asked)?;
+            Ok(Self {
+                terminal,
+                before: Some(before),
+                secret,
+            })
+        }
+
+        pub(super) fn end(mut self) -> io::Result<()> {
+            self.restore()
+        }
+
+        fn restore(&mut self) -> io::Result<()> {
+            if let Some(before) = &self.before {
+                tcsetattr(self.terminal, when(self.secret), before)?;
+            }
+            self.before = None;
+            Ok(())
         }
     }
 
     impl Drop for Mode<'_> {
         fn drop(&mut self) {
-            let _ = tcsetattr(self.terminal, OptionalActions::Drain, &self.before);
+            let _ = self.restore();
         }
     }
 }
@@ -112,25 +136,16 @@ fn show(prompt: &str) -> io::Result<()> {
 impl Keyboard for Console {
     fn line(&mut self, prompt: &str, secret: bool) -> io::Result<Option<String>> {
         use std::os::fd::AsFd;
-        if secret
-            && let Ok(terminal) = std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-        {
-            let _hidden = mode::Mode::new(terminal.as_fd(), true)?;
-            (&terminal).write_all(prompt.as_bytes())?;
-            let answer = read_line(&mut &terminal);
-            (&terminal).write_all(b"\n")?;
-            return answer;
-        }
         let input = io::stdin();
         let typed = input.is_terminal();
-        let _mode = typed
+        let mode = typed
             .then(|| mode::Mode::new(input.as_fd(), secret))
             .transpose()?;
         show(prompt)?;
         let answer = read_line(&mut input.lock());
+        if let Some(mode) = mode {
+            mode.end()?;
+        }
         if secret && typed {
             show("\n")?;
         }
@@ -313,6 +328,47 @@ impl<'a> Terminal<'a> {
             self.error("选择无效");
         }
     }
+
+    /// Any of the choices, each a value and its description, or none. The answers are their places, in the order
+    /// they were given in.
+    pub(super) fn choose_many(
+        &mut self,
+        label: &str,
+        choices: &[(&str, &str)],
+    ) -> Result<Vec<usize>, Stop> {
+        self.line(label);
+        for (index, (_, description)) in choices.iter().enumerate() {
+            self.line(&format!("  {}. {description}", index + 1));
+        }
+        self.line("  a. 全部区块");
+        loop {
+            let answer = self.read("请选择编号（逗号分隔，留空不修改）: ", false)?;
+            if answer.is_empty() {
+                return Ok(Vec::new());
+            }
+            if ["a", "all", "全部"].contains(&answer.to_lowercase().as_str()) {
+                return Ok((0..choices.len()).collect());
+            }
+            let named = |wanted: &str| {
+                choices.iter().enumerate().position(|(index, (value, _))| {
+                    *value == wanted || (index + 1).to_string() == wanted
+                })
+            };
+            let typed = answer.split(',').map(str::trim);
+            let found: Option<Vec<usize>> =
+                typed.filter(|item| !item.is_empty()).map(named).collect();
+            if let Some(mut found) = found.filter(|found| !found.is_empty()) {
+                let mut seen = Vec::new();
+                found.retain(|place| {
+                    let new = !seen.contains(place);
+                    seen.push(*place);
+                    new
+                });
+                return Ok(found);
+            }
+            self.error("选择无效，请输入页面中显示的编号");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +440,26 @@ pub(super) mod tests {
                 asked(&["tavily", typed], |ui| ui.choose("方式", &choices, "on"));
             assert_eq!(answer, Ok(wanted), "{typed}");
             assert_eq!(output, "方式\n  1. [ ] 关闭\n  2. [*] 开启\n× 选择无效\n");
+        }
+    }
+
+    #[test]
+    fn several_choices_are_taken_once_each_and_an_empty_answer_takes_none() {
+        let choices = [("web", "Web"), ("vision", "Vision"), ("plugin", "Plugin")];
+        for (typed, wanted) in [
+            ("", vec![]),
+            ("ALL", vec![0, 1, 2]),
+            ("3, web,1,", vec![2, 0]),
+        ] {
+            let (answer, prompts, output) = asked(&["1,9", ",", typed], |ui| {
+                ui.choose_many("区块：", &choices)
+            });
+            assert_eq!(answer, Ok(wanted), "{typed}");
+            assert_eq!(prompts[0], "请选择编号（逗号分隔，留空不修改）: ");
+            assert!(
+                output.starts_with("区块：\n  1. Web\n  2. Vision\n  3. Plugin\n  a. 全部区块\n")
+            );
+            assert_eq!(output.matches("× 选择无效").count(), 2);
         }
     }
 

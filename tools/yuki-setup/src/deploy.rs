@@ -3,6 +3,7 @@
 //! yuki.toml and platforms.toml live there, beside the .env that Compose reads. The persona is the
 //! one file SOUL_FILE names.
 //! No message carries a value from .env, stdin or a secret file.
+mod change;
 mod desktop;
 mod environment;
 mod health;
@@ -201,13 +202,24 @@ fn provider_presets(json: bool) -> Result<String, Error> {
 
 /// The running Bot's own Admin interface, with one operator credential. Neither the credential nor a reply's
 /// content enters an error message.
+/// Whose credential a request carries. The operator's own token governs everything here and goes no further
+/// than this machine; one that was given for the address goes there.
+#[derive(Clone, Copy, PartialEq)]
+enum Credential {
+    Own,
+    Given,
+}
+
 fn administrate<T>(
     root: &Path,
-    credential: &str,
+    (credential, whose): (&str, Credential),
     work: impl FnOnce(pairing::Admin) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let base = setting(root, "ADMIN_API_URL", "http://127.0.0.1:8080")?;
     let base = base.trim_end_matches('/');
+    if whose == Credential::Own && !http::here(base) {
+        return Err("ADMIN_API_URL 不是本机地址，YUKI_CONTROL_OPERATOR_TOKEN 不会发往其他机器；请在运行 Bot 的机器上执行".into());
+    }
     work(&|method, path, body| {
         let request = http::Request {
             method,
@@ -227,28 +239,47 @@ fn desktop_pair(root: &Path) -> Result<Value, Error> {
         return Err("缺少 YUKI_CONTROL_OPERATOR_TOKEN".into());
     }
     let input = stdin()?;
-    administrate(root, &credential, |admin| pairing::pair(&input, admin))
+    let own = (credential.as_str(), Credential::Own);
+    administrate(root, own, |admin| pairing::pair(&input, admin))
 }
 
-/// Carry out the plugin choice of the guided setup, with the credential the caller of the management command
-/// uses, or else the one setup created.
-fn apply_pending(root: &Path) -> Result<String, Error> {
-    let none = "○ 没有待应用的插件配置";
-    if !taken(&root.join(plugins::PENDING))? {
-        return Ok(none.into());
-    }
-    let _held = lock(root)?;
-    let own = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
-    let credential = setting(root, "YUKI_CONTROL_CREDENTIAL", &own)?;
+/// The credential the caller of a management command names for it.
+fn given_credential() -> Option<String> {
+    process("YUKI_CONTROL_CREDENTIAL").filter(|value| !value.trim().is_empty())
+}
+
+/// The plugins the running Bot knows, asked with the credential given for it, else with the operator's own.
+fn known_plugins(root: &Path) -> Result<plugins::States, Error> {
+    let (credential, whose) = match given_credential() {
+        Some(given) => (given, Credential::Given),
+        None => {
+            let own = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
+            (own, Credential::Own)
+        }
+    };
     if credential.is_empty() {
         return Err("缺少 YUKI_CONTROL_CREDENTIAL".into());
     }
-    let changed = administrate(root, &credential, |admin| plugins::apply(root, admin))?;
+    administrate(root, (credential.trim(), whose), plugins::known)
+}
+
+/// Carry out the plugin choice of the guided setup.
+fn apply_pending(root: &Path) -> Result<String, Error> {
+    let none = "○ 没有待应用的插件配置";
+    if !change::left(root)? && !taken(&root.join(plugins::PENDING))? {
+        return Ok(none.into());
+    }
+    let _held = held(root)?;
+    if !taken(&root.join(plugins::PENDING))? {
+        return Ok(none.into());
+    }
+    // As upstream's client: named for this run, never taken from the deployment.
+    let credential = given_credential().ok_or("缺少 YUKI_CONTROL_CREDENTIAL")?;
+    let given = (credential.trim(), Credential::Given);
+    let changed = administrate(root, given, |admin| plugins::apply(root, admin))?;
     let Some(changed) = changed.filter(|changed| *changed > 0) else {
         return Ok(none.into());
     };
-    let mark = b"plugin-selection-changed\n";
-    replace(&root.join(plugins::RESTART), mark, 0o644, None, &|| true)?;
     Ok(format!("✓ 已应用 {changed} 个插件的批准与启用状态"))
 }
 
@@ -262,11 +293,30 @@ fn guided(options: &Options) -> i32 {
                 .unwrap_or_default()
         },
         verify: &|stage, settings, connection| core.examine(stage, settings, connection),
+        plugins: &|| known_plugins(&options.root),
     };
     let (mut keyboard, mut output) = (terminal::Console, io::stdout());
     let color = terminal::colored(options.no_color);
     let mut ui = terminal::Terminal::new(color, &mut keyboard, &mut output);
     wizard::run(&place, &mut ui)
+}
+
+/// `verify`: upstream's list, once the Bot reports itself well and of this release.
+fn verify(options: &Options) -> Result<i32, Error> {
+    let report = health::verify(&options.health_url, options.timeout)?;
+    let root = &options.root;
+    let (mut auxiliary, mut values) = (false, environment::Values::default());
+    // Upstream refuses a directory without .env here. What the Bot says of itself needs none.
+    if root.join(".env").is_file() {
+        values = environment::Document::load(root)?.settings();
+        desktop::known_models(root, &values)?;
+        auxiliary = desktop::standing(root, &values)?.auxiliary;
+    }
+    let (mut keyboard, mut output) = (terminal::Console, io::stdout());
+    let color = terminal::colored(options.no_color);
+    let mut ui = terminal::Terminal::new(color, &mut keyboard, &mut output);
+    health::show(&mut ui, &report, auxiliary, &values);
+    Ok(0)
 }
 
 fn act(options: &Options) -> Result<i32, Error> {
@@ -278,6 +328,9 @@ fn act(options: &Options) -> Result<i32, Error> {
         "configure" => Ok(guided(options)),
         "validate" => {
             let _held = lock(&options.root)?;
+            if change::left(&options.root)? {
+                return Err("上一次 yuki setup 的修改没有写完；先重跑 yuki setup".into());
+            }
             let core = host::Core::installed();
             let verify = |stage: &Path, settings: &environment::Values, connection: &Value| {
                 core.examine(stage, settings, connection)
@@ -292,7 +345,7 @@ fn act(options: &Options) -> Result<i32, Error> {
         }
         "desktop-configure" => {
             let input = stdin()?;
-            let _held = lock(&options.root)?;
+            let _held = held(&options.root)?;
             // One text request to the model just chosen, as upstream's setup sends it.
             let check = |connection: &Value| {
                 host::Core::installed()
@@ -312,11 +365,7 @@ fn act(options: &Options) -> Result<i32, Error> {
             println!("{}", provider_presets(options.json)?);
             Ok(0)
         }
-        "verify" => {
-            health::verify(&options.health_url, options.timeout)?;
-            println!("Yuki {RELEASE} 健康检查通过");
-            Ok(0)
-        }
+        "verify" => verify(options),
         "snowluma" => Err("setup snowluma belongs to yuki-core; nothing was changed".into()),
         action => Err(format!(
             "yuki setup {action} is not available in the Rust image; nothing was changed"
@@ -466,6 +515,15 @@ fn lock(root: &Path) -> Result<fs::File, Error> {
     Ok(directory)
 }
 
+/// The lock, and with it the rest of a change that a stopped setup had confirmed.
+fn held(root: &Path) -> Result<fs::File, Error> {
+    let held = lock(root)?;
+    for name in change::finish(root)?.into_iter().flatten() {
+        eprintln!("上一次 yuki setup 被中断后 {name} 又被改动过，已保留现在的内容");
+    }
+    Ok(held)
+}
+
 /// A directory that cannot be locked, as on some shared folders, is not set up: two runs could
 /// each write half of an installation.
 #[cfg(unix)]
@@ -584,7 +642,7 @@ fn take_over(root: &Path, core: &host::Core) -> Result<Option<Value>, Error> {
 }
 
 fn migrate(root: &Path, core: &host::Core) -> Result<Value, Error> {
-    let _held = lock(root)?;
+    let _held = held(root)?;
     let upgrade = take_over(root, core)?;
     let mut result = platforms::migrate(root, &process)?;
     if let Some(upgrade) = upgrade {
@@ -662,6 +720,29 @@ mod tests {
         drop(held);
         drop(lock(work.path()).unwrap());
         assert_eq!(fs::read_dir(work.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_operators_own_token_stays_on_this_machine() {
+        let work = tempfile::tempdir().unwrap();
+        for elsewhere in [
+            "https://yuki.example",
+            "http://192.0.2.7:8080",
+            "https://127.0.0.1:8443",
+        ] {
+            let env = format!("ADMIN_API_URL={elsewhere}\nYUKI_CONTROL_OPERATOR_TOKEN=own-token\n");
+            fs::write(work.path().join(".env"), env).unwrap();
+            let own = ("own-token", Credential::Own);
+            let sent = administrate(work.path(), own, |_| Ok(()));
+            assert!(sent.is_err(), "{elsewhere}");
+        }
+        for (address, here) in [
+            ("http://127.0.0.1:8080", true),
+            ("http://[::1]:1/x", true),
+            ("http://localhost.example", false),
+        ] {
+            assert_eq!(http::here(address), here, "{address}");
+        }
     }
 
     #[cfg(unix)]

@@ -1,21 +1,22 @@
-//! `yuki setup`: upstream's guided first installation, page by page in its words and with its defaults. What it
-//! writes is put together, checked and written by `desktop`, as for the answers install.sh sends.
+//! `yuki setup`: upstream's guided setup, page by page in its words and with its defaults. A first installation
+//! goes through every page. A deployment that has its .env chooses which of its settings to change, and the
+//! others stay as they are written. What is written is put together and checked by `desktop`; `change` writes it
+//! to a deployment that is set up.
 //!
-//! It differs from the original in three places. Tavily is retired, so the web page does not offer it. The one
-//! text request to the main model is a question of its own, after the files are written: nothing is called by
-//! itself. And a deployment that has its .env is not changed yet.
+//! It differs from the original in two places. Tavily is retired, so the web page does not offer it. And the one
+//! text request to the main model is a question of its own: nothing is called by itself.
 use super::{
-    PRESETS, RELEASE,
+    PRESETS, RELEASE, change,
     desktop::{self, Answers, Verify},
     environment::{Document, Values},
-    lock, platforms, plugins, replace, taken,
+    lock, platforms, plugins, taken,
     terminal::{Stop, Terminal},
+    unfinished,
 };
 use crate::Error;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -45,7 +46,7 @@ const PERSISTENT: [&str; 12] = [
 ];
 const ZONES: &str = "/usr/share/zoneinfo";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Page {
     Basic,
     Auxiliary,
@@ -63,6 +64,15 @@ pub(super) struct Place<'a> {
     pub(super) root: &'a Path,
     pub(super) check: &'a dyn Fn(&Value) -> Value,
     pub(super) verify: &'a Verify<'a>,
+    /// The plugins as the running Host has them.
+    pub(super) plugins: &'a dyn Fn() -> Result<plugins::States, Error>,
+}
+
+/// The main model of a deployment that is set up.
+#[derive(Clone)]
+struct Saved {
+    model: String,
+    key: bool,
 }
 
 /// The answers so far. Nothing of them is written before the last page.
@@ -72,8 +82,19 @@ struct Draft {
     decided: BTreeSet<&'static str>,
     protocol: String,
     auxiliary: bool,
-    plugins: Option<Vec<String>>,
+    plugins: Option<plugins::Choice>,
     platforms: BTreeMap<&'static str, platforms::Change>,
+    /// None for a first installation.
+    saved: Option<Saved>,
+    /// Whether an existing model file is to search with its own model.
+    search: bool,
+    /// Whether the model file that a first installation found has an auxiliary model.
+    kept: Option<bool>,
+    /// Whether the main model of a deployment that is set up can search.
+    searches: bool,
+    /// What the model file itself switches on or off, whatever the settings say.
+    own_search: Option<bool>,
+    own_vision: Option<bool>,
 }
 
 fn configured(value: &str) -> &str {
@@ -102,6 +123,12 @@ impl Draft {
             auxiliary: false,
             plugins: None,
             platforms: BTreeMap::new(),
+            saved: None,
+            search: false,
+            kept: None,
+            searches: true,
+            own_search: None,
+            own_vision: None,
         }
     }
 
@@ -118,6 +145,15 @@ impl Draft {
         configured(self.values.get(name)).to_owned()
     }
 
+    /// Whether a search that is switched on finds an address.
+    fn can_search(&self) -> bool {
+        if self.saved.is_some() {
+            return self.searches;
+        }
+        let value = |name| self.values.get(name);
+        desktop::searchable(value("LLM_PROVIDER"), &self.protocol, value("LLM_BASE_URL"))
+    }
+
     fn on(&self, name: &str, unset: bool) -> bool {
         match self.values.get(name) {
             "" => unset,
@@ -127,11 +163,7 @@ impl Draft {
 }
 
 fn absolute(label: &str, value: &str) -> Result<(), Stop> {
-    let valid = value.split_once("://").is_some_and(|(scheme, rest)| {
-        ["http", "https"].contains(&scheme.to_lowercase().as_str())
-            && rest.split(['/', '?', '#']).next() != Some("")
-    });
-    if valid {
+    if desktop::absolute(value) {
         Ok(())
     } else {
         Err(format!("{label} 必须是绝对 HTTP(S) 地址").into())
@@ -183,6 +215,10 @@ fn presets() -> Result<Vec<(String, Value)>, Error> {
 }
 
 fn basic(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
+    if draft.saved.is_some() {
+        ui.info("模型连接与任务路由请编辑模型配置文件，再通过 admin model apply 应用。");
+        return Ok(());
+    }
     let presets = presets()?;
     let text = |row: &Value, name: &str| row[name].as_str().unwrap_or_default().to_owned();
     let shown: Vec<String> = presets
@@ -212,7 +248,7 @@ fn basic(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     draft.protocol = text(row, "protocol");
     draft.set("LLM_PROVIDER", &provider);
     ui.info("主模型需支持 Function Calling。新建配置时会声明主模型使用工具。");
-    ui.info("写入后可以发一次可能计费的纯文字请求，须你同意。其他能力可在模型管理里配置。");
+    ui.info("写入前可以发一次可能计费的纯文字请求，须你同意。其他能力可在模型管理里配置。");
     let known = draft.configured("LLM_BASE_URL");
     let base = if !known.is_empty() && existing == provider {
         known
@@ -224,6 +260,13 @@ fn basic(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     secret(ui, draft, "主模型 API Key", "LLM_API_KEY")?;
     let model = ui.ask("主模型名称", &draft.configured("LLM_MODEL"))?;
     draft.set("LLM_MODEL", &model);
+    let missing: Vec<&str> = ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"]
+        .into_iter()
+        .filter(|name| draft.configured(name).is_empty())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("基础配置不完整：{}", missing.join(", ")).into());
+    }
     absolute("主模型 Base URL", &base)?;
     answers(draft).map(|_| ())
 }
@@ -242,7 +285,15 @@ fn answers(draft: &Draft) -> Result<Answers, Stop> {
 
 fn auxiliary(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     ui.info("辅助任务模型沿用主模型协议，用于自省和 Dream，需要能用文本返回 JSON。");
-    draft.auxiliary = ui.confirm("启用辅助任务模型？", draft.auxiliary)?;
+    let wanted = ui.confirm("启用辅助任务模型？", draft.auxiliary)?;
+    if let Some(kept) = draft.kept.filter(|kept| *kept != wanted) {
+        return Err(format!(
+            "已有的模型配置文件会保留，它的辅助任务模型是{}的；请照它选择，或退出后移走这个文件",
+            state(kept)
+        )
+        .into());
+    }
+    draft.auxiliary = wanted;
     if !draft.auxiliary {
         return Ok(());
     }
@@ -268,7 +319,8 @@ fn embedding(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     ui.info("配置 Embedding 后可以按意思检索记忆。");
     ui.info("跳过时按文字检索，夜间整理和人物画像照常。");
     // The template's switch is on without a key; only a saved deployment chose it.
-    let enabled = ui.confirm("单独配置 Embedding？", false)?;
+    let saved = draft.saved.is_some() && draft.on("MEMORY_EMBEDDING_ENABLED", false);
+    let enabled = ui.confirm("单独配置 Embedding？", saved)?;
     draft.switch("MEMORY_EMBEDDING_ENABLED", enabled);
     if !enabled {
         return Ok(());
@@ -296,7 +348,15 @@ fn embedding(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     )
 }
 
+const OWN: &str = "它优先于这里的选择；请用 yuki admin model 修改。";
+const NO_SEARCH: &str =
+    "主模型的服务没有可用的搜索接口，开启后也不能搜索；可在模型管理里另外指定搜索连接。";
+
 fn web(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
+    if draft.own_search.is_some() {
+        ui.info(&format!("模型配置文件里有自己的 [search]，{OWN}"));
+        return Ok(());
+    }
     ui.info("读网页由 Yuki 自己完成；搜索沿用主模型的密钥另发请求。");
     let choices = [
         ("disabled", "关闭"),
@@ -311,13 +371,21 @@ fn web(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     let mode = choices[ui.choose("Web 搜索方式", &choices, current)?].0;
     draft.set("WEB_MODE", mode);
     draft.switch("WEB_ENABLED", mode != "disabled");
-    if mode == "native" {
+    draft.search = mode == "native";
+    if draft.search {
         draft.set("WEB_SEARCH_BACKEND", "model");
+        if !draft.can_search() {
+            ui.warning(NO_SEARCH);
+        }
     }
     Ok(())
 }
 
 fn vision(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
+    if draft.own_vision.is_some() {
+        ui.info(&format!("模型配置文件里有自己的 [vision]，{OWN}"));
+        return Ok(());
+    }
     ui.info(
         "按模型配置中的 image_input 判断是否把图片交给主模型。独立识图可供插件和表情识别使用。",
     );
@@ -334,49 +402,102 @@ fn vision(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     absolute("Vision Base URL", &base)
 }
 
-fn plugin(root: &Path, ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
+/// What is known of the offered plugins. A choice that is not applied yet counts before what the Host has.
+fn plugin_states(
+    place: &Place,
+    offers: &[plugins::Offer],
+    saved: Option<&[u8]>,
+) -> Result<plugins::States, Stop> {
+    let chosen = plugins::chosen(saved)?;
+    if offers.iter().all(|offer| chosen.contains_key(&offer.id)) {
+        return Ok(chosen);
+    }
+    let mut states = (place.plugins)().map_err(|error| {
+        format!(
+            "无法读取当前插件批准状态；未执行任何插件状态变更（{error}）。插件状态由运行中的 Bot 给出：先启动它，再在 Bot 容器里运行向导"
+        )
+    })?;
+    states.extend(chosen);
+    Ok(states)
+}
+
+fn plugin(place: &Place, ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     ui.info("插件是本地可信代码；必须逐个查看权限并批准。");
     let enabled = ui.confirm(
         "启用 Plugin 系统？",
         draft.on("PLUGIN_SYSTEM_ENABLED", false),
     )?;
     draft.switch("PLUGIN_SYSTEM_ENABLED", enabled);
+    let first = draft.saved.is_none();
     draft.plugins = None;
+    let offers = plugins::offered(place.root)?;
+    let mut choice = plugins::Choice::from(change::now(place.root, plugins::PENDING)?);
     if !enabled {
+        // The added plugins of a deployment that is set up are all switched off.
+        if !first && !offers.is_empty() {
+            for offer in offers {
+                choice.decide(offer, false);
+            }
+            draft.plugins = Some(choice);
+        }
         return Ok(());
     }
-    let (valid, invalid) = plugins::found(root)?;
+    let (valid, invalid) = plugins::found(place.root)?;
     for name in invalid {
         ui.warning(&format!("跳过无效插件目录：{name}"));
     }
-    if valid.is_empty() {
-        ui.disabled("没有发现可批准的插件");
+    for manifest in &valid {
+        if !offers.iter().any(|offer| offer.id == manifest.id) {
+            ui.info(&format!(
+                "Host 不会列出 plugins/{}：它只运行 data/yuki.toml 的 [[plugins]] 声明的插件",
+                manifest.id
+            ));
+        }
     }
-    let mut selected = Vec::new();
-    for manifest in valid {
-        let requested: BTreeSet<&str> = manifest.permissions.iter().map(String::as_str).collect();
-        let requested: Vec<&str> = requested.into_iter().collect();
+    if offers.is_empty() {
+        ui.disabled("没有发现可批准的插件");
+        return Ok(());
+    }
+    let states = if first {
+        plugins::States::new()
+    } else {
+        plugin_states(place, &offers, choice.before.as_deref())?
+    };
+    for offer in offers {
+        let state = states.get(&offer.id);
+        let holds = state.is_some_and(|state| state.holds(&offer.permissions));
+        let requested: Vec<&str> = offer.permissions.iter().map(String::as_str).collect();
         let permissions = if requested.is_empty() {
             "无额外权限".to_owned()
         } else {
             requested.join(", ")
         };
-        ui.line(&format!(
-            "插件：{} {} ({})",
-            manifest.name, manifest.version, manifest.id
-        ));
+        let known = valid.iter().find(|manifest| manifest.id == offer.id);
+        ui.line(&match known {
+            Some(manifest) => format!(
+                "插件：{} {} ({})",
+                manifest.name, manifest.version, manifest.id
+            ),
+            None => format!("插件：{}", offer.id),
+        });
         ui.line(&format!("  请求权限：{permissions}"));
-        ui.line("  当前状态：关闭");
+        ui.line(if holds {
+            "  当前状态：已批准并启用"
+        } else {
+            "  当前状态：关闭"
+        });
+        if !holds && state.is_some_and(|state| state.enabled) {
+            ui.warning("插件权限或 Manifest 已变化；旧批准不会沿用，需重新批准。");
+        }
         let choices = [
             ("keep", "保持当前状态"),
             ("enable", "批准当前权限并启用"),
             ("disable", "关闭"),
         ];
-        if ui.choose("  本次处理", &choices, "keep")? == 1 {
-            selected.push(manifest.id);
-        }
+        let chosen = ui.choose("  本次处理", &choices, "keep")?;
+        choice.decide(offer, chosen == 1 || chosen == 0 && holds);
     }
-    draft.plugins = Some(selected);
+    draft.plugins = Some(choice);
     Ok(())
 }
 
@@ -407,7 +528,7 @@ fn automation(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     Ok(())
 }
 
-fn profiles(values: &Values) -> BTreeSet<String> {
+pub(super) fn profiles(values: &Values) -> BTreeSet<String> {
     let names = values.get("COMPOSE_PROFILES").split(',');
     names
         .map(|name| name.trim().to_lowercase())
@@ -425,12 +546,16 @@ fn with_gateway(values: &Values, snowluma: bool) -> String {
 }
 
 /// What the bundled SnowLuma's containers need, checked before they are started with it.
-fn check_gateway(values: &Values) -> Result<(), Stop> {
+pub(super) fn check_gateway(values: &Values) -> Result<(), Error> {
     let or = |name: &str, unset: &str| match values.get(name).trim() {
         "" => unset.to_owned(),
         value => value.to_owned(),
     };
-    let whole = |text: &str| text.parse::<u64>().ok();
+    // Digits alone, as the original and the start script take it: the parser would accept a sign.
+    let whole = |text: &str| {
+        let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+        text.parse::<u64>().ok().filter(|_| digits)
+    };
     for name in ["SNOWLUMA_IMAGE", "SNOWLUMA_VNC_PASSWORD"] {
         if configured(values.get(name)).is_empty() {
             return Err(format!("SnowLuma 模式必须配置 {name}").into());
@@ -488,9 +613,16 @@ fn check_gateway(values: &Values) -> Result<(), Stop> {
 
 fn gateway(root: &Path, ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     // The template's profile and image are nobody's choice.
-    if ui.confirm("启用附带的 SnowLuma QQ Gateway（需自备镜像）？", false)? {
+    let saved = draft.saved.is_some();
+    let used = saved && profiles(&draft.values).contains("snowluma");
+    if ui.confirm("启用附带的 SnowLuma QQ Gateway（需自备镜像）？", used)? {
         ui.info("SnowLuma 上游已停止维护，Yuki 不提供镜像；请填写你自己能拉取的镜像。");
-        let image = ui.ask("SnowLuma 镜像", "")?;
+        let image = if saved {
+            draft.configured("SNOWLUMA_IMAGE")
+        } else {
+            String::new()
+        };
+        let image = ui.ask("SnowLuma 镜像", &image)?;
         draft.set("COMPOSE_PROFILES", &with_gateway(&draft.values, true));
         draft.set("SNOWLUMA_IMAGE", &image);
         draft.set("SNOWLUMA_VNC_HOST", "snowluma");
@@ -543,7 +675,10 @@ fn credentials(
     };
     let text = toml::Value::String;
     let mut changes = BTreeMap::new();
-    ui.info("以下平台凭据保存在 data/platforms.toml 与私有 secrets 文件，不写入 .env。");
+    ui.info(&format!(
+        "以下平台凭据保存在 {}/platforms.toml 与私有 secrets 文件，不写入 .env。",
+        saved.folder()
+    ));
     ui.info("每项都可跳过，之后在 Yuki Desktop「设置 → 平台」填写。");
     if ui.confirm("启用 Telegram Bot？", saved.enabled("telegram"))? {
         let label = "Telegram Bot Token（BotFather 提供）";
@@ -594,24 +729,54 @@ fn credentials(
     Ok(changes)
 }
 
+/// As upstream names it where the setting is absent.
+fn web_mode(draft: &Draft) -> &str {
+    match draft.values.get("WEB_MODE") {
+        "" => "disabled",
+        mode => mode,
+    }
+}
+
+/// Whether the Host searches by these settings, by its own rule: an old Tavily mode is off.
+fn web_on(draft: &Draft) -> bool {
+    match draft.values.get("WEB_MODE").trim().to_lowercase().as_str() {
+        "" => draft.on("WEB_ENABLED", false),
+        mode => ["native", "both"].contains(&mode),
+    }
+}
+
 fn summary(ui: &mut Terminal, draft: &Draft) {
     let value = |name| match draft.values.get(name) {
         "" => "未配置",
         value => value,
     };
     let embedding = draft.on("MEMORY_EMBEDDING_ENABLED", false);
-    let vision = draft.on("VISION_ENABLED", false);
+    let own_vision = draft.own_vision.is_some();
+    let vision = draft
+        .own_vision
+        .unwrap_or(draft.on("VISION_ENABLED", false));
+    let web = web_mode(draft);
+    let web_on = draft.own_search.unwrap_or_else(|| web_on(draft));
+    let (model, key) = match &draft.saved {
+        Some(saved) => (saved.model.as_str(), saved.key),
+        None => (value("LLM_MODEL"), true),
+    };
     let automation = draft.on("AUTOMATION_ENABLED", true);
     ui.line("管理入口：operator CLI；超级管理员资格保存在 Person");
     ui.line(&format!("主模型协议：{}", draft.protocol));
-    ui.line(&format!("主模型：{}", value("LLM_MODEL")));
-    ui.line("主模型 API Key：已配置");
+    ui.line(&format!("主模型：{model}"));
+    ui.line(if key {
+        "主模型 API Key：已配置"
+    } else {
+        "主模型 API Key：未配置"
+    });
     for (on, label, name) in [
         (draft.auxiliary, "辅助任务模型", "LLM_FLASH_MODEL"),
         (embedding, "Embedding", "MEMORY_EMBEDDING_MODEL"),
         (vision, "Vision", "VISION_MODEL"),
     ] {
-        if on {
+        // The model file has its own.
+        if on && !(own_vision && name == "VISION_MODEL") {
             let gap = if name == "LLM_FLASH_MODEL" {
                 ""
             } else {
@@ -624,7 +789,7 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
     for (name, on) in [
         ("Flash", draft.auxiliary),
         ("Embedding", embedding),
-        ("Web", value("WEB_MODE") != "disabled"),
+        ("Web", web_on && draft.can_search()),
         ("Vision", vision),
         ("Plugin", draft.on("PLUGIN_SYSTEM_ENABLED", false)),
         ("Automation", automation),
@@ -636,8 +801,12 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
             ui.disabled(&text);
         }
     }
-    ui.line(&format!("Web 模式：{}", value("WEB_MODE")));
-    if let Some(selected) = &draft.plugins {
+    ui.line(&format!("Web 模式：{web}"));
+    if web_on && !draft.can_search() {
+        ui.warning(NO_SEARCH);
+    }
+    if let Some(choice) = &draft.plugins {
+        let selected = choice.selected();
         let selected = if selected.is_empty() {
             "全部关闭".to_owned()
         } else {
@@ -671,7 +840,7 @@ fn try_model(place: &Place, ui: &mut Terminal, connection: &Value) {
         let named = |name: &&str| name.bytes().all(|b| b.is_ascii_alphanumeric());
         let reason = facts["error"].as_str().filter(named);
         let reason = reason.map_or_else(String::new, |name| format!("（{name}）"));
-        ui.warning(&format!("未收到主模型的文字回复{reason}，配置已经保存。"));
+        ui.warning(&format!("未收到主模型的文字回复{reason}，仍可保存配置。"));
     }
     let used = facts["total_tokens"].as_u64();
     let used = used.map_or_else(|| "未知".to_owned(), |used| used.to_string());
@@ -679,13 +848,13 @@ fn try_model(place: &Place, ui: &mut Terminal, connection: &Value) {
     ui.line("主会话声明使用工具。本次未验证工具、图片、视频、向量检索和语音。");
 }
 
-fn next_steps(ui: &mut Terminal, installation: &desktop::Installation, pending: bool) {
+/// `operators` says whether the policy was made here, and which settings hold its credentials.
+fn next_steps(ui: &mut Terminal, policy: &str, operators: (bool, Vec<String>), pending: bool) {
     ui.info("新部署先显式初始化角色和数据库（将角色名称替换为自己的名称）：");
     ui.info("docker compose run --rm --entrypoint yuki bot init-db --character-name \"角色名称\"");
     ui.info("普通启动和重复迁移不重命名已有角色；再启动 Bot，operator 入口使用现有 HTTP 服务。");
-    let policy = installation.values.get("CONTROL_OPERATORS_FILE");
     ui.info(&format!("operator policy：{policy}"));
-    let (made, names) = installation.operators();
+    let (made, names) = operators;
     ui.info(if made {
         "凭据保存在 .env 的 YUKI_CONTROL_OPERATOR_TOKEN；向导不显示凭据。"
     } else {
@@ -723,6 +892,126 @@ fn next_steps(ui: &mut Terminal, installation: &desktop::Installation, pending: 
     );
 }
 
+fn other_platforms(ui: &mut Terminal, platforms: &platforms::Pair) {
+    let names = platforms.names().join(", ");
+    ui.line(&format!(
+        "其他聊天平台：{}",
+        if names.is_empty() {
+            "未启用"
+        } else {
+            names.as_str()
+        }
+    ));
+}
+
+const CONTRACT: &str = "Settings、模型路由和本地配置合同有效";
+const PERSONA: &str =
+    "人格原件：character/SOUL.md；已存在则保留，缺失时在确认后从 config/SOUL.md 初始化。";
+
+/// The choice of plugins as `apply-pending` finds it, in place of the one its page began with.
+fn chosen(choice: &plugins::Choice) -> Result<change::File, Error> {
+    Ok(change::File {
+        name: plugins::PENDING.into(),
+        before: choice.before.clone(),
+        after: choice.pending()?.into_bytes(),
+        mode: 0o644,
+        backed: true,
+    })
+}
+
+/// The last page of a change. Up to its last yes nothing is written, and after it either all of it is, or the
+/// next setup finishes it.
+fn amend(
+    place: &Place,
+    ui: &mut Terminal,
+    document: &Document,
+    draft: &Draft,
+) -> Result<i32, Stop> {
+    let root = place.root;
+    let _held = lock(root)?;
+    if change::left(root)? || !document.current(&root.join(".env")) {
+        return Err(Stop::Failed(
+            ".env 已被其他入口修改，本次没有写入任何配置；请重新运行向导".into(),
+        ));
+    }
+    let mut platforms = platforms::Pair::load(root)?;
+    for (name, change) in &draft.platforms {
+        platforms.change(name, change)?;
+    }
+    let mut files = platforms.files(root)?;
+    // A deployment without its model file gets one, as a first installation does.
+    let models = desktop::Models {
+        made: answers(draft)
+            .ok()
+            .map(|answers| answers.models(draft.auxiliary)),
+        search: draft.search,
+    };
+    let revision = desktop::revise(root, document, &draft.values, models, place.verify)?;
+    if profiles(&revision.values).contains("snowluma") {
+        check_gateway(&revision.values)?;
+    }
+    if let Some(choice) = &draft.plugins {
+        files.push(chosen(choice)?);
+    }
+    if revision.restarts() {
+        files.push(change::File {
+            name: plugins::RESTART.into(),
+            before: change::now(root, plugins::RESTART)?,
+            after: b"configuration-changed\n".to_vec(),
+            mode: 0o644,
+            backed: false,
+        });
+    }
+    ui.success(CONTRACT);
+    ui.info(if revision.made {
+        "这个部署没有模型配置文件，将按 .env 新建；写入前不会发起任何计费请求"
+    } else {
+        "主模型连接没有改动，本次没有发起任何计费请求"
+    });
+    ui.info(PERSONA);
+    summary(ui, draft);
+    other_platforms(ui, &platforms);
+    if !ui.confirm("确认写入以上配置？", false)? {
+        ui.disabled("用户取消，未写入任何配置");
+        return Ok(2);
+    }
+    let (operators, policy) = (
+        revision.operators(),
+        revision.values.get("CONTROL_OPERATORS_FILE").to_owned(),
+    );
+    if revision.made {
+        try_model(place, ui, &revision.connection);
+    }
+    let failed = |error: Error| Stop::Failed(error.to_string());
+    change::directories(root, &PERSISTENT).map_err(failed)?;
+    files.extend(revision.files);
+    let backup = change::commit(root, &files).map_err(|trouble| match trouble {
+        change::Trouble::Failed(reason) => Stop::Failed(reason),
+        // Its page was answered from it.
+        change::Trouble::Moved(name) if name == plugins::PENDING => Stop::Failed(format!(
+            "{name} 已被其他入口修改，本次没有写入任何配置；请重新运行向导"
+        )),
+        // Asked again, from what is there now.
+        change::Trouble::Moved(name) => {
+            let name = if name.ends_with("model_profiles.toml") {
+                "模型配置"
+            } else {
+                name.as_str()
+            };
+            Stop::Invalid(format!(
+                "{name}已被其他入口修改，本次没有写入任何配置；确认时将按最新内容重新校验"
+            ))
+        }
+    })?;
+    if let Some(backup) = backup {
+        ui.info(&format!("原配置已备份到 {backup}"));
+    }
+    ui.success("配置写入完成");
+    ui.info("Bot 正在运行时，改动在重启后生效：docker compose up -d --force-recreate bot");
+    next_steps(ui, &policy, operators, draft.plugins.is_some());
+    Ok(0)
+}
+
 fn review(
     place: &Place,
     ui: &mut Terminal,
@@ -731,6 +1020,12 @@ fn review(
 ) -> Result<i32, Stop> {
     let root = place.root;
     let _held = lock(root)?;
+    // The questions were asked without the lock.
+    if change::left(root)? || taken(&root.join(".env"))? {
+        return Err(Stop::Failed(
+            "这个目录刚被另一次 yuki setup 配置过，本次没有写入任何配置；请重新运行向导".into(),
+        ));
+    }
     let answers = answers(draft)?;
     let models = answers.models(draft.auxiliary);
     let connection = answers.connection();
@@ -747,51 +1042,141 @@ fn review(
     for (name, change) in &draft.platforms {
         platforms.change(name, change)?;
     }
-    let pending = draft.plugins.as_deref().map(plugins::pending).transpose()?;
-    ui.success("Settings、模型路由和本地配置合同有效");
-    ui.info("人格原件：character/SOUL.md；已存在则保留，缺失时在确认后从 config/SOUL.md 初始化。");
+    let mut more = platforms.files(root)?;
+    // Without a choice an earlier one stays, as upstream leaves it.
+    if let Some(choice) = &draft.plugins {
+        more.push(chosen(choice)?);
+    }
+    ui.success(CONTRACT);
+    ui.info(PERSONA);
     if let Some(name) = installation.models_kept() {
         ui.warning(&format!(
             "已有的 {name} 会保留；辅助任务模型以它的设置为准。"
         ));
     }
     summary(ui, draft);
-    let names = platforms.names().join(", ");
-    ui.line(&format!(
-        "其他聊天平台：{}",
-        if names.is_empty() {
-            "未启用"
-        } else {
-            names.as_str()
-        }
-    ));
+    other_platforms(ui, &platforms);
     if !ui.confirm("确认写入以上配置？", false)? {
         ui.disabled("用户取消，未写入任何配置");
         return Ok(2);
     }
-    let write = || -> Result<(), Error> {
-        for name in PERSISTENT {
-            fs::create_dir_all(root.join(name))?;
-        }
-        installation.write(root, &|| {
-            platforms.save(root)?;
-            let path = root.join(plugins::PENDING);
-            match &pending {
-                Some(choice) => {
-                    replace(&path, choice.as_bytes(), 0o644, None, &|| true)?;
-                }
-                // Left by a setup that did not come to its end.
-                None if taken(&path)? => fs::remove_file(&path)?,
-                None => {}
-            }
-            Ok(())
-        })
-    };
-    write().map_err(|error| Stop::Failed(error.to_string()))?;
-    ui.success("配置写入完成");
+    // Before anything is written: a setup that is stopped while it waits for the model is one that never was.
     try_model(place, ui, &connection);
-    next_steps(ui, &installation, pending.is_some());
+    change::directories(root, &PERSISTENT)
+        .and_then(|()| installation.write(root, more))
+        .map_err(|error| Stop::Failed(error.to_string()))?;
+    ui.success("配置写入完成");
+    let policy = installation.values.get("CONTROL_OPERATORS_FILE");
+    next_steps(
+        ui,
+        policy,
+        installation.operators(),
+        draft.plugins.is_some(),
+    );
     Ok(0)
+}
+
+/// What a deployment that is set up lets one choose. The auxiliary model is in its model file.
+fn sections(ui: &mut Terminal, draft: &Draft) -> Result<Vec<Page>, Stop> {
+    ui.title("选择要修改的配置区块");
+    ui.info("检测到现有部署；默认不修改任何区块。");
+    ui.navigation_hint();
+    let switch = |label: &str, name: &str, unset: bool| {
+        format!("{label}（{}）", state(draft.on(name, unset)))
+    };
+    let gateway = if profiles(&draft.values).contains("snowluma") {
+        "snowluma"
+    } else {
+        "未选择附带网关"
+    };
+    let offered = [
+        (
+            Page::Basic,
+            "basic",
+            "基础配置与主模型（已配置）".to_owned(),
+        ),
+        (
+            Page::Embedding,
+            "embedding",
+            switch("Embedding", "MEMORY_EMBEDDING_ENABLED", false),
+        ),
+        (Page::Web, "web", format!("Web（{}）", web_mode(draft))),
+        (
+            Page::Vision,
+            "vision",
+            switch("Vision", "VISION_ENABLED", false),
+        ),
+        (
+            Page::Plugin,
+            "plugin",
+            switch("Plugin", "PLUGIN_SYSTEM_ENABLED", false),
+        ),
+        (
+            Page::Automation,
+            "automation",
+            switch("Automation", "AUTOMATION_ENABLED", true),
+        ),
+        (
+            Page::Gateway,
+            "gateway",
+            format!("聊天平台（QQ：{gateway}；Telegram、飞书/Lark、QQ 官方 Bot）"),
+        ),
+    ];
+    let choices: Vec<(&str, &str)> = offered
+        .iter()
+        .map(|(_, name, label)| (*name, label.as_str()))
+        .collect();
+    let chosen = ui.choose_many("配置区块：", &choices)?;
+    Ok(chosen.into_iter().map(|place| offered[place].0).collect())
+}
+
+/// Look at a deployment that is set up, and refuse one that setup would harm. The answers begin with what it has;
+/// whether its main model has all it needs comes with them.
+fn standing(root: &Path, document: &Document) -> Result<(Draft, bool), Stop> {
+    let data = root.join("data");
+    let python = taken(&data.join("yuki.db"))? && !taken(&data.join(".python-upgrade.json"))?;
+    if python || unfinished(&data)? {
+        return Err("这个部署还没有完成升级；未做任何修改。先用新版本启动一次，等它升级完，再运行 yuki setup".into());
+    }
+    // Replacing it must not part it from another name.
+    change::now(root, ".env")?;
+    let settings = document.settings();
+    let mut draft = Draft::new(document.values());
+    if settings.get("MODEL_PROFILES_FILE").trim().is_empty() {
+        draft.set("MODEL_PROFILES_FILE", desktop::MODELS);
+    } else {
+        desktop::known_models(root, &settings)?;
+    }
+    let found = desktop::standing(root, &settings)?;
+    draft.auxiliary = found.auxiliary;
+    draft.searches = found.searches;
+    draft.own_search = found.search;
+    draft.own_vision = found.vision;
+    let connection = found.connection.unwrap_or_default();
+    let named = |name: &str| connection[name].as_str().map(str::trim).unwrap_or_default();
+    if !named("protocol").is_empty() {
+        draft.protocol = named("protocol").to_owned();
+    }
+    let in_env = ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"]
+        .into_iter()
+        .all(|name| !draft.configured(name).is_empty());
+    let in_file = ["base_url", "api_key", "model"]
+        .into_iter()
+        .all(|name| !configured(named(name)).is_empty());
+    let model = match named("model") {
+        "" => draft.configured("LLM_MODEL"),
+        model => model.to_owned(),
+    };
+    let key = if connection.is_null() {
+        draft.configured("LLM_API_KEY")
+    } else {
+        configured(named("api_key")).to_owned()
+    };
+    draft.saved = Some(Saved {
+        model,
+        key: !key.is_empty(),
+    });
+    Ok((draft, in_env || in_file))
 }
 
 fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
@@ -807,41 +1192,103 @@ fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
     if tempfile::tempfile_in(root).is_err() {
         return Err("部署目录不可写".into());
     }
-    if !root.join(desktop::MODELS).is_file() && root.join("config/model_profiles.toml").is_file() {
-        return Err("发现旧 config/model_profiles.toml，但新 webui-config/model_profiles.toml 不存在；先按 Model-Profile-Path-Migration.md 核对并迁移模型文件及同目录 secrets，再运行 setup。".into());
-    }
-    if taken(&root.join(".env"))? {
-        return Err("这个部署目录已有 .env。向导目前只做首次安装，还不能修改现有部署；未做任何修改。模型用 yuki admin model 修改，聊天平台在 Yuki Desktop「设置 → 平台」修改。".into());
-    }
+    desktop::migrated(root)?;
     ui.success("部署目录可写，配置模板存在");
+    let new = !taken(&root.join(".env"))?;
+    let left = {
+        let _held = lock(root)?;
+        change::finish(root)?
+    };
+    if let Some(theirs) = left {
+        ui.success("上一次确认过、但被中断的修改已经写完");
+        for name in theirs {
+            ui.warning(&format!(
+                "{name} 在中断后又被改动过，已保留现在的内容；请核对"
+            ));
+        }
+        // That was the first installation, which is what an installer waits for.
+        if new && taken(&root.join(".env"))? {
+            ui.info("首次安装已完成。要修改设置，请再运行一次 yuki setup。");
+            return Ok(0);
+        }
+    }
+    let first = !taken(&root.join(".env"))?;
     let document = Document::load(root)?;
-    let mut draft = Draft::new(document.values());
+    let mut complete = true;
+    let mut draft = if first {
+        let mut draft = Draft::new(document.values());
+        draft.set("MODEL_PROFILES_FILE", desktop::MODELS);
+        // Left by an installation that did not come to its end.
+        let found = desktop::standing(root, &document.settings())?;
+        draft.auxiliary = found.auxiliary;
+        draft.kept = found.found.then_some(found.auxiliary);
+        draft.own_search = found.search;
+        draft.own_vision = found.vision;
+        draft
+    } else {
+        let (draft, whole) = standing(root, &document)?;
+        complete = whole;
+        draft
+    };
     draft.set("YUKI_VERSION", RELEASE);
-    draft.set("MODEL_PROFILES_FILE", desktop::MODELS);
-    draft.set("SOUL_FILE", desktop::SOUL);
+    // The same file under the name it has in the container stays as it is written.
+    if first || draft.values.get("SOUL_FILE").strip_prefix("/app/") != Some(desktop::SOUL) {
+        draft.set("SOUL_FILE", desktop::SOUL);
+    }
+    if !complete {
+        ui.warning("现有基础配置不完整，已自动加入“基础配置”修复页面");
+    }
+    loop {
+        let mut pages = PAGES.to_vec();
+        if !first {
+            let chosen = sections(ui, &draft)?;
+            pages.retain(|(page, _)| chosen.contains(page) || !complete && *page == Page::Basic);
+        }
+        if pages.is_empty() {
+            ui.disabled("未选择任何配置区块，未写入配置");
+            return Ok(2);
+        }
+        if let Some(code) = walk(place, ui, &document, &draft, &pages)? {
+            return Ok(code);
+        }
+    }
+}
 
-    let total = PAGES.len() + 1;
+/// Go through the pages and the review. None when the person went back from the first page to the choice of
+/// pages; the answers are then as they were.
+fn walk(
+    place: &Place,
+    ui: &mut Terminal,
+    document: &Document,
+    answers: &Draft,
+    pages: &[(Page, &str)],
+) -> Result<Option<i32>, Stop> {
+    let mut draft = answers.clone();
+    let total = pages.len() + 1;
     let mut index = 0;
     // The answers as they were when the present page was reached.
     let mut entry: Option<Draft> = None;
     loop {
         entry.get_or_insert_with(|| draft.clone());
-        let title = PAGES.get(index).map_or("验证、摘要与确认", |page| page.1);
+        let title = pages.get(index).map_or("验证、摘要与确认", |page| page.1);
         ui.step(index + 1, total, title);
         ui.navigation_hint();
-        let done = match PAGES.get(index).map(|page| page.0) {
+        let done = match pages.get(index).map(|page| page.0) {
             Some(Page::Basic) => basic(ui, &mut draft),
             Some(Page::Auxiliary) => auxiliary(ui, &mut draft),
             Some(Page::Embedding) => embedding(ui, &mut draft),
             Some(Page::Web) => web(ui, &mut draft),
             Some(Page::Vision) => vision(ui, &mut draft),
-            Some(Page::Plugin) => plugin(root, ui, &mut draft),
+            Some(Page::Plugin) => plugin(place, ui, &mut draft),
             Some(Page::Automation) => automation(ui, &mut draft),
-            Some(Page::Gateway) => gateway(root, ui, &mut draft),
-            None => match review(place, ui, &document, &draft) {
-                Ok(code) => return Ok(code),
-                Err(stop) => Err(stop),
-            },
+            Some(Page::Gateway) => gateway(place.root, ui, &mut draft),
+            None => {
+                let last = if draft.saved.is_some() { amend } else { review };
+                match last(place, ui, document, &draft) {
+                    Ok(code) => return Ok(Some(code)),
+                    Err(stop) => Err(stop),
+                }
+            }
         };
         match done {
             Ok(()) => {
@@ -850,6 +1297,9 @@ fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
             }
             Err(Stop::Back) => {
                 draft = entry.take().unwrap_or(draft);
+                if index == 0 && draft.saved.is_some() {
+                    return Ok(None);
+                }
                 if index == 0 {
                     ui.warning("当前已经是第一个配置页面");
                 } else {
@@ -858,7 +1308,7 @@ fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
             }
             Err(Stop::Invalid(reason)) => {
                 ui.error(&reason);
-                if index == PAGES.len() {
+                if index == pages.len() {
                     index -= 1;
                     entry = None;
                 }
@@ -894,7 +1344,7 @@ mod tests {
     use super::super::terminal::tests::Script;
     use super::*;
     use serde_json::json;
-    use std::cell::Cell;
+    use std::{cell::Cell, fs};
 
     const TEMPLATE: &str = "# note\nCOMPOSE_PROFILES=external\nONEBOT_ACCESS_TOKEN=replace-with-a-token\nLLM_PROVIDER=openai\nLLM_BASE_URL=\nLLM_API_KEY=replace-with-api-key\nLLM_MODEL=replace-with-model-name\nMEMORY_EMBEDDING_ENABLED=true\nPLUGIN_SYSTEM_ENABLED=false\nAUTOMATION_ENABLED=true\nWEB_MODE=native\n";
     /// Up to the platforms: everything that can be off is off.
@@ -917,6 +1367,29 @@ mod tests {
         fs::create_dir(work.path().join("config")).unwrap();
         fs::write(work.path().join("config/SOUL.md"), "persona\n").unwrap();
         work
+    }
+
+    /// A deployment as the first installation leaves it.
+    fn set_up() -> tempfile::TempDir {
+        let work = deployment();
+        let done = told(work.path(), &with(&["", "", "", "y"]));
+        assert_eq!(done.code, 0, "{}", done.output);
+        work
+    }
+
+    fn read(root: &Path, name: &str) -> String {
+        fs::read_to_string(root.join(name)).unwrap()
+    }
+
+    fn backups(root: &Path) -> Vec<std::path::PathBuf> {
+        let items = fs::read_dir(root.join(".yuki/backups"));
+        let mut found: Vec<_> = items
+            .into_iter()
+            .flatten()
+            .map(|item| item.unwrap().path())
+            .collect();
+        found.sort();
+        found
     }
 
     struct Told {
@@ -945,6 +1418,13 @@ mod tests {
                 json!({"answered":true,"total_tokens":7,"error":null})
             },
             verify: &|_, _, _| Ok(json!({"ok":true})),
+            plugins: &|| {
+                plugins::known(&|_, _, _| {
+                    let row = json!({"plugin_id":"monitor","status":"running","enabled":true,
+                        "approved_permissions":["web.read"]});
+                    Ok((200, json!({"data":[row]})))
+                })
+            },
         };
         let code = run(&place, &mut Terminal::new(false, &mut script, &mut output));
         Told {
@@ -985,10 +1465,189 @@ mod tests {
         }
         assert!(!done.output.contains("Tavily"));
 
+        // As upstream: the next run only asks what to change, and by default that is nothing.
         let before = fs::read(root.join(".env")).unwrap();
-        let again = told(root, &with(&["", "", "", "y"]));
-        assert_eq!((again.code, again.prompts.len()), (1, 0));
+        let again = told(root, &[""]);
+        assert_eq!((again.code, again.prompts.len()), (2, 1));
+        assert!(again.output.contains("○ 未选择任何配置区块，未写入配置"));
         assert_eq!(fs::read(root.join(".env")).unwrap(), before);
+        assert!(!root.join(".yuki").exists());
+    }
+
+    // Upstream: test_config_change_preserves_unknown_environment_and_backs_up_originals.
+    #[test]
+    fn a_change_keeps_what_it_is_not_about_and_backs_up_the_originals() {
+        let work = set_up();
+        let root = work.path();
+        let mine = "# operator extension\nEXTENSION_TOKEN=private-extension\nVISION_API_KEY=${LLM_API_KEY}\nVISION_MODEL=eye # mine\nMEMORY_EMBEDDING_MODEL=${VISION_MODEL}\n";
+        let env = read(root, ".env") + mine;
+        fs::write(root.join(".env"), &env).unwrap();
+        let models = read(root, desktop::MODELS) + "# my note\n";
+        fs::write(root.join(desktop::MODELS), &models).unwrap();
+        // Vision keeps its key and its model, and gets an address. The key that is typed is the one it has.
+        let answers = ["9,vision", "4", "y", "https://eye.example/v1", "", "y"];
+        let done = told(root, &answers);
+        assert_eq!((done.code, done.requests), (0, 0), "{}", done.output);
+        assert!(done.output.contains("  2. Embedding（关闭）"));
+        assert!(done.output.contains("× 选择无效，请输入页面中显示的编号"));
+        assert!(done.output.contains("主模型连接没有改动"));
+        assert!(!done.output.contains("private-extension"));
+        let saved = read(root, ".env");
+        assert!(saved.contains("# operator extension\nEXTENSION_TOKEN=private-extension\n"));
+        assert!(
+            saved.contains("VISION_MODEL=eye # mine\nMEMORY_EMBEDDING_MODEL=${VISION_MODEL}\n")
+        );
+        assert!(saved.contains("VISION_API_KEY=${LLM_API_KEY}\n"));
+        assert!(saved.contains("VISION_BASE_URL=https://eye.example/v1\n"));
+        assert!(saved.starts_with("# note\nCOMPOSE_PROFILES=external\n"));
+        assert_eq!(read(root, desktop::MODELS), models);
+        assert_eq!(read(root, plugins::RESTART), "configuration-changed\n");
+        assert!(!root.join(plugins::PENDING).exists());
+        let kept = backups(root);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(read(&kept[0], ".env"), env);
+        assert!(!kept[0].join(desktop::MODELS).exists());
+        assert!(done.output.contains("原配置已备份到 .yuki/backups/"));
+    }
+
+    // Upstream: test_existing_setup_native_selection_replaces_old_tavily_inheritance.
+    #[test]
+    fn a_search_that_used_tavily_goes_to_the_model_in_both_files() {
+        let work = set_up();
+        let root = work.path();
+        let env = read(root, ".env").replace("WEB_MODE=disabled", "WEB_MODE=tavily");
+        fs::write(root.join(".env"), env + "WEB_SEARCH_BACKEND=tavily\n").unwrap();
+        let models = format!(
+            "search_backend = \"tavily\"\n{}",
+            read(root, desktop::MODELS)
+        );
+        fs::write(root.join(desktop::MODELS), &models).unwrap();
+        // Back from the first page is the choice again; the end before the last yes changes nothing.
+        let left = told(root, &["web", ":back", "web", "native", "n"]);
+        assert_eq!(left.code, 2, "{}", left.output);
+        assert_eq!(read(root, desktop::MODELS), models);
+        assert!(!root.join(".yuki").exists());
+        let done = told(root, &["web", "native", "y"]);
+        assert_eq!((done.code, done.requests), (0, 0), "{}", done.output);
+        let values = Document::load(root).unwrap().values();
+        assert_eq!(values.get("WEB_MODE"), "native");
+        assert_eq!(values.get("WEB_SEARCH_BACKEND"), "model");
+        assert_eq!(
+            read(root, desktop::MODELS),
+            models.replace("\"tavily\"", "\"model\"")
+        );
+        assert_eq!(read(&backups(root)[0], desktop::MODELS), models);
+    }
+
+    // Upstream: test_gateway_page_preserves_unselected_and_extension_profiles and
+    // test_snowluma_selection_prepares_only_its_real_credentials.
+    #[test]
+    fn enter_on_the_platforms_page_keeps_the_gateway_as_it_is() {
+        for (profiles, image) in [
+            ("custom-a,custom-b", ""),
+            ("snowluma,external", "own/snowluma:kept"),
+        ] {
+            let work = set_up();
+            let root = work.path();
+            let env = read(root, ".env").replace(
+                "COMPOSE_PROFILES=external",
+                &format!("COMPOSE_PROFILES={profiles}"),
+            );
+            fs::write(root.join(".env"), format!("{env}SNOWLUMA_IMAGE={image}\n")).unwrap();
+            let mut answers = vec!["gateway"];
+            answers.extend(if image.is_empty() {
+                vec!["", "", "", "", "y"]
+            } else {
+                vec!["", "", "", "", "", "y"]
+            });
+            let done = told(root, &answers);
+            assert_eq!(done.code, 0, "{}", done.output);
+            let values = Document::load(root).unwrap().values();
+            assert_eq!(values.get("COMPOSE_PROFILES"), profiles);
+            assert_eq!(values.get("SNOWLUMA_IMAGE"), image);
+            let made = !configured(values.get("ONEBOT_ACCESS_TOKEN")).is_empty();
+            assert_eq!(made, !image.is_empty());
+            assert!(!root.join("data/platforms.toml").exists());
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_is_on_stays_on_and_the_system_switches_all_of_them_off() {
+        let work = set_up();
+        let root = work.path();
+        let folder = root.join("plugins/monitor");
+        fs::create_dir_all(&folder).unwrap();
+        let manifest = "id = \"monitor\"\nname = \"Monitor\"\nversion = \"1.0.0\"\ndescription = \"d\"\nentrypoint = \"m:P\"\nplugin_api = \"10.0\"\nyuki_requires = \">=4.0.0,<5.0\"\npermissions = [\"web.read\"]\n";
+        fs::write(folder.join("plugin.toml"), manifest).unwrap();
+        let settings = read(root, "data/yuki.toml");
+        let declare = |grants: &str| {
+            let declared = format!(
+                "{settings}\n[[plugins]]\nid = \"monitor\"\nnamespace = \"mine.monitor\"\nprogram = \"p\"\ngrants = {grants}\n"
+            );
+            fs::write(root.join("data/yuki.toml"), declared).unwrap();
+        };
+        // The Host runs no folder that its settings do not name, so there is nothing to approve.
+        let done = told(root, &["plugin", "y", "y"]);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("Host 不会列出 plugins/monitor"));
+        assert!(!root.join(plugins::PENDING).exists());
+        declare("[\"web.read\"]");
+        let pending = || -> Value { serde_json::from_str(&read(root, plugins::PENDING)).unwrap() };
+        let done = told(root, &["plugin", "y", "", "y"]);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("  当前状态：已批准并启用"));
+        assert_eq!(pending()["selected_plugins"], json!(["monitor"]));
+        let done = told(root, &["plugin", "n", "y"]);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("Plugin 待应用：全部关闭"));
+        assert_eq!(pending()["selected_plugins"], json!([]));
+
+        // The Host approved less than the manifest asks for now.
+        fs::remove_file(root.join(plugins::PENDING)).unwrap();
+        declare("[\"web.read\", \"web.search\"]");
+        let done = told(root, &["plugin", "y", "", "y"]);
+        assert!(done.output.contains("! 插件权限或 Manifest 已变化"));
+        assert_eq!(pending()["selected_plugins"], json!([]));
+    }
+
+    #[test]
+    fn a_deployment_that_a_change_would_harm_is_refused_before_any_question() {
+        let refused = |root: &Path, word: &str| {
+            let done = told(root, &[]);
+            assert_eq!((done.code, done.prompts.len()), (1, 0));
+            assert!(done.output.contains(word), "{}", done.output);
+        };
+        let work = set_up();
+        let root = work.path();
+        fs::write(root.join("data/yuki.db"), "python").unwrap();
+        refused(root, "还没有完成升级");
+        fs::write(root.join("data/.python-upgrade.json"), "{}").unwrap();
+        assert_eq!(told(root, &[""]).code, 2);
+        let env = read(root, ".env");
+        let elsewhere = env.replace(desktop::MODELS, "mine/models.toml");
+        fs::write(root.join(".env"), elsewhere).unwrap();
+        refused(root, "MODEL_PROFILES_FILE 仍指向旧路径");
+        fs::write(root.join(".env"), env).unwrap();
+        #[cfg(unix)]
+        {
+            fs::hard_link(root.join(".env"), root.join("other")).unwrap();
+            refused(root, "别的硬链接");
+        }
+    }
+
+    #[test]
+    fn an_upgraded_deployment_changes_the_model_file_its_host_reads() {
+        let work = set_up();
+        let root = work.path();
+        let converted = "webui-config/yuki-core/model_profiles.toml";
+        fs::create_dir(root.join("webui-config/yuki-core")).unwrap();
+        let models = read(root, desktop::MODELS);
+        fs::write(root.join(converted), &models).unwrap();
+        let done = told(root, &["web", "native", "y"]);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert_eq!(read(root, desktop::MODELS), models);
+        assert!(read(root, converted).contains("\nsearch_backend = \"model\"\n"));
+        assert_eq!(read(&backups(root)[0], converted), models);
     }
 
     // Upstream: test_setup_cancel_does_not_initialize_the_user_soul.
@@ -1007,6 +1666,172 @@ mod tests {
                 BTreeSet::from([".env.example", "config"].map(String::from))
             );
         }
+    }
+
+    /// Run the setup with something that happens after its last yes, while the model is asked.
+    fn meanwhile(root: &Path, act: &dyn Fn()) -> Told {
+        let mut script = Script {
+            answers: with(&["y", "", "", "y", "y"]).into_iter().collect(),
+            ..Script::default()
+        };
+        let mut output = Vec::new();
+        let place = Place {
+            root,
+            check: &|_| {
+                act();
+                Value::Null
+            },
+            verify: &|_, _, _| Ok(json!({"ok":true})),
+            plugins: &|| Err("not asked".into()),
+        };
+        let code = run(&place, &mut Terminal::new(false, &mut script, &mut output));
+        Told {
+            code,
+            output: String::from_utf8(output).unwrap(),
+            prompts: script.prompts,
+            requests: 0,
+        }
+    }
+
+    #[test]
+    fn what_another_setup_wrote_meanwhile_is_not_overwritten() {
+        for name in [".env", "data/platforms.secrets.json"] {
+            let work = deployment();
+            let root = work.path();
+            let done = meanwhile(root, &|| {
+                fs::create_dir_all(root.join("data")).unwrap();
+                fs::write(root.join(name), "{}").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let private = fs::Permissions::from_mode(0o600);
+                    fs::set_permissions(root.join(name), private).unwrap();
+                }
+            });
+            assert_eq!(done.code, 1, "{}", done.output);
+            assert_eq!(read(root, name), "{}");
+            // Nothing of the pair, the persona or the model file without .env.
+            for other in ["data/platforms.toml", "character/SOUL.md", desktop::MODELS] {
+                assert!(!root.join(other).exists(), "{name}: {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_installation_that_was_stopped_is_finished_without_a_question() {
+        let work = deployment();
+        let root = work.path();
+        let new = |name: &str, after: &str| change::File {
+            name: name.into(),
+            before: None,
+            after: after.into(),
+            mode: 0o600,
+            backed: false,
+        };
+        let files = [new(desktop::MODELS, "models"), new(".env", "KEY=new\n")];
+        change::stopped(root, &files);
+        let done = told(root, &[]);
+        assert_eq!((done.code, done.prompts.len()), (0, 0), "{}", done.output);
+        assert_eq!(read(root, ".env"), "KEY=new\n");
+        assert_eq!(read(root, desktop::MODELS), "models");
+    }
+
+    // Upstream: model_profiles_use_flash gives the first answer of the page.
+    #[test]
+    fn a_model_file_that_is_kept_decides_about_the_auxiliary_model() {
+        let work = deployment();
+        let root = work.path();
+        let mut answers = vec![
+            "openai_compatible",
+            "https://api.example.com/v1",
+            "test-model",
+            "y",
+            "y",
+            "small",
+        ];
+        let rest = PLAIN[4..].iter().copied().chain(["", "", "", "y"]);
+        answers.extend(rest.clone());
+        assert_eq!(told(root, &answers).code, 0);
+        fs::remove_file(root.join(".env")).unwrap();
+        // The first answer is refused, the second is the one that Enter gives.
+        let mut again = answers[..3].to_vec();
+        again.extend(["n", "", "y", "small"]);
+        again.extend(rest);
+        let done = told(root, &again);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("它的辅助任务模型是开启的"));
+        let env = Document::load(root).unwrap().values();
+        assert_eq!(env.get("LLM_FLASH_MODEL"), "small");
+    }
+
+    #[test]
+    fn a_search_that_finds_no_address_is_not_shown_as_on() {
+        for (provider, on) in [("groq", false), ("deepseek", true)] {
+            let work = deployment();
+            let mut answers = with(&["", "", "", "y"]);
+            answers[0] = provider;
+            answers[5] = "native";
+            let done = told(work.path(), &answers);
+            assert_eq!(done.code, 0, "{}", done.output);
+            assert_eq!(done.output.contains("✓ Web：开启"), on, "{provider}");
+            assert_eq!(done.output.contains(NO_SEARCH), !on, "{provider}");
+        }
+    }
+
+    #[test]
+    fn a_retired_search_mode_is_shown_as_off() {
+        let work = set_up();
+        let root = work.path();
+        let env = read(root, ".env").replace("WEB_MODE=disabled", "WEB_MODE=tavily");
+        assert!(env.contains("WEB_MODE=tavily"));
+        fs::write(root.join(".env"), env).unwrap();
+        let done = told(root, &["plugin", "y", "n"]);
+        assert_eq!(done.code, 2, "{}", done.output);
+        assert!(done.output.contains("○ Web：关闭"), "{}", done.output);
+    }
+
+    #[test]
+    fn a_model_that_was_not_filled_in_is_named_as_upstream_names_it() {
+        let work = deployment();
+        let mut answers = vec![
+            "openai_compatible",
+            "https://api.example.com/v1",
+            "replace-with-model-name",
+        ];
+        answers.extend(with(&["", "", "", "y"]));
+        let done = told(work.path(), &answers);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("× 基础配置不完整：LLM_MODEL"));
+    }
+
+    #[test]
+    fn a_choice_of_plugins_that_is_there_stays_when_none_is_made() {
+        let work = deployment();
+        let root = work.path();
+        fs::create_dir_all(root.join("data/setup")).unwrap();
+        fs::write(root.join(plugins::PENDING), "theirs").unwrap();
+        let done = told(root, &with(&["", "", "", "y"]));
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert_eq!(read(root, plugins::PENDING), "theirs");
+    }
+
+    // The original's Compose file names this pair, and the Host reads no other while it is there.
+    #[test]
+    fn a_first_installation_changes_the_platform_pair_its_host_reads() {
+        let work = deployment();
+        let root = work.path();
+        fs::write(root.join("docker-compose.yml"), "services: {}\n").unwrap();
+        fs::create_dir(root.join("webui-config")).unwrap();
+        fs::write(
+            root.join("webui-config/platforms.toml"),
+            "[telegram]\nenabled = true\n",
+        )
+        .unwrap();
+        let done = told(root, &with(&["n", "", "", "y"]));
+        assert_eq!(done.code, 0, "{}", done.output);
+        let saved: Value = toml::from_str(&read(root, "webui-config/platforms.toml")).unwrap();
+        assert_eq!(saved, json!({"telegram":{"enabled":false}}));
+        assert!(!root.join("data/platforms.toml").exists());
     }
 
     #[test]
@@ -1099,7 +1924,7 @@ mod tests {
             values.set("SNOWLUMA_IMAGE", "own/snowluma:1");
             values.set("SNOWLUMA_VNC_PASSWORD", "long-enough");
             values.set(name, value);
-            check_gateway(&values)
+            check_gateway(&values).map_err(Stop::from)
         };
         assert_eq!(given("SNOWLUMA_MEMORY_LIMIT", "4g"), Ok(()));
         for (name, value) in [
@@ -1107,6 +1932,7 @@ mod tests {
             ("SNOWLUMA_VNC_PASSWORD", "short"),
             ("SNOWLUMA_WEBUI_HOST_PORT", "70000"),
             ("SNOWLUMA_UID", "-1"),
+            ("SNOWLUMA_UID", "+1"),
             ("SNOWLUMA_EXTRA_QQ_HOMES", "/root"),
             ("SNOWLUMA_EXTRA_QQ_HOMES", "/app/qq-accounts/../x"),
             ("SNOWLUMA_MEMORY_LIMIT", "much"),
@@ -1128,6 +1954,12 @@ mod tests {
             "id = \"monitor\"\nname = \"Monitor\"\nversion = \"1.0.0\"\ndescription = \"d\"\nentrypoint = \"m:P\"\nplugin_api = \"10.0\"\nyuki_requires = \">=4.0.0,<5.0\"\npermissions = [\"web.read\"]\n",
         )
         .unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        fs::write(
+            root.join("data/yuki.toml"),
+            "[[plugins]]\nid = \"monitor\"\nnamespace = \"mine.monitor\"\nprogram = \"p\"\ngrants = [\"web.read\"]\n",
+        )
+        .unwrap();
         let answers = [
             "qwen", "", "main", "y", "y", "small", "y", "", "", "native", "n", "y", "enable", "y",
             "UTC", "n", "", "", "", "y",
@@ -1138,10 +1970,11 @@ mod tests {
         assert!(done.output.contains("yuki setup apply-pending"));
         let pending: Value =
             serde_json::from_slice(&fs::read(root.join(plugins::PENDING)).unwrap()).unwrap();
-        assert_eq!(
-            pending,
-            json!({"schema_version":1,"selected_plugins":["monitor"]})
-        );
+        assert_eq!(pending["schema_version"], 1);
+        assert_eq!(pending["selected_plugins"], json!(["monitor"]));
+        let reviewed = &pending["reviewed"]["monitor"];
+        assert_eq!(reviewed["permissions"], json!(["web.read"]));
+        assert_eq!(reviewed["manifest"].as_str().map(str::len), Some(64));
         let env = Document::load(root).unwrap().values();
         for (name, value) in [
             (

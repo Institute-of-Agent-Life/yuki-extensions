@@ -1,5 +1,5 @@
 //! `verify`: wait for the Bot's own health report, then hold it to this release.
-use super::RELEASE;
+use super::{RELEASE, environment::Values, terminal::Terminal, wizard};
 use crate::Error;
 use serde_json::Value;
 use std::{
@@ -40,7 +40,42 @@ fn matches_release(report: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn verify(url: &str, limit: Duration) -> Result<(), Error> {
+/// Upstream's list of what runs. `auxiliary` and `values` are the deployment's; the rest is the Bot's own report.
+pub(super) fn show(ui: &mut Terminal, report: &Value, auxiliary: bool, values: &Values) {
+    let told = |name: &str| report[name].as_str().unwrap_or("unknown").to_owned();
+    ui.title("Yuki 部署状态");
+    ui.success(&format!("Yuki 版本：{}", told("version")));
+    ui.success(&format!("Bot 状态：{}", told("status")));
+    ui.success(&format!("数据库：{}", told("database")));
+    let mut enabled = if auxiliary { vec!["Flash"] } else { Vec::new() };
+    for (name, label) in [
+        ("memory_embedding_enabled", "Embedding"),
+        ("web_configured", "Web"),
+        ("vision_configured", "Vision"),
+        ("plugin_system_enabled", "Plugin"),
+        ("automation_enabled", "Automation"),
+    ] {
+        if report[name] == true {
+            enabled.push(label);
+        }
+    }
+    let enabled = if enabled.is_empty() {
+        "仅基础功能".to_owned()
+    } else {
+        enabled.join(", ")
+    };
+    ui.info(&format!("已启用功能：{enabled}"));
+    if wizard::profiles(values).contains("snowluma") {
+        let port = match values.get("SNOWLUMA_WEBUI_HOST_PORT").trim() {
+            "" => "5099",
+            port => port,
+        };
+        ui.info(&format!("SnowLuma WebUI：http://127.0.0.1:{port}"));
+        ui.info("QQ 登录扫码：在 Yuki Desktop 的电脑窗口选择「QQ 登入」。");
+    }
+}
+
+pub(super) fn verify(url: &str, limit: Duration) -> Result<Value, Error> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("--health-url 只支持 http 或 https 地址".into());
     }
@@ -53,7 +88,8 @@ pub(super) fn verify(url: &str, limit: Duration) -> Result<(), Error> {
         };
         super::http::send(&request, Duration::from_secs(3))
     })?;
-    matches_release(&report)
+    matches_release(&report)?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -79,6 +115,31 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("unavailable"));
+    }
+
+    #[test]
+    fn the_list_names_what_is_on_and_how_qq_signs_in() {
+        let shown = |report: &Value, auxiliary: bool, values: &Values| {
+            let mut script = super::super::terminal::tests::Script::default();
+            let mut output = Vec::new();
+            let mut ui = Terminal::new(false, &mut script, &mut output);
+            show(&mut ui, report, auxiliary, values);
+            String::from_utf8(output).unwrap()
+        };
+        let mut report = json!({"status":"ok","version":RELEASE,"database":"ok"});
+        let mut values = Values::default();
+        assert_eq!(
+            shown(&report, false, &values),
+            "Yuki 部署状态\n✓ Yuki 版本：4.2.1\n✓ Bot 状态：ok\n✓ 数据库：ok\ni 已启用功能：仅基础功能\n"
+        );
+        report["web_configured"] = json!(true);
+        report["vision_configured"] = json!(false);
+        report["automation_enabled"] = json!(true);
+        values.set("COMPOSE_PROFILES", "external,snowluma");
+        let list = shown(&report, true, &values);
+        assert!(list.contains("i 已启用功能：Flash, Web, Automation\n"));
+        assert!(list.contains("SnowLuma WebUI：http://127.0.0.1:5099\n"));
+        assert!(list.ends_with("选择「QQ 登入」。\n"));
     }
 
     #[test]
