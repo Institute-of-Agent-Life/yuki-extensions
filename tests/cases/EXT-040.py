@@ -144,9 +144,13 @@ def run(root, output):
     else:
         native = {"status": "not_run", "reason": "Requires YUKI_STABLE_BASE_ZIP for this platform"}
 
+    built = compose_out / "packages/yuki-setup"
+    _, upstream = deployment(root, output / "deployment", built if built.is_file() else None)
+
     return "setup-install.json", {
         "status": "BLOCKED",
         "card_status": "AWAITING_OPTIONAL_SERVICE_RUNTIME",
+        "deployment": upstream,
         "compose": compose,
         "native": native,
         "snowluma": {
@@ -162,3 +166,58 @@ def managed(root, output, binary=None):
     sys.path.insert(0, str(root / "ci/v4"))
     from manager_check import verify
     return "managed-updates.json", verify(root, output, ["040"], binary)
+
+
+def deployment(root, output, binary=None):
+    """Hand `yuki setup` the arguments upstream's install.sh and install.ps1 send it, on local directories only."""
+    output.mkdir(parents=True, exist_ok=True)
+    if binary is None:
+        package = output / "packages"
+        build(root, "yuki-setup", package)
+        binary = package / ("yuki-setup.exe" if os.name == "nt" else "yuki-setup")
+    binary = Path(binary).resolve()
+    work = output / "work"
+    work.mkdir()
+    # Nothing of this process's own settings may reach the actions.
+    clean = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR") if key in os.environ}
+
+    def setup(*args, body=None, env=None, code=0):
+        r = subprocess.run([binary, *map(str, args)], input=None if body is None else json.dumps(body), text=True,
+                           encoding="utf-8", capture_output=True, timeout=120, cwd=work, env={**clean, **(env or {})})
+        assert r.returncode == code, (args, r.returncode, r.stderr)
+        assert "fixture-secret" not in r.stdout + r.stderr, f"{args[0]} printed a credential"
+        return r
+
+    def tree(folder):
+        return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+    scenes = {}
+    for scene in (platforms_scene,):
+        scenes[scene.__name__.removesuffix("_scene")] = scene(work, setup, tree)
+    return "setup-deployment.json", {"status": "PASS", "scenes": scenes}
+
+
+def platforms_scene(work, setup, tree):
+    place = work / "platforms"
+    (place / "data").mkdir(parents=True)
+    env = place / ".env"
+    env.write_text("# mine\nFEISHU_APP_ID=cli_lark\nFEISHU_APP_SECRET=fixture-secret-lark\n"
+                   "FEISHU_DOMAIN=https://open.larksuite.com\nCOMPOSE_PROFILES=snowluma\nUNKNOWN=kept\n", encoding="utf-8")
+    first = json.loads(setup("platforms-migrate", "--deployment-root", place).stdout)
+    assert first == {"migrated": ["lark"], "preserved": False, "snowluma_vnc_host": "snowluma"}
+    saved = tree(place)
+    assert json.loads(saved["data/platforms.secrets.json"]) == {
+        "version": 1, "keys": {"LARK_APP_SECRET": "fixture-secret-lark"}}
+    assert b"fixture-secret" not in saved["data/platforms.toml"]
+    assert b"# mine\n" in saved[".env"] and b"UNKNOWN=kept\n" in saved[".env"]
+    if os.name != "nt":
+        assert all((place / name).stat().st_mode & 0o777 == 0o600
+                   for name in (".env", "data/platforms.toml", "data/platforms.secrets.json"))
+    again = json.loads(setup("platforms-migrate", "--deployment-root", place).stdout)
+    assert again == {"migrated": [], "preserved": True} and tree(place) == saved
+    half = work / "platforms-half"
+    half.mkdir()
+    (half / ".env").write_text("FEISHU_APP_ID=cli_half\n", encoding="utf-8")
+    setup("platforms-migrate", "--deployment-root", half, code=1)
+    assert set(tree(half)) == {".env"}
+    return {"first": first, "again": again, "unpaired": "refused, nothing written"}
