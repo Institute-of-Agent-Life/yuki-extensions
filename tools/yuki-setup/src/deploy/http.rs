@@ -1,4 +1,7 @@
-//! The little HTTP that setup needs to reach its own Bot: one plain request to one address.
+//! The little HTTP that setup needs to reach its own Bot: one plain request to one address. An
+//! https address goes through yuki-core. A credential never leaves this machine in clear text.
+use super::host::Core;
+use serde_json::json;
 use std::{
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -42,6 +45,30 @@ fn target(url: &str) -> io::Result<(String, &str)> {
         format!("{authority}:80")
     };
     Ok((address, path))
+}
+
+/// Whether an `host:port` authority is this machine by itself, whatever a resolver says.
+fn local(address: &str) -> bool {
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn through(core: &Core, request: &Request, limit: Duration) -> io::Result<(u16, Vec<u8>)> {
+    let wanted = json!({"method":request.method,"url":request.url,"bearer":request.bearer,
+        "body":request.body,"timeout_seconds":limit.as_secs_f64()});
+    let reply = core.ask("https-request", &wanted.to_string())?;
+    let status = reply["status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok())
+        .ok_or_else(|| invalid("invalid reply"))?;
+    let body = reply["body"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid reply"))?;
+    Ok((status, body.as_bytes().to_vec()))
 }
 
 fn chunked(mut rest: &[u8]) -> io::Result<Option<Vec<u8>>> {
@@ -117,8 +144,16 @@ fn left(end: Instant) -> io::Result<Duration> {
 /// Send one request and read its whole reply within `limit`. Any error means that the reply is
 /// unknown, never that the request had no effect.
 pub(super) fn send(request: &Request, limit: Duration) -> io::Result<(u16, Vec<u8>)> {
+    if request.url.starts_with("https://") {
+        return through(&Core::installed(), request, limit);
+    }
     let end = Instant::now() + limit;
     let (address, path) = target(request.url)?;
+    if request.bearer.is_some() && !local(&address) {
+        return Err(invalid(
+            "the operator credential is sent only over https or to this machine",
+        ));
+    }
     let mut head = format!(
         "{} {path} HTTP/1.1\r\nHost: {address}\r\nAccept: application/json\r\nConnection: close\r\n",
         request.method
@@ -198,6 +233,66 @@ mod tests {
         ] {
             assert!(target(url).is_err(), "{url:?}");
         }
+    }
+
+    #[test]
+    fn a_credential_goes_in_clear_text_only_to_this_machine() {
+        for (address, expected) in [
+            ("127.0.0.1:8080", true),
+            ("[::1]:80", true),
+            ("LocalHost:80", true),
+            ("bot:8080", false),
+            ("192.168.1.2:80", false),
+            ("localhost.example:80", false),
+            ("127.0.0.1.example:80", false),
+        ] {
+            assert_eq!(local(address), expected, "{address}");
+        }
+        let request = Request {
+            method: "GET",
+            url: "http://192.0.2.1/admin/v1/health",
+            bearer: Some("private-word"),
+            body: None,
+        };
+        let error = send(&request, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("private-word"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_https_address_is_reached_through_the_core_and_nothing_shows_in_its_arguments() {
+        let work = tempfile::tempdir().unwrap();
+        let seen = work.path().join("seen");
+        let request = Request {
+            method: "POST",
+            url: "https://bot.example/admin/v1/persons",
+            bearer: Some("private-word"),
+            body: Some("{}".into()),
+        };
+        let core = Core::script(
+            work.path(),
+            &format!(
+                "echo \"$*\" > '{0}.args'\ncat > '{0}'\necho '{{\"status\":409,\"body\":\"{{}}\"}}'\n",
+                seen.display()
+            ),
+        );
+        let limit = Duration::from_secs(5);
+        assert_eq!(
+            through(&core, &request, limit).unwrap(),
+            (409, b"{}".to_vec())
+        );
+        let arguments = std::fs::read_to_string(work.path().join("seen.args")).unwrap();
+        assert_eq!(arguments.trim(), "https-request");
+        let asked: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&seen).unwrap()).unwrap();
+        assert_eq!(
+            asked,
+            json!({"method":"POST","url":request.url,"bearer":"private-word","body":"{}",
+                "timeout_seconds":5.0})
+        );
+        let core = Core::script(work.path(), "cat > /dev/null\nexit 1\n");
+        assert!(through(&core, &request, limit).is_err());
     }
 
     #[test]

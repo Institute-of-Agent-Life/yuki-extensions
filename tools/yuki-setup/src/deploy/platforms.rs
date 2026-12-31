@@ -3,6 +3,7 @@
 //! pair the Host reads: `data/platforms.toml` and `data/platforms.secrets.json`. A pair that
 //! upstream 4.2 already saved in `webui-config/` is copied there instead.
 use super::{
+    add,
     environment::{Document, Values},
     owner, write,
 };
@@ -33,6 +34,27 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, Error> {
         Ok(_) => Err("平台文档不是普通文件或过大".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// The Host opens the credentials only as one private file, and would not start otherwise.
+fn check_private(path: &Path) -> Result<(), Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1 && meta.mode() & 0o077 == 0
+    };
+    #[cfg(not(unix))]
+    let private = true;
+    if meta.is_file() && private {
+        Ok(())
+    } else {
+        Err("data/platforms.secrets.json 必须是只有所有者能读写（0600）且没有其他链接的普通文件；未做任何修改".into())
     }
 }
 
@@ -147,6 +169,7 @@ fn move_document(root: &Path, process: &dyn Fn(&str) -> Option<String>) -> Resul
     let present = |path: &Path| fs::symlink_metadata(path).is_ok();
     let kept = || Ok(json!({"migrated":[],"preserved":true}));
     let host = root.join("data");
+    check_private(&host.join(SECRETS))?;
     if present(&host.join(DOCUMENT)) {
         return kept();
     }
@@ -183,11 +206,18 @@ fn move_document(root: &Path, process: &dyn Fn(&str) -> Option<String>) -> Resul
         return kept();
     }
     let account = owner(if host.is_dir() { &host } else { root })?;
+    let publish = |name: &str, content: &[u8]| -> Result<(), Error> {
+        if add(&host.join(name), content, 0o600, account)? {
+            Ok(())
+        } else {
+            Err(format!("data/{name} 刚被另一个程序写入，已保留；请重跑").into())
+        }
+    };
     if let Some(secrets) = bundle.secrets.as_deref().filter(|_| !held) {
-        write(&host.join(SECRETS), secrets, 0o600, account)?;
+        publish(SECRETS, secrets)?;
     }
     if let Some(document) = &bundle.document {
-        write(&host.join(DOCUMENT), document, 0o600, account)?;
+        publish(DOCUMENT, document)?;
     }
     let mut result = json!({"migrated":names,"preserved":copied});
     if copied {
@@ -215,10 +245,12 @@ pub(super) fn migrate(
         let values = document.values();
         // Desktop's "QQ 登入" follows this setting; an upgrade must not make it disappear.
         if uses_snowluma(&values) && values.get("SNOWLUMA_VNC_HOST").trim().is_empty() {
-            let mut updates = Values::default();
-            updates.set("SNOWLUMA_VNC_HOST", "snowluma");
+            let changed = document.with("SNOWLUMA_VNC_HOST", "snowluma");
             let account = owner(&path)?;
-            write(&path, document.merge(&updates).as_bytes(), 0o600, account)?;
+            if !document.current(&path) {
+                return Err(".env 刚被另一个程序修改，已保留；请重跑".into());
+            }
+            write(&path, changed.as_bytes(), 0o600, account)?;
             result["snowluma_vnc_host"] = json!("snowluma");
         }
     }
@@ -322,11 +354,50 @@ mod tests {
         assert_eq!(result["migrated"], json!(["telegram"]));
         assert!(host.join(DOCUMENT).is_file());
         fs::remove_file(host.join(DOCUMENT)).unwrap();
+        // Written over the private file, so its mode stays.
         fs::write(host.join(SECRETS), "{}").unwrap();
         let result = migrate(work.path(), &none).unwrap();
         assert_eq!(result, json!({"migrated":[],"preserved":true}));
         assert_eq!(fs::read(host.join(SECRETS)).unwrap(), b"{}");
         assert!(!host.join(DOCUMENT).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_credential_file_the_host_would_refuse_is_named_and_nothing_is_written() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let work = deployment("TELEGRAM_BOT_TOKEN=token\n");
+        let secrets = work.path().join("data").join(SECRETS);
+        let other = work.path().join("other");
+        fs::write(&other, "{}").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        let refused = || {
+            let error = migrate(work.path(), &none).unwrap_err().to_string();
+            assert!(error.contains(SECRETS), "{error}");
+            assert_eq!(fs::read_dir(work.path().join("data")).unwrap().count(), 1);
+            assert_eq!(fs::read(&other).unwrap(), b"{}");
+            fs::remove_file(&secrets).unwrap();
+        };
+        fs::write(&secrets, "{}").unwrap();
+        fs::set_permissions(&secrets, fs::Permissions::from_mode(0o644)).unwrap();
+        refused();
+        symlink(&other, &secrets).unwrap();
+        refused();
+        fs::hard_link(&other, &secrets).unwrap();
+        refused();
+        migrate(work.path(), &none).unwrap();
+        assert!(sections(work.path()).get("telegram").is_some());
+    }
+
+    #[test]
+    fn adding_the_qq_login_changes_nothing_else_in_env() {
+        let env = "COMPOSE_PROFILES=snowluma\nNOTE='first\nBOT_DISPLAY_NAME=inside\nlast'\nSYSTEM_PROMPT=mine\n";
+        let work = deployment(env);
+        migrate(work.path(), &none).unwrap();
+        assert_eq!(
+            fs::read_to_string(work.path().join(".env")).unwrap(),
+            format!("{env}\nSNOWLUMA_VNC_HOST=snowluma\n")
+        );
     }
 
     // Upstream: test_platform_migration_keeps_qq_login_of_the_bundled_snowluma.

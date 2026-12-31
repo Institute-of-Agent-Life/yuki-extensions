@@ -41,8 +41,8 @@ fn matches_release(report: &Value) -> Result<(), Error> {
 }
 
 pub(super) fn verify(url: &str, limit: Duration) -> Result<(), Error> {
-    if !url.starts_with("http://") {
-        return Err("--health-url 只支持 http 地址".into());
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("--health-url 只支持 http 或 https 地址".into());
     }
     let report = wait(limit, Duration::from_secs(2), &|| {
         let request = super::http::Request {

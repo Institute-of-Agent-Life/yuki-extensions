@@ -25,6 +25,12 @@ impl Values {
             .map_or("", |(_, value)| value)
     }
 
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
     pub(super) fn set(&mut self, name: &str, value: &str) {
         match self.0.iter_mut().find(|(key, _)| key == name) {
             Some((_, old)) => *old = value.to_owned(),
@@ -33,7 +39,12 @@ impl Values {
     }
 }
 
-pub(super) struct Document(Vec<String>);
+/// Lines, except that an assignment whose quoted value spans several lines is one entry: a line
+/// inside it that looks like a setting is not one.
+pub(super) struct Document {
+    text: String,
+    entries: Vec<String>,
+}
 
 /// The indentation with any `export`, the key and everything after `=`.
 fn assignment(line: &str) -> Option<(&str, &str, &str)> {
@@ -85,7 +96,9 @@ fn decode(raw: &str) -> String {
             .and_then(|rest| rest.strip_suffix(quote))
     };
     if let Some(text) = inner('"') {
-        return serde_json::from_str(value).unwrap_or_else(|_| text.to_owned());
+        // JSON has the same escapes, but writes a line break as one.
+        return serde_json::from_str(&value.replace('\n', "\\n"))
+            .unwrap_or_else(|_| text.to_owned());
     }
     inner('\'').unwrap_or(value).to_owned()
 }
@@ -116,17 +129,21 @@ fn closes(text: &str, quote: char) -> bool {
     false
 }
 
-/// The raw value of a retired role setting; a dotenv file may have blanks before the `=`.
-fn retired(line: &str) -> Option<&str> {
+/// The name and raw value of a setting; a dotenv file may have blanks before the `=`.
+fn named(line: &str) -> Option<(&str, &str)> {
     let body = line.trim_start();
     let body = body
         .strip_prefix("export")
         .filter(|rest| rest.starts_with(char::is_whitespace))
         .map_or(body, str::trim_start);
     let (key, raw) = body.split_once('=')?;
-    RETIRED
-        .contains(&key.trim_end().to_ascii_uppercase().as_str())
-        .then_some(raw)
+    let key = key.trim_end();
+    (!key.is_empty() && !key.contains(|c: char| c == '#' || c.is_whitespace()))
+        .then_some((key, raw))
+}
+
+fn retired(entry: &str) -> bool {
+    named(entry).is_some_and(|(key, _)| RETIRED.contains(&key.to_ascii_uppercase().as_str()))
 }
 
 impl Document {
@@ -146,40 +163,54 @@ impl Document {
     }
 
     pub(super) fn new(text: &str) -> Self {
-        Self(text.lines().map(str::to_owned).collect())
+        let lines: Vec<&str> = text.lines().collect();
+        let mut entries = Vec::new();
+        let mut index = 0;
+        while let Some(line) = lines.get(index) {
+            let mut end = index + 1;
+            if let Some(value) = named(line).map(|(_, raw)| raw.trim_start())
+                && let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
+                && !closes(&value[1..], quote)
+                && let Some(more) = lines[end..].iter().position(|line| closes(line, quote))
+            {
+                end += more + 1;
+            }
+            entries.push(lines[index..end].join("\n"));
+            index = end;
+        }
+        Self {
+            text: text.to_owned(),
+            entries,
+        }
+    }
+
+    /// Whether the file still holds what was read, so that replacing it loses nobody's change.
+    pub(super) fn current(&self, path: &Path) -> bool {
+        fs::read_to_string(path).is_ok_and(|text| text == self.text)
     }
 
     /// The last assignment of a key wins.
     pub(super) fn values(&self) -> Values {
         let mut values = Values::default();
-        for (_, key, raw) in self.0.iter().filter_map(|line| assignment(line)) {
+        for (_, key, raw) in self.entries.iter().filter_map(|line| assignment(line)) {
             values.set(&key.to_ascii_uppercase(), &decode(raw));
         }
         values
     }
 
-    /// The lines without retired role settings, whose quoted values may span several lines.
-    fn retained(&self) -> Vec<&str> {
-        let mut kept = Vec::new();
-        let mut index = 0;
-        while let Some(line) = self.0.get(index) {
-            index += 1;
-            let Some(raw) = retired(line) else {
-                kept.push(line.as_str());
-                continue;
-            };
-            let value = raw.trim_start();
-            if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
-                && !closes(&value[1..], quote)
-                && let Some(end) = self.0[index..].iter().position(|line| closes(line, quote))
-            {
-                index += end + 1;
-            }
-        }
-        kept
+    /// The first installation's file: every update, without the retired role settings.
+    pub(super) fn merge(&self, updates: &Values) -> String {
+        Self::render(updates, self.entries.iter().filter(|entry| !retired(entry)))
     }
 
-    pub(super) fn merge(&self, updates: &Values) -> String {
+    /// The same file with one setting given a value. Every other entry stays.
+    pub(super) fn with(&self, name: &str, value: &str) -> String {
+        let mut updates = Values::default();
+        updates.set(name, value);
+        Self::render(&updates, self.entries.iter())
+    }
+
+    fn render<'a>(updates: &Values, entries: impl Iterator<Item = &'a String>) -> String {
         let updates: Vec<_> = updates
             .0
             .iter()
@@ -187,7 +218,7 @@ impl Document {
             .collect();
         let mut written: Vec<&str> = Vec::new();
         let mut output: Vec<String> = Vec::new();
-        for line in self.retained() {
+        for line in entries {
             let found = assignment(line).and_then(|(prefix, key, raw)| {
                 let name = key.to_ascii_uppercase();
                 let (updated, value) = updates.iter().find(|(updated, _)| *updated == name)?;
@@ -252,6 +283,30 @@ mod tests {
             Document::new(source).merge(&updates),
             "# note\nA=\"two words\"  # why\n export B=2\nUNKNOWN='x y'\n\nNEW=9\n"
         );
+    }
+
+    #[test]
+    fn a_line_inside_a_quoted_value_is_not_a_setting() {
+        let source =
+            "NOTE=\"first\nBOT_DISPLAY_NAME=inside\nA=inside\n\"  # why\nA=1\nSYSTEM_PROMPT=mine\n";
+        let document = Document::new(source);
+        let values = document.values();
+        assert_eq!(values.get("A"), "1");
+        assert_eq!(values.get("BOT_DISPLAY_NAME"), "");
+        assert_eq!(
+            values.get("NOTE"),
+            "first\nBOT_DISPLAY_NAME=inside\nA=inside\n"
+        );
+        let mut updates = Values::default();
+        updates.set("A", "2");
+        assert_eq!(
+            document.merge(&updates),
+            source
+                .replace("A=1\n", "A=2\n")
+                .replace("SYSTEM_PROMPT=mine\n", "")
+        );
+        // Outside the first installation a retired setting is not this program's to remove.
+        assert_eq!(document.with("B", "3"), format!("{source}\nB=3\n"));
     }
 
     // Upstream: test_setup_removes_retired_role_sources_including_multiline_values.

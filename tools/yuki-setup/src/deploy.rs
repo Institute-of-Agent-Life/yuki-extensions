@@ -1,10 +1,12 @@
 //! `yuki setup <action>` for the Compose deployment that install.sh and install.ps1 create.
 //! The files written here are the ones the Rust Host opens: its data directory is `data/`, so
-//! SOUL.md, yuki.toml and platforms.toml live there, beside the .env that Compose reads.
+//! yuki.toml and platforms.toml live there, beside the .env that Compose reads. The persona is the
+//! one file SOUL_FILE names.
 //! No message carries a value from .env, stdin or a secret file.
 mod desktop;
 mod environment;
 mod health;
+mod host;
 mod http;
 #[cfg(unix)]
 mod manager;
@@ -215,18 +217,20 @@ fn act(options: &Options) -> Result<i32, Error> {
         Ok(0)
     };
     match options.action.as_str() {
-        "desktop-configure" => done(desktop::configure(&options.root, &stdin()?)?),
-        "desktop-pair" => {
-            let result = desktop_pair(&options.root)?;
-            if result["code"].is_null() {
-                eprintln!(
-                    "配对码只显示一次，这个请求的配对码已经发出；请运行 sh deploy/pair.sh 取得新的"
-                );
-            }
-            done(result)
+        "desktop-configure" => {
+            let input = stdin()?;
+            let _held = lock(&options.root)?;
+            // One text request to the model just chosen, as upstream's setup sends it.
+            let check = |connection: &Value| {
+                host::Core::installed()
+                    .ask("check-model", &connection.to_string())
+                    .unwrap_or_default()
+            };
+            done(desktop::configure(&options.root, &input, &check)?)
         }
+        "desktop-pair" => done(desktop_pair(&options.root)?),
         "environment-check" => environment_check(options),
-        "platforms-migrate" => done(platforms::migrate(&options.root, &process)?),
+        "platforms-migrate" => done(migrate(&options.root, &host::Core::installed())?),
         "provider-presets" => {
             println!("{}", provider_presets(options.json)?);
             Ok(0)
@@ -272,8 +276,36 @@ fn owner(path: &Path) -> io::Result<Option<(u32, u32)>> {
     fs::metadata(path).map(|_| None)
 }
 
-/// Replace one file whole: a reader sees the previous bytes or all of the new ones.
-fn write(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
+/// Write a private file on Windows: its access list names this account and no other.
+#[cfg(windows)]
+fn private(path: &Path) -> io::Result<()> {
+    let account = format!(
+        "{}\\{}",
+        env::var("USERDOMAIN").unwrap_or_default(),
+        env::var("USERNAME").unwrap_or_default()
+    );
+    let done = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{account}:(F)"))
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if done.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "the file could not be made private to this Windows account",
+        ))
+    }
+}
+
+/// The whole of a file under a temporary name beside its own.
+fn stage(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> io::Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("file has no directory"))?;
@@ -281,6 +313,11 @@ fn write(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> i
     let mut file = tempfile::Builder::new()
         .prefix(".yuki-setup-")
         .tempfile_in(parent)?;
+    // Before the content, which may be a credential.
+    #[cfg(windows)]
+    if mode & 0o077 == 0 {
+        private(file.path())?;
+    }
     file.write_all(content)?;
     #[cfg(unix)]
     {
@@ -297,11 +334,106 @@ fn write(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> i
     #[cfg(not(unix))]
     let _ = (mode, owner);
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
-    // The new bytes are in place; some bind mounts refuse to sync a directory.
+    Ok(file)
+}
+
+/// The new name is in place; some bind mounts refuse to sync a directory.
+fn settle(path: &Path) {
     #[cfg(unix)]
-    let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
+    let _ = path
+        .parent()
+        .map(|parent| fs::File::open(parent).and_then(|directory| directory.sync_all()));
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Replace one file whole: a reader sees the previous bytes or all of the new ones.
+fn write(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
+    stage(path, content, mode, owner)?
+        .persist(path)
+        .map_err(|error| error.error)?;
+    settle(path);
     Ok(())
+}
+
+/// Publish a file whole where there is none. False when one is there, which stays as it is.
+fn add(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<bool> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Ok(false);
+    }
+    match stage(path, content, mode, owner)?.persist_noclobber(path) {
+        Ok(_) => {
+            settle(path);
+            Ok(true)
+        }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error),
+    }
+}
+
+/// One setup at a time in a deployment directory. The directory itself is locked, so nothing
+/// stays behind.
+#[cfg(unix)]
+fn lock(root: &Path) -> Result<fs::File, Error> {
+    let directory = fs::File::open(root).map_err(|_| "部署目录无法打开")?;
+    match directory.try_lock() {
+        Ok(()) => Ok(directory),
+        Err(fs::TryLockError::WouldBlock) => Err(BUSY.into()),
+        // Some shared folders have no locks. Files that must only be added still never replace one.
+        Err(fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
+            Ok(directory)
+        }
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Windows locks no directory: a file nobody else may open, gone when it is closed.
+#[cfg(windows)]
+fn lock(root: &Path) -> Result<fs::File, Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(DELETE_ON_CLOSE)
+        .open(root.join(".yuki-setup.lock"))
+        .map_err(|_| BUSY.into())
+}
+
+const BUSY: &str = "另一次 yuki setup 正在修改这个部署目录；等它结束后重跑";
+
+/// Have yuki-core take over a Python Yuki's data, or name what it cannot carry over. Its answer
+/// comes before anything is written here.
+fn take_over(root: &Path, core: &host::Core) -> Result<Option<Value>, Error> {
+    let data = root.join("data");
+    if fs::symlink_metadata(data.join("yuki.db")).is_err() {
+        return Ok(None);
+    }
+    let settings = if root.join(".env").is_file() {
+        environment::Document::load(root)?.values()
+    } else {
+        environment::Values::default()
+    };
+    let arguments: [&std::ffi::OsStr; 5] = [
+        "--data".as_ref(),
+        data.as_os_str(),
+        "upgrade".as_ref(),
+        "--deployment-root".as_ref(),
+        root.as_os_str(),
+    ];
+    core.act(&arguments, &settings).map(Some)
+}
+
+fn migrate(root: &Path, core: &host::Core) -> Result<Value, Error> {
+    let _held = lock(root)?;
+    let upgrade = take_over(root, core)?;
+    let mut result = platforms::migrate(root, &process)?;
+    if let Some(upgrade) = upgrade {
+        result["upgrade"] = upgrade;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -356,6 +488,59 @@ mod tests {
         assert_eq!(
             text.lines().next(),
             Some("OpenAI\tresponses\thttps://api.openai.com/v1")
+        );
+    }
+
+    #[test]
+    fn an_added_file_never_replaces_one_and_a_directory_has_one_setup_at_a_time() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("new/file");
+        assert!(add(&path, b"first", 0o600, None).unwrap());
+        assert!(!add(&path, b"second", 0o600, None).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+        let held = lock(work.path()).unwrap();
+        assert_eq!(lock(work.path()).unwrap_err().to_string(), BUSY);
+        drop(held);
+        drop(lock(work.path()).unwrap());
+        assert_eq!(fs::read_dir(work.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_python_deployment_is_handed_to_the_core_before_anything_is_written() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("root");
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(
+            root.join(".env"),
+            "TELEGRAM_BOT_TOKEN=token\nYUKI_UPGRADE_HISTORY_ONLY=yes\n",
+        )
+        .unwrap();
+        let unused = host::Core::script(work.path(), "exit 9\n");
+        assert!(take_over(&root, &unused).unwrap().is_none());
+
+        fs::write(root.join("data/yuki.db"), "python").unwrap();
+        let refusing = host::Core::script(
+            work.path(),
+            "echo '{\"error\":\"persons 2\"}' >&2\nexit 1\n",
+        );
+        let error = migrate(&root, &refusing).unwrap_err().to_string();
+        assert_eq!(error, "persons 2");
+        assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
+
+        let taking = host::Core::script(
+            work.path(),
+            "printf '{\"arguments\":\"%s\",\"accepted\":\"%s\"}' \"$*\" \"$YUKI_UPGRADE_HISTORY_ONLY\"\n",
+        );
+        let result = migrate(&root, &taking).unwrap();
+        assert_eq!(result["migrated"], serde_json::json!(["telegram"]));
+        let root = root.display();
+        assert_eq!(
+            result["upgrade"],
+            serde_json::json!({"accepted":"yes",
+                "arguments":format!("--data {root}/data upgrade --deployment-root {root}")})
         );
     }
 

@@ -2,13 +2,12 @@
 //! Desktop send on stdin. Everything is checked before the first write. A file that exists is
 //! kept, and .env is written last, so an interrupted installation is finished by the same call.
 //!
-//! The Host reads data/yuki.toml, data/SOUL.md, webui-config/model_profiles.toml and
-//! config/control-operators.toml. .env and character/SOUL.md keep upstream's shape for Compose
-//! and the deployment scripts.
+//! The Host reads data/yuki.toml, webui-config/model_profiles.toml, config/control-operators.toml
+//! and the persona SOUL_FILE names, character/SOUL.md. .env keeps upstream's shape for Compose and
+//! the deployment scripts.
 use super::{
-    RELEASE,
+    RELEASE, add,
     environment::{Document, Values},
-    write,
 };
 use crate::Error;
 use serde::Deserialize;
@@ -17,6 +16,10 @@ use std::{fs, io, path::Path};
 
 const OPERATORS: &str = "config/control-operators.toml";
 const MODELS: &str = "webui-config/model_profiles.toml";
+/// The one persona file.
+const SOUL: &str = "character/SOUL.md";
+/// Where the Host kept it before SOUL_FILE counted. A copy there is kept and never merged.
+const COPY: &str = "data/SOUL.md";
 const TOKEN: &str = "YUKI_CONTROL_OPERATOR_TOKEN";
 
 /// Every task the Host routes; it refuses a file that leaves one out.
@@ -102,7 +105,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn uuid4() -> Result<String, Error> {
+pub(super) fn uuid4() -> Result<String, Error> {
     let mut bytes = random::<16>()?;
     bytes[6] = bytes[6] & 0x0f | 0x40;
     bytes[8] = bytes[8] & 0x3f | 0x80;
@@ -187,15 +190,18 @@ impl Answers {
         Ok(answers)
     }
 
-    fn models(&self) -> String {
-        let provider = self
-            .provider
+    fn provider(&self) -> &str {
+        self.provider
             .as_deref()
             .unwrap_or(match self.protocol.as_str() {
                 "anthropic_messages" => "anthropic",
                 "gemini" => "gemini",
                 _ => "openai_compatible",
-            });
+            })
+    }
+
+    fn models(&self) -> String {
+        let provider = self.provider();
         // Agent routes require tools.
         let mut capabilities = vec!["tools"];
         for name in &self.capabilities {
@@ -246,13 +252,6 @@ fn exists(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-fn create(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
-    if exists(path)? {
-        return Ok(());
-    }
-    write(path, content, mode, None)
 }
 
 /// The operator credential in .env and, unless a policy is already deployed, its policy.
@@ -331,11 +330,45 @@ fn host_settings(values: &Values) -> Result<String, Error> {
     ))
 }
 
-pub(super) fn configure(root: &Path, input: &str) -> Result<Value, Error> {
+/// A file an earlier run or the user left decides what the Host does. One that says something else
+/// than these answers would win over them in silence, so the installation stops and names it.
+fn agrees(root: &Path, name: &str, wanted: &str, keys: &[&[&str]]) -> Result<bool, Error> {
+    let path = root.join(name);
+    if !exists(&path)? {
+        return Ok(false);
+    }
+    // The parser's message may quote a value.
+    let found: toml::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .ok_or_else(|| format!("已有的 {name} 无法读取；未做任何修改"))?;
+    let wanted: toml::Value = toml::from_str(wanted)?;
+    let at = |document: &toml::Value, keys: &[&str]| {
+        keys.iter()
+            .try_fold(document.clone(), |value, key| value.get(*key).cloned())
+    };
+    for keys in keys {
+        if at(&found, keys) != at(&wanted, keys) {
+            return Err(format!(
+                "已有的 {name} 与这次的答案不一致（{}）；未做任何修改。用原来的答案重跑，或移走这个文件",
+                keys.join(".")
+            )
+            .into());
+        }
+    }
+    Ok(true)
+}
+
+/// `check` sends one text request to the model chosen here and gives upstream's report of it.
+pub(super) fn configure(
+    root: &Path,
+    input: &str,
+    check: &dyn Fn(&Value) -> Value,
+) -> Result<Value, Error> {
+    let answers = Answers::read(input)?;
     if root.join(".env").is_file() {
         return Ok(json!({"configured":true,"version":RELEASE,"preserved":true}));
     }
-    let answers = Answers::read(input)?;
     let document = Document::load(root)?;
     let mut values = document.values();
     for (name, value) in [
@@ -346,7 +379,7 @@ pub(super) fn configure(root: &Path, input: &str) -> Result<Value, Error> {
         ("LLM_API_KEY", answers.api_key.as_str()),
         ("LLM_MODEL", answers.model.trim()),
         ("MODEL_PROFILES_FILE", MODELS),
-        ("SOUL_FILE", "character/SOUL.md"),
+        ("SOUL_FILE", SOUL),
         ("WEB_MODE", "native"),
         ("MEMORY_EMBEDDING_ENABLED", "false"),
         ("VISION_ENABLED", "false"),
@@ -354,14 +387,36 @@ pub(super) fn configure(root: &Path, input: &str) -> Result<Value, Error> {
         values.set(name, value);
     }
     let policy = operator(root, &mut values)?;
-    let character = root.join("character/SOUL.md");
-    let soul = fs::read(if exists(&character)? {
-        character.clone()
-    } else {
-        root.join("config/SOUL.md")
-    })
-    .map_err(|_| "部署目录缺少 config/SOUL.md")?;
+    let character = root.join(SOUL);
+    let copy = root.join(COPY);
+    // The persona is one file. Its content comes from the first of these that is there.
+    let source = [character.clone(), copy.clone(), root.join("config/SOUL.md")]
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or("部署目录缺少 config/SOUL.md")?;
+    let soul = fs::read(source).map_err(|_| "SOUL.md 无法读取")?;
+    let models = answers.models();
     let settings = host_settings(&values)?;
+    let profile = |field| ["profiles", "primary_agent", field];
+    let known_models = agrees(
+        root,
+        MODELS,
+        &models,
+        &[
+            &["routes", "chat_agent"],
+            &profile("provider"),
+            &profile("protocol"),
+            &profile("base_url_env"),
+            &profile("api_key_env"),
+            &profile("model_env"),
+        ],
+    )?;
+    agrees(
+        root,
+        "data/yuki.toml",
+        &settings,
+        &[&["model_profiles_file"], &["operator_registry_file"]],
+    )?;
 
     for name in [
         "data",
@@ -373,20 +428,34 @@ pub(super) fn configure(root: &Path, input: &str) -> Result<Value, Error> {
     ] {
         fs::create_dir_all(root.join(name))?;
     }
-    create(&character, &soul, 0o640)?;
-    create(&root.join("data/SOUL.md"), &soul, 0o640)?;
-    create(&root.join(MODELS), answers.models().as_bytes(), 0o600)?;
+    add(&character, &soul, 0o640, None)?;
+    add(&root.join(MODELS), models.as_bytes(), 0o600, None)?;
     if let Some(policy) = policy {
-        create(&root.join(OPERATORS), policy.as_bytes(), 0o644)?;
+        add(&root.join(OPERATORS), policy.as_bytes(), 0o644, None)?;
     }
-    create(&root.join("data/yuki.toml"), settings.as_bytes(), 0o600)?;
-    write(
-        &root.join(".env"),
-        document.merge(&values).as_bytes(),
+    add(
+        &root.join("data/yuki.toml"),
+        settings.as_bytes(),
         0o600,
         None,
     )?;
-    let mut result = json!({"configured":true,"version":RELEASE,"connection_check":null});
+    let env = document.merge(&values);
+    if !add(&root.join(".env"), env.as_bytes(), 0o600, None)? {
+        return Err(".env 刚被另一个程序写入，已保留；请重跑".into());
+    }
+    // As upstream: a model file that was there before is not tried.
+    let connection = if known_models {
+        Value::Null
+    } else {
+        check(
+            &json!({"protocol":answers.protocol,"provider":answers.provider(),
+            "base_url":answers.base_url,"api_key":answers.api_key,"model":answers.model.trim()}),
+        )
+    };
+    let mut result = json!({"configured":true,"version":RELEASE,"connection_check":connection});
+    if copy.is_file() && fs::read(&copy).ok() != fs::read(&character).ok() {
+        result["different_persona_kept"] = json!(COPY);
+    }
     let ignored: Vec<_> = answers
         .capabilities
         .iter()
@@ -403,6 +472,10 @@ mod tests {
     use super::*;
 
     const KEY: &str = "isolated-local-test";
+
+    fn configure(root: &Path, input: &str) -> Result<Value, Error> {
+        super::configure(root, input, &|_| Value::Null)
+    }
 
     fn bundle() -> tempfile::TempDir {
         let work = tempfile::tempdir().unwrap();
@@ -426,17 +499,10 @@ mod tests {
     }
 
     fn files(root: &Path) -> Vec<(String, Vec<u8>)> {
-        [
-            ".env",
-            "character/SOUL.md",
-            "data/SOUL.md",
-            "data/yuki.toml",
-            MODELS,
-            OPERATORS,
-        ]
-        .into_iter()
-        .map(|name| (name.to_owned(), fs::read(root.join(name)).unwrap()))
-        .collect()
+        [".env", SOUL, "data/yuki.toml", MODELS, OPERATORS]
+            .into_iter()
+            .map(|name| (name.to_owned(), fs::read(root.join(name)).unwrap()))
+            .collect()
     }
 
     #[test]
@@ -454,6 +520,8 @@ mod tests {
         assert_eq!(values.get("AUTOMATION_ENABLED"), "true");
         assert_eq!(values.get("CONTROL_OPERATORS_FILE"), OPERATORS);
         assert!(values.get(TOKEN).len() >= 32);
+        assert_eq!(values.get("SOUL_FILE"), SOUL);
+        assert!(!root.join(COPY).exists());
 
         let models = table(&root.join(MODELS));
         assert_eq!(models["routes"].as_table().unwrap().len(), ROUTES.len());
@@ -507,16 +575,94 @@ mod tests {
         configure(root, &answers).unwrap();
         let before = files(root);
         fs::remove_file(root.join(".env")).unwrap();
-        fs::write(root.join("data/SOUL.md"), "edited").unwrap();
+        fs::write(root.join(SOUL), "edited").unwrap();
         configure(root, &answers).unwrap();
         for (name, content) in before {
             let now = fs::read(root.join(&name)).unwrap();
             match name.as_str() {
                 ".env" => assert!(!now.is_empty()),
-                "data/SOUL.md" => assert_eq!(now, b"edited"),
+                SOUL => assert_eq!(now, b"edited"),
                 _ => assert_eq!(now, content, "{name}"),
             }
         }
+    }
+
+    #[test]
+    fn a_file_that_contradicts_the_answers_stops_the_installation() {
+        let work = bundle();
+        let root = work.path();
+        let answers = body("https://api.example/v1", "first");
+        configure(root, &answers).unwrap();
+        fs::remove_file(root.join(".env")).unwrap();
+        let keyless = answers.replace(KEY, "");
+        let other = answers.replace("chat_completions", "gemini");
+        for input in [&keyless, &other] {
+            let error = configure(root, input).unwrap_err().to_string();
+            assert!(error.contains(MODELS) && !error.contains(KEY), "{error}");
+            assert!(!root.join(".env").exists());
+        }
+        let host = fs::read_to_string(root.join("data/yuki.toml")).unwrap();
+        let elsewhere = host.replace("model_profiles.toml\"", "other.toml\"");
+        assert_ne!(elsewhere, host);
+        fs::write(root.join("data/yuki.toml"), elsewhere).unwrap();
+        let error = configure(root, &answers).unwrap_err().to_string();
+        assert!(error.contains("data/yuki.toml"), "{error}");
+        fs::write(root.join("data/yuki.toml"), host).unwrap();
+        configure(root, &answers).unwrap();
+    }
+
+    #[test]
+    fn two_different_personas_are_both_kept_and_reported() {
+        let work = bundle();
+        let root = work.path();
+        for (name, text) in [(SOUL, "deployed"), (COPY, "from the Host")] {
+            fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            fs::write(root.join(name), text).unwrap();
+        }
+        let result = configure(root, &body("https://api.example/v1", "m")).unwrap();
+        assert_eq!(result["different_persona_kept"], COPY);
+        assert_eq!(fs::read(root.join(SOUL)).unwrap(), b"deployed");
+        assert_eq!(fs::read(root.join(COPY)).unwrap(), b"from the Host");
+
+        // A copy alone is the persona, not the bundled one.
+        fs::remove_file(root.join(".env")).unwrap();
+        fs::remove_file(root.join(SOUL)).unwrap();
+        let result = configure(root, &body("https://api.example/v1", "m")).unwrap();
+        assert!(result.get("different_persona_kept").is_none());
+        assert_eq!(fs::read(root.join(SOUL)).unwrap(), b"from the Host");
+    }
+
+    #[test]
+    fn the_chosen_model_is_tried_once_when_its_file_is_new() {
+        let work = bundle();
+        let root = work.path();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let check = |connection: &Value| {
+            assert!(root.join(".env").is_file());
+            asked.borrow_mut().push(connection.clone());
+            json!({"answered":false,"error":"LLMAuthenticationError"})
+        };
+        let answers = body("https://api.example/v1", "m");
+        assert!(super::configure(root, "{}", &check).is_err());
+        let result = super::configure(root, &answers, &check).unwrap();
+        assert_eq!(result["configured"], true);
+        assert_eq!(
+            result["connection_check"]["error"],
+            "LLMAuthenticationError"
+        );
+        assert_eq!(
+            *asked.borrow(),
+            [
+                json!({"protocol":"chat_completions","provider":"openai_compatible",
+                "base_url":"https://api.example/v1","api_key":KEY,"model":"m"})
+            ]
+        );
+        // Neither a finished nor an interrupted installation pays for a second one.
+        super::configure(root, &answers, &check).unwrap();
+        fs::remove_file(root.join(".env")).unwrap();
+        super::configure(root, &answers, &check).unwrap();
+        assert_eq!(asked.borrow().len(), 1);
+        assert!(super::configure(root, "{}", &check).is_err());
     }
 
     #[test]

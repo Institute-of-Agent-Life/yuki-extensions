@@ -243,14 +243,14 @@ def configure_scene(work, setup, tree):
     def configure(body, code=0):
         return setup("desktop-configure", "--deployment-root", place, body=body, code=code)
 
-    # The Host opens no plain http endpoint but its own loopback, so the installer must refuse one.
-    for wrong in ({"base_url": "http://host.docker.internal:12345/v1"}, {"protocol": "fixture-secret"}, {"extra": 1}):
+    for wrong in ({"base_url": "http://user:fixture-secret@host.docker.internal:12345/v1"},
+                  {"protocol": "fixture-secret"}, {"extra": 1}):
         configure({**answers, **wrong}, code=1)
         assert tree(place) == bundle
     first = json.loads(configure(answers).stdout)
     assert first == {"configured": True, "version": "4.2.1", "connection_check": None}
     saved = tree(place)
-    assert set(saved) - set(bundle) == {".env", "character/SOUL.md", "data/SOUL.md", "data/yuki.toml",
+    assert set(saved) - set(bundle) == {".env", "character/SOUL.md", "data/yuki.toml",
                                         "webui-config/model_profiles.toml", "config/control-operators.toml"}
     assert [name for name, content in saved.items() if b"fixture-secret" in content] == [".env"]
     host = tomllib.loads(saved["data/yuki.toml"].decode())
@@ -259,7 +259,7 @@ def configure_scene(work, setup, tree):
         assert (place / "data" / host[key]).resolve() == (place / name).resolve()
     # What the user changes afterwards stays, whatever a second run is told.
     (place / ".env").write_bytes(saved[".env"].replace(b"NAME=Yuki", b"NAME=Mine"))
-    (place / "data/SOUL.md").write_text("mine\n", encoding="utf-8")
+    (place / "character/SOUL.md").write_text("mine\n", encoding="utf-8")
     edited = tree(place)
     again = json.loads(configure({**answers, "model": "must-not-replace-existing"}).stdout)
     assert again["preserved"] is True and tree(place) == edited
@@ -400,9 +400,10 @@ def pairing_scene(work, setup, tree):
             if lost:
                 assert "unconfirmed" in setup("desktop-pair", "--deployment-root", work, body=body, env=env, code=1).stderr
             result = json.loads(setup("desktop-pair", "--deployment-root", work, body=body, env=env).stdout)
-            assert result["person_id"] == Bot.person and server.effects == expected
-            # A code is shown once. A reply lost there leaves the Person and right in place, and no code to show.
-            assert result["code"] == (None if lost == "client-pair" else "PAIR-ONCE")
+            # A code is shown once. When the reply that held it was lost, the rerun asks for another one.
+            again = expected[-1:] if lost == "client-pair" else []
+            assert result["person_id"] == Bot.person and server.effects == expected + again
+            assert result["code"] == "PAIR-ONCE"
             results[lost or "complete"] = result
     with bot() as (server, url):
         env = {"ADMIN_API_URL": url, "YUKI_CONTROL_OPERATOR_TOKEN": "fixture-secret-wrong-credential-00000000"}

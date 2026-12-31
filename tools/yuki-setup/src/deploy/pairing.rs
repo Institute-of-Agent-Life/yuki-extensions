@@ -1,6 +1,8 @@
 //! `desktop-pair`: the owner's Person, their administrator right and one code for Yuki Desktop.
 //! The caller chooses the request ids and sends the same ones again after a lost reply. The Host
-//! keeps a receipt for each, so a repeated step returns its first result.
+//! keeps a receipt for each, so a repeated step returns its first result. It shows a code only once:
+//! when the reply that held it was lost, a new code is asked for, and the lost one just expires.
+use super::desktop::uuid4;
 use crate::Error;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -109,7 +111,13 @@ pub(super) fn pair(input: &str, admin: Admin) -> Result<Value, Error> {
         confirmed(granted, &id)?;
     }
     let path = format!("persons/{person}/client-pair");
-    let issued = change(admin, &path, &pairing, json!({"purpose":"chat"}))?;
+    let mut issued = change(admin, &path, &pairing, json!({"purpose":"chat"}))?;
+    if issued["code"].is_null() {
+        issued = change(admin, &path, &uuid4()?, json!({"purpose":"chat"}))?;
+    }
+    if issued["code"].as_str().is_none_or(str::is_empty) {
+        return Err("管理接口没有返回配对码；没有完成配对".into());
+    }
     let mut result = json!({"person_id":person});
     for (name, value) in issued.as_object().ok_or("管理接口没有返回配对码")? {
         result[name.as_str()] = value.clone();
@@ -210,15 +218,32 @@ mod tests {
             let again = pair(&input(), &admin).unwrap();
             assert_eq!(again["person_id"], PERSON);
             let effects = host.borrow().effects.clone();
-            assert_eq!(
-                effects,
-                [
-                    "persons".to_owned(),
-                    format!("persons/{PERSON}/superuser/grant"),
-                    format!("persons/{PERSON}/client-pair"),
-                ]
-            );
+            let mut expected = vec![
+                "persons".to_owned(),
+                format!("persons/{PERSON}/superuser/grant"),
+                format!("persons/{PERSON}/client-pair"),
+            ];
+            // The first code was shown, or lost with its reply: only another one is of use.
+            if matches!(lost, None | Some("client-pair")) {
+                expected.push(format!("persons/{PERSON}/client-pair"));
+            }
+            assert_eq!(again["code"], "one-time");
+            assert_eq!(effects, expected);
         }
+    }
+
+    #[test]
+    fn a_host_that_shows_no_code_is_no_success() {
+        let silent = |method: &str, _: &str, _: Option<&Value>| -> io::Result<(u16, Value)> {
+            Ok(match method {
+                "GET" => (200, json!({"data":{"revision":1,"expected_revision":0}})),
+                _ => (
+                    200,
+                    json!({"data":{"success":true,"resource_id":PERSON,"code":null}}),
+                ),
+            })
+        };
+        assert!(pair(&input(), &silent).is_err());
     }
 
     #[test]
