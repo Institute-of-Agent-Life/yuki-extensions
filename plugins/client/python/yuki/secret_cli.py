@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from yuki.config import CommandUnavailable, Settings, from_environment
@@ -36,10 +37,16 @@ async def secret_command(settings: Settings, args: argparse.Namespace) -> int:
                 return {}
             raise
 
+    # The Host clears forgotten people from this file, so it says which file that is.
+    held = await asyncio.to_thread(operator, settings, "privacy", "command-secrets")
     try:
-        store = CommandSecrets(identity, settings.model_profiles_file)
+        store = CommandSecrets(identity, Path(held["file"]))
         await store.store(args.person_id, args.name, value)
     except SecretError as error:
         raise SystemExit(str(error)) from None
+    # The person may have been forgotten while the value was being written.
+    held = await asyncio.to_thread(operator, settings, "privacy", "command-secrets")
+    if not held["cleared"]:
+        raise RuntimeError("密钥已写入，但 Host 还不能清除已遗忘人物的密钥；它会继续重试")
     print("密钥已保存。")
     return 0

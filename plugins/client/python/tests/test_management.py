@@ -792,11 +792,15 @@ def person(**more):
     return {**view, "root_enabled": True, **more}
 
 
-def store_file(core):
+ERASURE = ("operator", "privacy", "command-secrets")
+
+
+def store_file(core, **more):
     folder = core.directory / "models"
     folder.mkdir(exist_ok=True)
-    (core.data / "yuki.toml").write_text(f'model_profiles_file = "{folder}/model_profiles.toml"\n')
-    return folder / "command.secrets.json"
+    path = folder / "command.secrets.json"
+    core.reply(*ERASURE, value={"file": str(path), "cleared": True, "pending": 0, **more})
+    return path
 
 
 def test_secret_set_keeps_the_value_in_one_private_file(core, capfd, monkeypatch):
@@ -813,9 +817,44 @@ def test_secret_set_keeps_the_value_in_one_private_file(core, capfd, monkeypatch
     assert path.stat().st_mode & 0o777 == 0o600
     assert not list(path.parent.glob(".yuki-config-*"))
     calls = core.calls()
-    assert calls == [["operator", "person", "get", "--", PERSON]]
+    # The Host names the file first, and looks at it again once the value is in it.
+    assert calls == [[*ERASURE], ["operator", "person", "get", "--", PERSON], [*ERASURE]]
     output = capfd.readouterr()
     assert output.out == "密钥已保存。\n" and SECRET not in output.err
+
+
+def test_secret_set_does_not_succeed_while_forgotten_secrets_remain(core, capfd, monkeypatch):
+    path = store_file(core, cleared=False, pending=1)
+    monkeypatch.setenv("SOURCE", SECRET)
+    core.reply("operator", "person", "get", value=person())
+    argv = ["secret", "set", PERSON, "TOKEN", "--from-env", "SOURCE"]
+    assert main(argv) == 1
+    output = capfd.readouterr()
+    assert "继续重试" in output.err and not output.out and SECRET not in output.err
+    path.unlink()
+    core.refuse(*ERASURE, reason="command_secrets_unavailable")
+    assert main(argv) == 1
+    assert "command_secrets_unavailable" in capfd.readouterr().err and not path.exists()
+
+
+def test_files_root_makes_belong_to_the_folders_owner(tmp_path, monkeypatch):
+    from yuki.sandbox import command_secrets
+
+    given = []
+    monkeypatch.setattr(command_secrets.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(command_secrets.os, "fchown", lambda fd, *owner: given.append(owner))
+    file = (tmp_path / "file").open("wb")
+    own = tmp_path.stat()
+
+    class Folder:
+        def stat(self):
+            return type("Status", (), {"st_uid": own.st_uid + 1, "st_gid": 10001})
+
+    with file:
+        command_secrets._hand_over(file.fileno(), tmp_path)
+        assert not given
+        command_secrets._hand_over(file.fileno(), Folder())
+    assert given == [(own.st_uid + 1, 10001)]
 
 
 def test_secret_set_refusals(core, capfd, monkeypatch):

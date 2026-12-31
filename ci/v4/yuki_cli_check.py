@@ -26,7 +26,7 @@ HOST = ("YUKI_HOST_BINARY", "YUKI_HOST_SHA256", "YUKI_HOST_COMMIT")
 CAPABILITIES = [
     "control.character.mutate", "control.character.read", "control.health.read", "control.operation.read",
     "control.plugin.read", "control.system.read", "identity.binding.read", "identity.person.create",
-    "identity.person.disable", "identity.person.read", "identity.person.rename",
+    "identity.person.disable", "identity.person.forget", "identity.person.read", "identity.person.rename",
 ]
 TESTS = (
     "import sys, pytest\n"
@@ -58,6 +58,7 @@ class Host:
             check(file_digest(stream, "sha256").hexdigest() == os.environ[HOST[1]], "host digest mismatch")
         self.work, self.python, self.packages = work, python, packages
         self.data, self.token = work / "data", secrets.token_urlsafe(36)
+        self.profiles = work / "model_profiles.toml"
         self.base = dict(PATH=os.defpath, HOME=str(work), TMPDIR=str(work), LANG="C.UTF-8")
         work.mkdir()
         self.core("init", "--memory-mode", "lexical-only")
@@ -75,7 +76,7 @@ class Host:
 
     @contextmanager
     def running(self):
-        env = {**self.base, "YUKI_TEST_OPERATOR": self.token}
+        env = {**self.base, "YUKI_TEST_OPERATOR": self.token, "MODEL_PROFILES_FILE": str(self.profiles)}
         with subprocess.Popen([self.binary, "--data", self.data, "run"], cwd=self.work, env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as server:
@@ -175,9 +176,8 @@ def scene(host):
         check(refused == {"error": "unknown_version"}, "an unknown version is refused")
 
         value = secrets.token_urlsafe(24)
-        profiles = str(host.work / "model_profiles.toml")
         setting = ("secret", "set", person, "TOKEN", "--from-env", "SOURCE")
-        host.yuki(*setting, SOURCE=value, MODEL_PROFILES_FILE=profiles)
+        host.yuki(*setting, SOURCE=value)
         stored = host.work / "command.secrets.json"
         check(stored.stat().st_mode & 0o777 == 0o600, "the secret file is private")
         check(json.loads(stored.read_text()) == {person: {"TOKEN": {"value": value}}}, "the secret is stored")
@@ -185,8 +185,10 @@ def scene(host):
             [host.binary, "--data", host.data, "operator", "person", "get", person], env=host.base,
             capture_output=True, timeout=20, check=True).stdout)["revision"]
         host.yuki("admin", "person", "disable", person, "--revision", str(revision))
-        _, error = host.yuki(*setting, code=1, SOURCE=value + "2", MODEL_PROFILES_FILE=profiles)
+        _, error = host.yuki(*setting, code=1, SOURCE=value + "2")
         check("需要当前可用的本人身份" in error, "a disabled person stores nothing")
+        host.yuki("admin", "person", "forget", person)
+        check(json.loads(stored.read_text()) == {}, "forgetting the person clears the stored secret")
 
         host.yuki("gateway", "doctor", "--provider", "snowluma")
         _, error = host.yuki("memory", "audit", "--database-url", own, code=1)
