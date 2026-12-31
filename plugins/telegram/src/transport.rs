@@ -127,6 +127,7 @@ pub fn upload(
     caption: Option<&str>,
     reply: Option<i64>,
     bytes: Vec<u8>,
+    timeout_seconds: u32,
 ) -> Result<Request, Error> {
     let limit = 128 * 1024;
     let boundary = format!("yuki-{:x}", Sha256::digest(&bytes));
@@ -174,7 +175,7 @@ pub fn upload(
         "--silent",
         "--globoff",
         "--max-time",
-        "40",
+        &timeout_seconds.to_string(),
         "--max-filesize",
         &limit.to_string(),
         "--write-out",

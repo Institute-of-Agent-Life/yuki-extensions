@@ -199,10 +199,11 @@ impl Pending {
         bot: i64,
         base: &str,
         token: &str,
+        seconds: u32,
     ) -> Result<Self, Value> {
         let payload = recall_payload(arguments, bot).map_err(|_| json!({"state":"failed"}))?;
         let url = format!("{base}/bot{token}/deleteMessage");
-        let transfer = transport::start(&url, Some(&payload), 128 * 1024)
+        let transfer = transport::start_with_timeout(&url, Some(&payload), 128 * 1024, seconds)
             .map_err(|_| json!({"state":"unknown"}))?;
         Ok(Self {
             id,
@@ -217,6 +218,7 @@ impl Pending {
         bot: i64,
         base: &str,
         token: &str,
+        seconds: u32,
     ) -> Result<Self, Value> {
         let failed = || json!({"state":"failed"});
         let (chat, topic) = route(arguments, bot).map_err(|_| failed())?;
@@ -236,7 +238,7 @@ impl Pending {
                 json!({"message_id":message,"allow_sending_without_reply":false});
         }
         let url = format!("{base}/bot{token}/sendMessage");
-        let transfer = transport::start(&url, Some(&payload), 128 * 1024)
+        let transfer = transport::start_with_timeout(&url, Some(&payload), 128 * 1024, seconds)
             .map_err(|_| json!({"state":"unknown"}))?;
         Ok(Self {
             id,
@@ -258,6 +260,7 @@ impl Pending {
         base: &str,
         mime: &str,
         bytes: Vec<u8>,
+        seconds: u32,
     ) -> Result<Self, Error> {
         let (chat, topic) = route(args, bot)?;
         let reply = part_reply(args)?;
@@ -288,6 +291,7 @@ impl Pending {
             part["caption"].as_str(),
             reply,
             bytes,
+            seconds,
         )?;
         Ok(Self {
             id,

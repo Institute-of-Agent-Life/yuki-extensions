@@ -149,13 +149,32 @@ fn commit_cursor(dir: &Path, cursor: &Path, offset: i64) -> Result<(), Error> {
 /// Deliveries under way at once, and those that wait for one of them to end.
 const DELIVERING: usize = 4;
 const WAITING: usize = 32;
-/// Shorter than the Host waits for a part, so one that never began is answered as what it is.
-const TURN: Duration = Duration::from_secs(8);
+/// All that one question of the Host's may take, its wait for a turn, the file's pages and Telegram together. The Host
+/// counts a gateway as lost after sixty seconds without the answer, so it has one before.
+const PATIENCE: Duration = Duration::from_secs(50);
+/// With less than this left a request to Telegram is not begun, and the answer says so.
+const LEAST: Duration = Duration::from_secs(5);
+
+/// The seconds left for Telegram, if they are enough to begin.
+fn left(since: Instant) -> Option<u32> {
+    let left = PATIENCE.saturating_sub(since.elapsed());
+    (left >= LEAST).then(|| u32::try_from(left.as_secs()).unwrap_or_default())
+}
+
+/// Whether what depends on the messages `own` goes when `forgotten` do. Where either is not said, it does.
+fn touched(own: &Value, forgotten: &Value) -> bool {
+    match (own.as_array(), forgotten.as_array()) {
+        (Some(own), Some(forgotten)) => own.iter().any(|source| forgotten.contains(source)),
+        _ => true,
+    }
+}
 
 /// One operation of the Host's under its durable claim.
 struct Delivery {
     claim: receipts::Claim,
     stage: Stage,
+    since: Instant,
+    sources: Value,
 }
 enum Stage {
     /// The Host is handing over the file's pages.
@@ -168,6 +187,8 @@ struct Waiting {
     method: String,
     params: Value,
     since: Instant,
+    /// The messages it depends on, null when the Host does not say.
+    sources: Value,
 }
 
 struct Gateway<'a> {
@@ -189,8 +210,13 @@ struct Gateway<'a> {
 fn answer(out: &mut impl Write, id: &Id, result: &Value) -> Result<(), Error> {
     emit(out, &json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-fn no_media(out: &mut impl Write, id: &Id) -> Result<(), Error> {
-    emit(out, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Telegram media unavailable"}}))
+fn no_media(out: &mut impl Write, id: &Id, why: &Error) -> Result<(), Error> {
+    let (code, message) = if why.is::<media::Busy>() {
+        (-32005, "Telegram gateway busy")
+    } else {
+        (-32000, "Telegram media unavailable")
+    };
+    emit(out, &json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
 }
 
 impl Gateway<'_> {
@@ -198,12 +224,11 @@ impl Gateway<'_> {
     /// receipt, also while it is under way.
     fn deliver(
         &mut self,
-        id: Id,
-        method: String,
-        params: Value,
+        asked: Waiting,
         calls: &mut Calls,
         out: &mut impl Write,
     ) -> Result<(), Error> {
+        let Waiting { id, method, params, since, sources } = asked;
         let full = self.deliveries.len() >= DELIVERING;
         let claim = match receipts::Claim::begin(
             self.directory, self.namespace, self.bot, &method, &params, full,
@@ -213,20 +238,23 @@ impl Gateway<'_> {
                 if self.waiting.len() >= WAITING {
                     return answer(out, &id, &json!({"state":"failed"}));
                 }
-                self.waiting.push_back(Waiting { id, method, params, since: Instant::now() });
+                self.waiting.push_back(Waiting { id, method, params, since, sources });
                 return Ok(());
             }
             Err(result) => return answer(out, &id, &result),
         };
-        let begun = if method == "gateway.recall" {
-            social::Pending::recall(id.clone(), &params["arguments"], self.bot, self.base, self.token)
+        let seconds = left(since).unwrap_or_default();
+        let begun = if seconds == 0 {
+            Err(json!({"state":"failed"}))
+        } else if method == "gateway.recall" {
+            social::Pending::recall(id.clone(), &params["arguments"], self.bot, self.base, self.token, seconds)
                 .map(Stage::Sending)
         } else if !params["arguments"]["media"].is_null() {
             attachment::Read::new(id.clone(), params)
                 .map(Stage::Reading)
                 .map_err(|_| json!({"state":"failed"}))
         } else {
-            social::Pending::start(id.clone(), &params["arguments"], self.bot, self.base, self.token)
+            social::Pending::start(id.clone(), &params["arguments"], self.bot, self.base, self.token, seconds)
                 .map(Stage::Sending)
         };
         match begun {
@@ -234,7 +262,7 @@ impl Gateway<'_> {
                 if let Stage::Reading(read) = &stage {
                     emit(out, &calls.request(read.request_id(), "media.open", read.next())?)?;
                 }
-                self.deliveries.push(Delivery { claim, stage });
+                self.deliveries.push(Delivery { claim, stage, since, sources });
                 Ok(())
             }
             Err(result) => {
@@ -251,7 +279,7 @@ impl Gateway<'_> {
         calls: &mut Calls,
         out: &mut impl Write,
     ) -> Result<(), Error> {
-        let Delivery { claim, stage } = self.deliveries.remove(index);
+        let Delivery { claim, stage, since, sources } = self.deliveries.remove(index);
         let Stage::Reading(mut read) = stage else {
             return Err("unexpected attachment page".into());
         };
@@ -259,14 +287,16 @@ impl Gateway<'_> {
         match page.and_then(|page| read.receive(page)) {
             Ok(false) => {
                 emit(out, &calls.request(read.request_id(), "media.open", read.next())?)?;
-                self.deliveries.push(Delivery { claim, stage: Stage::Reading(read) });
+                self.deliveries.push(Delivery { claim, stage: Stage::Reading(read), since, sources });
                 return Ok(());
             }
             Ok(true) => {
                 let (args, mime, bytes) = read.into_upload()?;
-                let sent = social::Pending::upload(id.clone(), &args, self.bot, self.base, &mime, bytes);
-                if let Ok(request) = sent {
-                    self.deliveries.push(Delivery { claim, stage: Stage::Sending(request) });
+                if let Some(seconds) = left(since)
+                    && let Ok(request) =
+                        social::Pending::upload(id.clone(), &args, self.bot, self.base, &mime, bytes, seconds)
+                {
+                    self.deliveries.push(Delivery { claim, stage: Stage::Sending(request), since, sources });
                     return Ok(());
                 }
             }
@@ -303,15 +333,21 @@ impl Gateway<'_> {
                 }
             }
             Incoming::Result { .. } => Err("unexpected gateway receipt".into()),
-            Incoming::Call { id, method, params } => {
+            Incoming::Call { id, method, mut params } => {
                 if method == "forget.request" {
-                    // A forgotten source must not leave readable bytes or a live upload.
-                    // Dropping a transfer waits for curl and its bounded pipe to close.
-                    for asked in self.media.clear() {
-                        no_media(out, &asked)?;
+                    // A forgotten source must not leave readable bytes or a live upload, and what does not depend
+                    // on it goes on. Dropping a transfer waits for curl and its bounded pipe to close.
+                    let forgotten = &params["sources"];
+                    for asked in self.media.forget(forgotten) {
+                        no_media(out, &asked, &"original message forgotten".into())?;
                     }
                     self.activity.clear();
-                    for Delivery { claim, stage } in std::mem::take(&mut self.deliveries) {
+                    for delivery in std::mem::take(&mut self.deliveries) {
+                        if !touched(&delivery.sources, forgotten) {
+                            self.deliveries.push(delivery);
+                            continue;
+                        }
+                        let Delivery { claim, stage, .. } = delivery;
                         match stage {
                             Stage::Reading(read) => {
                                 claim.save(&json!({"state":"failed"}))?;
@@ -326,7 +362,11 @@ impl Gateway<'_> {
                         }
                     }
                     for waiting in std::mem::take(&mut self.waiting) {
-                        answer(out, &waiting.id, &json!({"state":"failed"}))?;
+                        if touched(&waiting.sources, forgotten) {
+                            answer(out, &waiting.id, &json!({"state":"failed"}))?;
+                        } else {
+                            self.waiting.push_back(waiting);
+                        }
                     }
                     return emit(
                         out,
@@ -350,13 +390,17 @@ impl Gateway<'_> {
                     if method == "gateway.recall" && !self.recall_enabled {
                         return emit(out,&json!({"jsonrpc":"2.0","id":id,"result":{"state":"failed"}}));
                     }
-                    return self.deliver(id, method, params, calls, out);
+                    // Not part of what is sent, and so not of the fingerprint its receipt is found by.
+                    let arguments = params["arguments"].as_object_mut();
+                    let sources = arguments.and_then(|a| a.remove("sources")).unwrap_or_default();
+                    let asked = Waiting { id, method, params, since: Instant::now(), sources };
+                    return self.deliver(asked, calls, out);
                 }
                 if self.enabled && method == "gateway.media" {
                     return match self.media.page(&id, self.namespace, self.bot, &params) {
                         Ok(Some(page)) => answer(out, &id, &page),
                         Ok(None) => Ok(()),
-                        Err(_) => no_media(out, &id),
+                        Err(why) => no_media(out, &id, &why),
                     };
                 }
                 emit(out, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method_not_found"}}))
@@ -369,28 +413,30 @@ impl Gateway<'_> {
         for (id, page) in self.media.poll(self.base, self.token) {
             match page {
                 Ok(page) => answer(out, &id, &page)?,
-                Err(_) => no_media(out, &id)?,
+                Err(why) => no_media(out, &id, &why)?,
             }
         }
         let mut index = 0;
         while index < self.deliveries.len() {
-            let ended = match &mut self.deliveries[index].stage {
+            let Delivery { stage, since, .. } = &mut self.deliveries[index];
+            let ended = match stage {
                 Stage::Sending(request) => request.ready(),
-                Stage::Reading(_) => false,
+                // Pages that do not come in time leave nothing of the send with Telegram.
+                Stage::Reading(_) => left(*since).is_none(),
             };
             if !ended {
                 index += 1;
                 continue;
             }
-            let Delivery { claim, stage } = self.deliveries.remove(index);
-            if let Stage::Sending(request) = stage {
-                let id = request.id.clone();
-                let result = request.finish();
-                claim.save(&result)?;
-                answer(out, &id, &result)?;
-            }
+            let Delivery { claim, stage, .. } = self.deliveries.remove(index);
+            let (id, result) = match stage {
+                Stage::Sending(request) => (request.id.clone(), request.finish()),
+                Stage::Reading(read) => (read.dispatch, json!({"state":"failed"})),
+            };
+            claim.save(&result)?;
+            answer(out, &id, &result)?;
         }
-        while self.waiting.front().is_some_and(|w| w.since.elapsed() >= TURN) {
+        while self.waiting.front().is_some_and(|w| left(w.since).is_none()) {
             if let Some(late) = self.waiting.pop_front() {
                 answer(out, &late.id, &json!({"state":"failed"}))?;
             }
@@ -398,7 +444,7 @@ impl Gateway<'_> {
         while self.deliveries.len() < DELIVERING
             && let Some(next) = self.waiting.pop_front()
         {
-            self.deliver(next.id, next.method, next.params, calls, out)?;
+            self.deliver(next, calls, out)?;
         }
         Ok(())
     }
