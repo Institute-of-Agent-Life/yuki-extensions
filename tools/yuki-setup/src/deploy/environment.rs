@@ -12,7 +12,14 @@ const RETIRED: [&str; 5] = [
     "BOT_DISPLAY_NAME",
 ];
 
-/// Settings by upper-case name, in the order they were first set.
+const OPEN: &str = ".env 有未闭合的引号，无法安全修改；未做任何修改";
+
+/// Python Yuki read these in any case.
+fn among(names: &[&str], name: &str) -> bool {
+    names.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Settings by name, in the order they were first set.
 #[derive(Default)]
 pub(super) struct Values(Vec<(String, String)>);
 
@@ -52,6 +59,8 @@ struct Binding {
     value: Option<String>,
     /// The blanks and the comment after the value, then the line end.
     tail: String,
+    /// Its value begins with a quote that its line does not close, and it could not be read.
+    open: bool,
 }
 
 pub(super) struct Document {
@@ -181,6 +190,7 @@ impl<'a> Reader<'a> {
             key,
             value,
             tail: tail[..tail.len() - self.0.len()].to_owned(),
+            open: false,
         })
     }
 
@@ -189,8 +199,10 @@ impl<'a> Reader<'a> {
         self.setting().unwrap_or_else(|| {
             self.take(|c| c != '\r' && c != '\n');
             self.line_end();
+            let text = &start[..start.len() - self.0.len()];
             Binding {
-                text: start[..start.len() - self.0.len()].to_owned(),
+                open: unclosed(text),
+                text: text.to_owned(),
                 prefix: String::new(),
                 written: String::new(),
                 key: None,
@@ -199,6 +211,16 @@ impl<'a> Reader<'a> {
             }
         })
     }
+}
+
+/// Whether the first line sets a value that begins with a quote and does not end it.
+fn unclosed(text: &str) -> bool {
+    let line = text.trim_start_matches(space).split(['\r', '\n']).next();
+    line.and_then(|line| line.split_once('='))
+        .is_some_and(|(_, value)| {
+            let value = value.trim_start_matches(blank);
+            value.starts_with(['"', '\'']) && Reader(value).quoted().is_none()
+        })
 }
 
 /// `known` are the characters a backslash changes; before any other it is itself.
@@ -283,10 +305,6 @@ fn parse(text: &str) -> Vec<Binding> {
 }
 
 impl Binding {
-    fn name(&self) -> Option<String> {
-        self.key.as_ref().map(|key| key.to_ascii_uppercase())
-    }
-
     /// The blank lines before it.
     fn gap(&self) -> &str {
         let blanks = self.text.len() - self.text.trim_start_matches(space).len();
@@ -322,8 +340,25 @@ impl Document {
         fs::read_to_string(path).is_ok_and(|text| text == self.text)
     }
 
+    /// By their own names, as Compose tells them apart.
     pub(super) fn values(&self) -> Values {
         self.values_in(&|name| std::env::var(name).ok())
+    }
+
+    /// The Bot's own settings, by upper-case name. It takes them in any case; the name as it is
+    /// documented counts before another spelling.
+    pub(super) fn settings(&self) -> Values {
+        let found = self.values();
+        let mut settings = Values::default();
+        for exact in [false, true] {
+            for (name, value) in found.iter() {
+                let upper = name.to_ascii_uppercase();
+                if (upper == name) == exact {
+                    settings.set(&upper, value);
+                }
+            }
+        }
+        settings
     }
 
     /// The last assignment of a key wins. `${NAME}` is an earlier setting of the file, or else a
@@ -339,10 +374,9 @@ impl Document {
                     None => process(name),
                 })
             });
-            let name = key.to_ascii_uppercase();
             match &value {
-                Some(value) => values.set(&name, value),
-                None => values.0.retain(|(known, _)| *known != name),
+                Some(value) => values.set(key, value),
+                None => values.0.retain(|(known, _)| known != key),
             }
             earlier.insert(key, value);
         }
@@ -361,12 +395,17 @@ impl Document {
         self.render(&updates, &[])
     }
 
+    /// An entry whose name differs in case only is another setting, and stays. A file with an open quote
+    /// is not edited: nobody knows what its writer meant to be the value.
     fn render(&self, wanted: &Values, dropped: &[&str]) -> Result<String, Error> {
+        if self.entries.iter().any(|entry| entry.open) {
+            return Err(OPEN.into());
+        }
         let current = self.values();
         // A line that already says it stays as it is written.
         let updates: Vec<_> = wanted
             .iter()
-            .filter(|(name, _)| !RETIRED.contains(name))
+            .filter(|(name, _)| !among(&RETIRED, name))
             .filter(|update| !current.iter().any(|known| known == *update))
             .collect();
         let line = |name: &str, value: &str| {
@@ -375,8 +414,8 @@ impl Document {
         let mut written: Vec<&str> = Vec::new();
         let mut output = String::new();
         for entry in &self.entries {
-            let name = entry.name().unwrap_or_default();
-            if dropped.contains(&name.as_str()) {
+            let name = entry.key.as_deref().unwrap_or_default();
+            if among(dropped, name) {
                 output.push_str(entry.gap());
                 continue;
             }
@@ -417,9 +456,9 @@ impl Document {
         let raw = |entries: &[Binding]| {
             let mut found = BTreeMap::new();
             for entry in entries {
-                if let Some(name) = entry.name()
-                    && !dropped.contains(&name.as_str())
-                    && !updates.iter().any(|(updated, _)| *updated == name)
+                if let Some(name) = &entry.key
+                    && !among(dropped, name)
+                    && !updates.iter().any(|(updated, _)| updated == name)
                 {
                     found.insert(name, entry.value.clone());
                 }
@@ -435,7 +474,7 @@ impl Document {
             return Err(format!("{name} 的值无法写入 .env；未做任何修改").into());
         }
         if raw(&new.entries) != raw(&self.entries) {
-            return Err(".env 有未闭合的引号，无法安全修改；未做任何修改".into());
+            return Err(OPEN.into());
         }
         Ok(())
     }
@@ -452,7 +491,7 @@ mod tests {
         let values = Document::new(
             "A=plain # note\nexport B=\"two words # kept\"  # note\nC='single'\nD=\"say \\\"x\\\"\"\nE=a#b\n# F=no\ng=low\nA=last\nH=\"\n",
         )
-        .values();
+        .settings();
         for (key, value) in [
             ("A", "last"),
             ("B", "two words # kept"),
@@ -526,6 +565,15 @@ mod tests {
 
     /// What python-dotenv 1.2.2's `dotenv_values` gives for the same text, name by name.
     #[test]
+    fn the_documented_spelling_of_a_setting_counts_before_another() {
+        let document = Document::new("LLM_MODEL=ours\nllm_model=other\nllm_api_key=key\n");
+        let settings = document.settings();
+        assert_eq!(settings.get("LLM_MODEL"), "ours");
+        assert_eq!(settings.get("LLM_API_KEY"), "key");
+        assert_eq!(document.values().get("LLM_API_KEY"), "");
+    }
+
+    #[test]
     fn a_file_reads_as_python_dotenv_reads_it() {
         let process = |name: &str| (name == "OUTSIDE").then(|| "process".to_owned());
         for case in cases("reads") {
@@ -559,7 +607,9 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().starts_with("A ") && !error.to_string().contains("private"));
-        // The open quote would end inside the new line.
-        assert!(Document::new("H=\"open\n").with("A", "two words").is_err());
+        for text in cases("open") {
+            let refused = Document::new(text.as_str().unwrap()).with("A", "two words");
+            assert_eq!(refused.err().unwrap().to_string(), OPEN, "{text}");
+        }
     }
 }

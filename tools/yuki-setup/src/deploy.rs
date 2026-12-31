@@ -136,10 +136,14 @@ fn stdin() -> Result<String, Error> {
 fn setting(root: &Path, name: &str, fallback: &str) -> Result<String, Error> {
     let mut value = process(name).unwrap_or_default();
     if value.trim().is_empty() && root.join(".env").is_file() {
-        value = environment::Document::load(root)?
-            .values()
-            .get(name)
-            .to_owned();
+        let document = environment::Document::load(root)?;
+        // Only Compose reads the account, and only by this spelling.
+        let found = if name == "YUKI_RUNTIME_UID" {
+            document.values()
+        } else {
+            document.settings()
+        };
+        value = found.get(name).to_owned();
     }
     Ok(match value.trim() {
         "" => fallback.to_owned(),
@@ -431,7 +435,7 @@ fn take_over(root: &Path, core: &host::Core) -> Result<Option<Value>, Error> {
         return Ok(None);
     }
     let settings = if root.join(".env").is_file() {
-        environment::Document::load(root)?.values()
+        environment::Document::load(root)?.settings()
     } else {
         environment::Values::default()
     };
