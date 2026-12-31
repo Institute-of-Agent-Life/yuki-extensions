@@ -15,11 +15,13 @@ from yuki.config import CommandUnavailable, Settings
 from yuki.http_environment import load_http_environment
 from yuki.memory_cli import add_memory_parser, memory_command
 from yuki.plugin_cli import add_model_parser, add_plugin_parser, model_command, plugin_command
+from yuki.secret_cli import add_secret_parser, secret_command
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="yuki")
     commands = parser.add_subparsers(dest="command", required=True)
+    add_secret_parser(commands)
     add_plugin_parser(commands)
     add_model_parser(commands)
     add_memory_parser(commands)
@@ -34,6 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
 def manage(args: argparse.Namespace) -> int:
     load_http_environment()
     settings = Settings()
+    if args.command == "secret":
+        return asyncio.run(secret_command(settings, args))
     if args.command == "plugin":
         return asyncio.run(plugin_command(settings, args))
     if args.command == "model":

@@ -645,3 +645,110 @@ def test_a_stopped_host_is_an_error(core, capsys):
     assert main(["memory", "resident", "status"]) == 1
     output = capsys.readouterr()
     assert "Connection refused" in output.err and not output.out
+
+
+def person(**more):
+    view = {"original": PERSON, "root": PERSON, "family": [PERSON, "older"], "enabled": True}
+    return {**view, "root_enabled": True, **more}
+
+
+def store_file(core):
+    folder = core.directory / "models"
+    folder.mkdir(exist_ok=True)
+    (core.data / "yuki.toml").write_text(f'model_profiles_file = "{folder}/model_profiles.toml"\n')
+    return folder / "command.secrets.json"
+
+
+def test_secret_set_keeps_the_value_in_one_private_file(core, capfd, monkeypatch):
+    path = store_file(core)
+    path.write_text(json.dumps({"older": {"TOKEN": {"value": "previous"}, "KEEP": {"value": "kept"}}}))
+    path.chmod(0o600)
+    monkeypatch.setenv("SOURCE", SECRET)
+    core.reply("operator", "person", "get", value=person())
+    assert main(["secret", "set", PERSON, "TOKEN", "--from-env", "SOURCE"]) == 0
+    assert json.loads(path.read_text()) == {
+        "older": {"KEEP": {"value": "kept"}},
+        PERSON: {"TOKEN": {"value": SECRET}},
+    }
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert not list(path.parent.glob(".yuki-config-*"))
+    calls = core.calls()
+    assert calls == [["operator", "person", "get", "--", PERSON]]
+    output = capfd.readouterr()
+    assert output.out == "密钥已保存。\n" and SECRET not in output.err
+
+
+def test_secret_set_refusals(core, capfd, monkeypatch):
+    path = store_file(core)
+    core.reply("operator", "person", "get", value=person())
+    argv = ["secret", "set", PERSON]
+    for name, value, message in (
+        ("lower", SECRET, "名称用大写"),
+        ("YUKI_JOB_ID", SECRET, "名称用大写"),
+        ("TOKEN", "abc", "密钥太短"),
+        ("TOKEN", SECRET + "\n", "单行"),
+    ):
+        monkeypatch.setenv("SOURCE", value)
+        with pytest.raises(SystemExit, match=message):
+            main([*argv, name, "--from-env", "SOURCE"])
+    with pytest.raises(SystemExit, match="指定的环境变量不存在"):
+        main([*argv, "TOKEN", "--from-env", "ABSENT"])
+    monkeypatch.setenv("SOURCE", SECRET)
+    for view in (person(enabled=False), person(root_enabled=False)):
+        core.reply("operator", "person", "get", value=view)
+        with pytest.raises(SystemExit, match="需要当前可用的本人身份"):
+            main([*argv, "TOKEN", "--from-env", "SOURCE"])
+    core.refuse("operator", "person", "get", reason="no rows returned by a query")
+    with pytest.raises(SystemExit, match="需要当前可用的本人身份"):
+        main([*argv, "TOKEN", "--from-env", "SOURCE"])
+    assert not path.exists()
+    core.reply("operator", "person", "get", value=person())
+    path.write_text("{}")
+    path.chmod(0o644)
+    with pytest.raises(SystemExit, match="无法访问私有密钥文件"):
+        main([*argv, "TOKEN", "--from-env", "SOURCE"])
+    assert path.read_text() == "{}"
+    output = capfd.readouterr()
+    assert SECRET not in output.out + output.err
+
+
+async def test_command_secrets_use_and_forget(tmp_path):
+    from yuki.sandbox.command_secrets import CommandSecrets, SecretError
+
+    async def identity(_person):
+        return person()
+
+    async def own(source):
+        return source.get("origin") == "user_message"
+
+    store = CommandSecrets(identity, tmp_path / "model_profiles.toml", own)
+    await store.store(PERSON, "TOKEN", SECRET)
+    assert store.path.stat().st_mode & 0o777 == 0o600
+    assert store.contains_value(f"x{SECRET}y") and not store.contains_value("x")
+    assert await store.names(PERSON) == {"TOKEN": "未使用"}
+    source = {"actor_person_id": PERSON, "origin": "user_message"}
+    assert await store.for_command(source, ["TOKEN"]) == {"TOKEN": SECRET}
+    assert await store.names(PERSON) != {"TOKEN": "未使用"}
+    unchecked = CommandSecrets(identity, tmp_path / "model_profiles.toml")
+    for holder, asked, names, code in (
+        (store, {**source, "plugin_id": "p"}, ["TOKEN"], "secret_owner_required"),
+        (store, {**source, "origin": "other"}, ["TOKEN"], "secret_owner_required"),
+        (unchecked, source, ["TOKEN"], "secret_owner_required"),
+        (store, source, ["OTHER"], "secret_missing"),
+    ):
+        with pytest.raises(SecretError) as refused:
+            await holder.for_command(asked, names)
+        assert refused.value.code == code and SECRET not in str(refused.value)
+    assert await store.remove(PERSON, "TOKEN") and not await store.remove(PERSON, "TOKEN")
+    await store.store(PERSON, "TOKEN", SECRET)
+    await store.forget((PERSON, "older"))
+    assert json.loads(store.path.read_text()) == {}
+
+
+def test_both_yuki_packages_load_from_separate_places():
+    import yuki
+    import yuki.sandbox.command_secrets as secrets
+    import yuki.secret_cli as client
+
+    assert yuki.__version__ == "4.2.1"
+    assert secrets.__file__.rsplit("/", 2)[0] != client.__file__.rsplit("/", 1)[0]

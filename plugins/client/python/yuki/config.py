@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tomllib
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -40,6 +41,18 @@ class Settings:
     def core_data(self) -> Path:
         """The data directory of the Host that `yuki-core --data` names."""
         return Path(self.get("YUKI_CORE_DATA", "data"))
+
+    @property
+    def model_profiles_file(self) -> Path:
+        """The named file, else the one the Host's own configuration names, else upstream's default."""
+        if named := self.optional("MODEL_PROFILES_FILE"):
+            return Path(named)
+        configuration = self.core_data / "yuki.toml"
+        if configuration.is_file():
+            configured = tomllib.loads(configuration.read_text("utf-8")).get("model_profiles_file")
+            if configured:
+                return self.core_data / configured
+        return Path("webui-config/model_profiles.toml")
 
 
 def from_environment(name: str) -> str:
