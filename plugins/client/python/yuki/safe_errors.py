@@ -56,7 +56,9 @@ CODES = HTTP_CODES | frozenset(
 )
 SENTENCES = frozenset(
     {
+        ".env has a quote that is not closed",
         "OneBot access token missing",
+        "a gateway setting cannot be written to .env",
         "SELF principles are written by the owner only",
         "SnowLuma password is too short",
         "SnowLuma settings changed during update",
