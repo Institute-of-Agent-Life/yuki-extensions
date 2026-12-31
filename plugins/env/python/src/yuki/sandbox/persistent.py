@@ -93,6 +93,7 @@ ANSWERS_AS_ITSELF = frozenset(
         "get_code_run_by_request",
         "list_code_completions",
         "ack_code_completion",
+        "terminal_exec",
         "terminal_exec_private",
     }
 )
@@ -1837,6 +1838,14 @@ class PersistentManager:
                 return await self.sticker_index(args)
             if method.startswith("acp_"):
                 return await self.legacy_acp.handle(method, args, request.get("request_id", ""))
+            meant = request.get("manager")
+            if (
+                method in {"terminal_exec", "terminal_exec_private"}
+                and meant is not None
+                and meant != self.identity
+            ):
+                # The Host asks the store it named for this command later, and that one never had it.
+                return self.admission(request, {"error": "environment_replaced", "retryable": False})
             if method == "terminal_exec_private":
                 values = request.get("secret_env")
                 if (
