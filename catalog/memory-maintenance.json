@@ -8,7 +8,8 @@
   "license": "AGPL-3.0-only",
   "notices": ["LICENSE"],
   "runtime_files": ["plugin.toml", "plugin-retained.toml", "plugin-rebuild.toml", "plugin-reflection.toml", "plugin-reflection-tools.toml", "plugin-reflection-schedule.toml", "README.md",
-    "plugin-workflow.toml", "python/workflow.py", "python/receipts.py", "python/worker.py"],
+    "plugin-workflow.toml", "python/workflow.py", "python/receipts.py", "python/worker.py",
+    "python/upkeep.py", "python/planning.py", "python/prompts.py"],
   "source": {
     "repository": "Institute-of-Agent-Life/yuki-extensions",
     "baseline": "329ca7c487414d2f54ddd98ff4727446ed2446cd",
@@ -18,7 +19,7 @@
   "check_paths": [
     "tests/cases/EXT-079.py", "tests/cases/EXT-033.py", "tests/cases/EXT-055.py",
     "tests/cases/EXT-060.py", "tests/cases/EXT-061.py", "tests/peers/maintenance_workflow.py",
-    "tests/peers/workflow_runtime.py", "tests/cases/EXT-034.py", "tests/cases/EXT-035.py", "tests/cases/EXT-036.py", "tests/fixtures/EXT-034",
+    "tests/peers/workflow_runtime.py", "tests/peers/upkeep_runtime.py", "tests/peers/upkeep_planning.py", "tests/cases/EXT-034.py", "tests/cases/EXT-035.py", "tests/cases/EXT-036.py", "tests/fixtures/EXT-034",
     "tests/peers/observe_stdio.py", "tests/peers/rebuild_stdio.py", "compat/core-035",
     "compat/core-035-integrity", "compat/core-035-retention/source.lock.json"
   ]

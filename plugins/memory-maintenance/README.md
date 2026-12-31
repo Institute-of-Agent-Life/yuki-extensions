@@ -197,9 +197,25 @@ for context. New evidence still requires the primary event or a selected
 tool receipt. A retry retains the pending selection and the original cursor.
 Cross-entry Person and Space windows need the corresponding Host projection.
 
+## Automatic upkeep
+
+`YUKI_BUNDLED_PLUGINS` declares this package as `memory-upkeep` with
+`[plugins.maintenance] automatic = true`. Reflection runs at 04:00, 12:00 and
+20:00 and Dream at 05:00 Asia/Shanghai, unless the `MEMORY_SELF_REFLECTION_*`
+and `MEMORY_DREAM_*` settings say otherwise. The Host selects the material,
+adds it to each model request and applies valid replies without a review. The
+calls use the main model and can incur charges. Without a model nothing runs.
+
+Set `MEMORY_DREAM_ENABLED=false` to stop Dream. For reviewed nights, install
+`night.schedule` as described below: the automatic Dream then stops. That mode
+needs the explicit scopes and routes of the workflow profile. To take changes
+back, submit `{"action":"undo","run":"<id>"}` or
+`{"action":"undo","operation":<number>}` as a `.job` file. The latest run is
+named in `upkeep-dream.last` and `upkeep-reflection.last`.
+
 ## Python workflow profile
 
-The same package includes `plugin-workflow.toml` and the three files in
+The same package includes `plugin-workflow.toml` and the files in
 `python/`. Use an absolute Python 3.12 program and resolve the final argument
 of both argument lists against the installed package. The worker uses the
 standard library, Linux advisory locks and the system Asia/Shanghai timezone.
