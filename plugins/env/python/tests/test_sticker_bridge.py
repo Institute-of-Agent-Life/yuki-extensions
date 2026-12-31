@@ -76,7 +76,7 @@ async def test_collected_sticker_is_a_file_with_its_words_and_is_found_by_them(t
         found = await bridge.call(call("select", platform="qq", goal="开心", emotion=""))
         assert found == {"ok": True, "data": {"sticker": {
             "id": identity, "path": f"/workspace/stickers/qq/files/{kept.name}",
-            "sha256": sha256(content).hexdigest(), "mime": "image/png"}}}
+            "sha256": sha256(content).hexdigest(), "mime": "image/png", "tags": ["[开心]"]}}}
         for platform, goal in (("qq", "难过"), ("telegram", "开心")):
             nothing = await bridge.call(call("select", platform=platform, goal=goal, emotion=""))
             assert nothing == {"ok": True, "data": {"sticker": None}}

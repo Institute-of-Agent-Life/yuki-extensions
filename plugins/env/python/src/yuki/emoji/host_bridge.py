@@ -91,6 +91,7 @@ class StickerBridge:
                 "path": "/workspace/" + asset.relative_path.removeprefix("/workspace/"),
                 "sha256": asset.sha256,
                 "mime": asset.mime_type,
+                "tags": list(asset.tags),
             }
         }
 
