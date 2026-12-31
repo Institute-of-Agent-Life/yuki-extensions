@@ -34,6 +34,7 @@ class StickerBridge:
         actions = {
             "lookup": self.lookup,
             "collect": self.collect,
+            "abandon": self.abandon,
             "annotate": self.annotate,
             "select": self.select,
             "status": self.status,
@@ -59,6 +60,11 @@ class StickerBridge:
         if offset == 0:
             self.arriving = (key, bytearray())
         held = self.arriving[1] if self.arriving is not None and self.arriving[0] == key else None
+        if held is None and offset > 0 and offset + len(part) == size:
+            # The last part again: its answer was lost, or this is a new process. What it made is still there.
+            asset = await self.library.known(args["sha256"], platform=args["platform"])
+            if asset is not None:
+                return {"received": size, "id": asset.id}
         if held is None or len(held) != offset or not 0 < offset + len(part) <= size <= LARGEST:
             self.arriving = None
             raise WorkspaceError("sticker_transfer_failed")
@@ -74,6 +80,11 @@ class StickerBridge:
             content, platform=args["platform"], is_sticker=True, tags=(summary,) if summary else ()
         )
         return {"received": received, "id": asset.id}
+
+    async def abandon(self, _args: dict[str, Any]) -> dict[str, Any]:
+        """The message was forgotten while its original was on the way. What was stored before is Yuki's own."""
+        self.arriving = None
+        return {}
 
     async def annotate(self, args: dict[str, Any]) -> dict[str, Any]:
         asset = await self.library.annotate(
@@ -123,7 +134,9 @@ class StickerConnection(Connection):
         if method != "forget.request":
             await super().reply(key, method, params)
             return
-        # A collected sticker is Yuki's own file and names nobody. What the message said about it is the Host's.
+        # A collected sticker is Yuki's own file and names nobody. What the message said about it is the Host's. One
+        # still on its way goes, whoever's it is: the Host hands over again what it still wants.
+        self.bridge.arriving = None
         proof = f"stickers-stateless:{params['key']}:{params['watermark']}"
         result = {"key": params["key"], "watermark": params["watermark"], "proof": proof}
         self.send({"jsonrpc": "2.0", "id": key, "result": result})
