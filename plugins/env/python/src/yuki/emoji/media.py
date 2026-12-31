@@ -46,6 +46,8 @@ def _ebml_format(stream: BinaryIO) -> str | None:
     return None
 
 
+# What one animation may unpack to, in all. Telegram's own are at most 64 KiB packed.
+TGS_LIMIT = 16 * 1024 * 1024
 _STRUCTURE = re.compile(rb'["{}\[\],:]')
 _NONSPACE = re.compile(rb"\S")
 _NUMBER_PART = re.compile(rb"[-+0-9.eE]+")
@@ -276,6 +278,7 @@ def _tgs_header(stream: BinaryIO) -> dict[str, Any] | None:
         return None
     decoder = zlib.decompressobj(-zlib.MAX_WBITS)
     sniff = _TgsSniff()
+    total = 0
     try:
         while not (sniff.complete or sniff.ended or decoder.eof):
             pending = stream.read(4096)
@@ -284,6 +287,9 @@ def _tgs_header(stream: BinaryIO) -> dict[str, Any] | None:
             full = False
             while (pending or full) and not (sniff.complete or sniff.ended):
                 produced = decoder.decompress(pending, 65536)
+                total += len(produced)
+                if total > TGS_LIMIT:
+                    return None
                 sniff.feed(produced)
                 pending = decoder.unconsumed_tail
                 full = len(produced) == 65536
@@ -356,6 +362,49 @@ def media_facts(stream: BinaryIO, *, inspect_pixels: bool = True) -> dict[str, A
         struct.error,
     ):
         return known
+
+
+def _tgs_whole(stream: BinaryIO) -> bool:
+    """Whether the whole animation unpacks, within its limit, to one JSON object."""
+    stream.seek(0)
+    decoder = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    text = bytearray()
+    try:
+        while not decoder.eof:
+            packed = decoder.unconsumed_tail or stream.read(65536)
+            if not packed:
+                return False
+            text += decoder.decompress(packed, TGS_LIMIT + 1 - len(text))
+            if len(text) > TGS_LIMIT:
+                return False
+        return isinstance(json.loads(text), dict)
+    except (zlib.error, ValueError, RecursionError):
+        return False
+
+
+def decodes(stream: BinaryIO, mime_type: str) -> bool:
+    """Whether what a header promises is really there. A video has no decoder here and keeps its header's word, as
+    does a picture with more pixels than a decoder takes on."""
+    if mime_type == "application/x-tgsticker":
+        return _tgs_whole(stream)
+    if mime_type in {"video/webm", "video/x-matroska"}:
+        return True
+    if not mime_type.startswith("image/"):
+        return False
+    try:
+        from PIL import Image
+    except ImportError:
+        return True
+    stream.seek(0)
+    try:
+        with warnings.catch_warnings(), Image.open(stream) as image:
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            image.load()
+    except Image.DecompressionBombError:
+        return True
+    except (OSError, ValueError, SyntaxError, EOFError, struct.error, zlib.error):
+        return False
+    return True
 
 
 def header_facts(stream: BinaryIO) -> dict[str, Any] | None:

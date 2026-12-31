@@ -1,5 +1,6 @@
 """The sticker plugin on the original Manager: what the Host asks of it, and what it leaves in the environment."""
 import asyncio
+import gzip
 import io
 import json
 import os
@@ -49,16 +50,17 @@ def call(action, **arguments):
             "name": "sticker_catalog", "arguments": {"action": action, **arguments}}
 
 
-async def collect(bridge, content, platform="qq", summary=""):
+async def collect(bridge, content, platform="qq", summary="", source=None):
     """As the Host hands an original over: asked for first, then in parts."""
     digest = sha256(content).hexdigest()
-    known = await bridge.call(call("lookup", platform=platform, sha256=digest))
+    came = {} if source is None else {"source": source}
+    known = await bridge.call(call("lookup", platform=platform, sha256=digest, **came))
     if known["data"]["known"]:
         return None
     for offset in range(0, len(content), PART):
         part = content[offset:offset + PART]
         answer = await bridge.call(call("collect", platform=platform, sha256=digest, size=len(content), offset=offset,
-                                        bytes=b64encode(part).decode(), summary=summary))
+                                        bytes=b64encode(part).decode(), summary=summary, **came))
         assert answer["ok"] and answer["data"]["received"] == offset + len(part)
     return answer["data"]["id"]
 
@@ -124,6 +126,89 @@ async def test_late_description_does_not_recreate_deleted_metadata(tmp_path):
         assert not metadata.exists()
         kept, = (manager.files.root / "stickers/qq/files").iterdir()
         assert kept.read_bytes() == content
+
+
+def everything(root):
+    """Every byte the collection holds, its search cache included."""
+    return b"".join(path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file())
+
+
+async def test_a_sticker_goes_with_the_last_message_it_came_from(tmp_path):
+    async with environment(tmp_path) as (manager, socket):
+        bridge, content, root = StickerBridge(socket), picture(), manager.files.root / "stickers"
+        for platform, source in (("qq", "7:0"), ("telegram", "8:0")):
+            await collect(bridge, content, platform, "[甲乙丙]", source)
+        assert await collect(bridge, content, source="9:1") is None
+        await describe(bridge, content, ["得意洋洋"])
+        # Yuki renamed one file and copied it; the bytes are the sticker's all the same.
+        kept, = (root / "qq/files").iterdir()
+        kept.with_name("copy.png").write_bytes(content)
+        await bridge.forget([7])
+        assert len(list((root / "qq/files").iterdir())) == 2
+        assert await bridge.call(call("release", sources=["9:0"])) == {"ok": True, "data": {"removed": 0, "kept": 0}}
+        assert await bridge.call(call("release", sources=["9:1"])) == {"ok": True, "data": {"removed": 1, "kept": 0}}
+        assert not list((root / "qq/files").iterdir()) and not list((root / "qq/index").iterdir())
+        left = everything(root / "qq")
+        assert not any(word.encode() in left for word in ("甲乙", "得意", "一只猫", "加油"))
+        assert list((root / "telegram/files").iterdir())
+        await bridge.forget([8])
+        await bridge.forget([8])
+        assert not list((root / "telegram/files").iterdir())
+
+
+async def test_a_file_of_yukis_own_outlives_the_messages_that_showed_it(tmp_path):
+    async with environment(tmp_path) as (manager, socket):
+        bridge, content = StickerBridge(socket), picture("blue")
+        own = manager.files.root / "stickers/qq/files/mine.png"
+        own.parent.mkdir(parents=True)
+        own.write_bytes(content)
+        await bridge.call(call("rebuild"))
+        assert await collect(bridge, content, source="5:0") is None
+        await bridge.forget([5])
+        assert own.read_bytes() == content
+
+
+async def test_an_original_whose_message_went_while_it_was_on_the_way_is_not_kept(tmp_path):
+    async with environment(tmp_path) as (manager, socket):
+        bridge, content = StickerBridge(socket), noise()
+        digest = sha256(content).hexdigest()
+
+        async def part(offset, source):
+            return await bridge.call(call("collect", platform="qq", sha256=digest, size=len(content), offset=offset,
+                                          bytes=b64encode(content[offset:offset + PART]).decode(), summary="",
+                                          source=source))
+
+        starts = range(0, len(content), PART)
+        for start in starts[:-1]:
+            assert (await part(start, "3:0"))["ok"]
+        await bridge.forget([3])
+        assert await part(starts[-1], "3:0") == {"ok": False, "error": "sticker_source_removed"}
+        assert not list((manager.files.root / "stickers").rglob("*.png"))
+
+
+async def test_no_receipt_while_the_environment_is_away(tmp_path):
+    from yuki.emoji.host_bridge import StickerConnection
+
+    sent, connection = [], StickerConnection(tmp_path / "absent")
+    connection.send = sent.append
+    await connection.reply("h", "forget.request", {"key": "k", "watermark": 1, "sources": [1]})
+    answer, = sent
+    assert "result" not in answer and answer["error"]["code"] == -32010
+
+
+async def test_only_what_really_opens_is_offered(tmp_path):
+    async with environment(tmp_path) as (_, socket):
+        bridge, whole = StickerBridge(socket), noise()
+        lottie = gzip.compress(json.dumps({"v": "5", "layers": [], "w": 64, "h": 64}).encode())
+        bomb = gzip.compress(b'{"v":"5","layers":[],"w":1,"h":1,"pad":"' + b"x" * (17 * 1024 * 1024) + b'"}')
+        for content, words in ((whole[:-4000], "断图"), (lottie[:-20], "断动画"), (bomb, "炸弹"), (whole, "好图"),
+                               (lottie, "好动画")):
+            await collect(bridge, content, summary=words)
+        found = {goal: (await bridge.call(call("select", platform="qq", goal=goal, emotion="")))["data"]["sticker"]
+                 for goal in ("断图", "断动画", "炸弹", "好图")}
+        assert found["炸弹"] is None
+        assert {found[goal]["sha256"] for goal in ("断图", "断动画", "好图")} <= {
+            sha256(content).hexdigest() for content in (whole, lottie)}
 
 
 async def test_broken_transfer_keeps_nothing_and_starts_over(tmp_path):
@@ -212,4 +297,4 @@ async def test_declared_command_speaks_the_plugin_wire(tmp_path):
                 await process.wait()
     answers = {answer["id"]: answer["result"] for answer in answers}
     assert answers["host-1"] == {"ok": True, "data": {"platforms": []}}
-    assert answers["host-2"] == {"key": "erase-1", "watermark": 7, "proof": "stickers-stateless:erase-1:7"}
+    assert answers["host-2"] == {"key": "erase-1", "watermark": 7, "proof": "stickers-released:erase-1:7"}
