@@ -125,6 +125,19 @@ async def test_finish_policy_stays_with_the_host(policy):
     assert seen[0]["args"] == {"command": "top", "tty": True, "env": {"YUKI_WORK_ID": "work-a"}}
 
 
+async def test_command_goes_only_to_the_manager_the_host_means():
+    run = {"run_id": "run-1", "status": "queued", "pending": True, "manager": "first"}
+    other = {"error": "environment_replaced", "retryable": False, "admitted": False, "manager": "second"}
+    async with recorded({"terminal_exec": [run, other]}) as (bridge, seen, host):
+        taken = await bridge.call(call("terminal_exec", command="echo hi", manager="first"))
+        refused = await bridge.call(call("terminal_exec", "handle-2", command="echo hi", manager="first"))
+    assert [(frame["manager"], sorted(frame["args"])) for frame in seen] == [("first", ["command", "env"])] * 2
+    assert taken == {"ok": True, "data": run}
+    assert (refused["ok"], refused["error"]) == (False, "environment_replaced")
+    assert (refused["data"]["admitted"], refused["data"]["manager"]) == (False, "second")
+    assert [method for method, _ in host.asked] == ["terminal.scope", "terminal.bind", "terminal.scope"]
+
+
 async def test_command_with_secrets_is_never_relayed():
     async with recorded({}) as (bridge, seen, host):
         refused = await bridge.call(call("terminal_exec", command="true", secrets=["DEMO_TOKEN"]))

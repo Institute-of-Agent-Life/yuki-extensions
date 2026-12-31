@@ -76,6 +76,22 @@ async def test_manager_admits_real_jobs_despite_old_count_memory_and_outbox_limi
         await manager.close()
 
 
+async def test_command_meant_for_another_store_is_not_taken(tmp_path):
+    manager = manager_at(tmp_path)
+    args = {"command": "true"}
+    try:
+        for method, extra in (("terminal_exec", {}), ("terminal_exec_private", {"secret_env": {"A": "b"}})):
+            frame = {"method": method, "args": args, "request_id": method, **extra}
+            refused = await manager.handle({**frame, "manager": "another-store"})
+            assert refused == {"error": "environment_replaced", "retryable": False, "admitted": False}
+            assert manager.db.execute("SELECT COUNT(*) FROM jobs WHERE request_id=?", (method,)).fetchone()[0] == 0
+        frame = {"method": "terminal_exec", "args": args, "request_id": "terminal_exec"}
+        taken = await manager.handle({**frame, "manager": manager.identity})
+        assert taken["run_id"] and await manager.handle(frame) == taken
+    finally:
+        await manager.close()
+
+
 async def test_services_keep_real_policy_without_count_or_attempt_caps(tmp_path):
     manager = manager_at(tmp_path)
     try:
