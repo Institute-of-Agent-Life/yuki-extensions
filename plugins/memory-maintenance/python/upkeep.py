@@ -11,6 +11,8 @@ from prompts import request
 KINDS = ("dream", "reflection")
 # How often a call that never left the Host is tried before its item is given up for the night.
 TRIES = 3
+# How soon a run somebody asked for in chat is taken up, in seconds.
+ASKED = 5
 # A model may write for minutes, and the Host may go on to a fallback.
 PATIENCE = 1800
 
@@ -27,28 +29,34 @@ class Upkeep:
     def __init__(self, call, polls, clock, finished=lambda kind, report: None):
         self.call, self.polls, self.clock, self.finished = call, polls, clock, finished
         self.runs, self.tries = {}, {}
-        self.due = dict.fromkeys(KINDS, 0)
+        self.due, self.asked = dict.fromkeys(KINDS, 0), 0
 
     def host(self, method, **params):
         return self.call("maintenance.upkeep." + method, params)
 
     def step(self, kinds=KINDS):
         """At most one model call for each kind, so that operator jobs and erasure requests come in between."""
-        for kind in kinds:
-            if kind not in self.runs and self.clock() < self.due[kind]:
+        asked = self.clock() >= self.asked
+        if asked:
+            self.asked = self.clock() + ASKED
+        for kind in KINDS:
+            # An operator's own night schedule takes the clock's nights, not what a person asks for.
+            late = kind in kinds and self.clock() >= self.due[kind]
+            if kind not in self.runs and not late and not asked:
                 continue
             try:
-                more = self.advance(kind)
+                more = self.advance(kind, late)
             except PermissionError:
                 more = False
             if not more:
                 self.runs.pop(kind, None)
-                self.due[kind] = self.clock() + self.polls[kind]
+                if late:
+                    self.due[kind] = self.clock() + self.polls[kind]
 
-    def advance(self, kind):
+    def advance(self, kind, late):
         """Whether the run goes on at once."""
         if kind not in self.runs:
-            run = self.host("open", kind=kind)["run"]
+            run = self.host("open", kind=kind, **({} if late else dict(asked=True)))["run"]
             if run is None:
                 return False
             self.runs[kind] = run
@@ -59,6 +67,8 @@ class Upkeep:
         if found["phase"] == "organize":
             self.organize(run)
             return True
+        if found["phase"] != "finish":
+            return False  # A plan that waits for somebody to start it.
         self.finished(kind, self.host("finish", run=run))
         self.tries.clear()
         return False
@@ -87,7 +97,8 @@ class Upkeep:
             return True
         # Nothing was sent: people are talking, the day's limit is reached, or there is no credential.
         self.tries[item["id"]] = self.tries.get(item["id"], 0) + 1
-        if item["kind"] != "reflect" and self.tries[item["id"]] >= TRIES:
-            self.host("settle", item=item["id"], abandon=True)
-            return True
-        return False
+        if self.tries[item["id"]] < TRIES:
+            return False
+        self.tries.pop(item["id"])
+        # The Host keeps what only waits: a reflection while people talk or the day is spent, a request still out.
+        return self.host("settle", item=item["id"], abandon=True)["state"] != "open"
