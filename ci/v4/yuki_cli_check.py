@@ -2,7 +2,7 @@
 
 The client and env packages and the Plugin API 10 SDK lie in separate folders, as installed wheels may, so each run
 also imports one `yuki` out of all three. The Host part needs the pinned candidate of YUKI_HOST_BINARY, _SHA256 and _COMMIT; without
-one it is recorded as not run. No model is configured.
+one it is recorded as not run. The one model that is configured is at an address where nothing answers.
 """
 from contextlib import contextmanager
 from hashlib import file_digest, sha256
@@ -25,10 +25,30 @@ SUITE = "test_management.py"
 TABLE, PARSER = "core_commands.json", "core_commands.py"
 HOST = ("YUKI_HOST_BINARY", "YUKI_HOST_SHA256", "YUKI_HOST_COMMIT")
 CAPABILITIES = [
-    "control.character.mutate", "control.character.read", "control.health.read", "control.operation.read",
+    "control.character.mutate", "control.character.read", "control.config.file.content.read", "control.health.read",
+    "control.operation.read",
     "control.plugin.read", "control.system.read", "identity.binding.read", "identity.person.create",
     "identity.person.disable", "identity.person.forget", "identity.person.read", "identity.person.rename",
 ]
+TASKS = ("chat_agent", "memory_dream", "memory_extraction", "memory_self_reflection", "plugin_agent_session",
+         "utility_structured")
+MODELS = """schema_version = 3
+
+[profiles.only]
+provider = "openai_compatible"
+protocol = "chat_completions"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = ""
+model = "nobody-answers"
+timeout_seconds = 5.0
+max_retries = 0
+default_temperature = 0.1
+default_max_output_tokens = 1024
+structured_output_mode = "function_tool"
+capabilities = ["tools"]
+
+[routes]
+""" + "".join(f'{task} = "only"\n' for task in TASKS)
 TESTS = (
     "import sys, pytest\n"
     "def local(event, args):\n"
@@ -62,6 +82,7 @@ class Host:
         self.profiles = work / "model_profiles.toml"
         self.base = dict(PATH=os.defpath, HOME=str(work), TMPDIR=str(work), LANG="C.UTF-8")
         work.mkdir()
+        self.profiles.write_text(MODELS, encoding="utf-8")
         self.core("init", "--memory-mode", "lexical-only")
         config = self.data / "yuki.toml"
         config.write_text('operator_registry_file="operators.toml"\n' + config.read_text())
@@ -117,16 +138,24 @@ def same_commands(host, table):
                           capture_output=True, timeout=20)
     check(done.returncode == 0, "the Host prints its command tree")
     real, kept = json.loads(done.stdout), json.loads(table.read_text(encoding="utf-8"))
-    if real != kept:
-        raise AssertionError(f"{CLIENT}/tests/{TABLE} is not this Host's command tree (first difference: "
-                             f"{difference(real, kept)}); replace it with the output of `yuki-core command-tree`")
+    if found := differences(real, kept):
+        raise AssertionError(f"{CLIENT}/tests/{TABLE} is not this Host's command tree: {'; '.join(found)}. "
+                             "Replace it with the output of `yuki-core command-tree`")
 
 
-def difference(real, kept, path="yuki-core"):
-    if not (isinstance(real, dict) and isinstance(kept, dict)):
-        return path
-    key = next(key for key in sorted({*real, *kept}) if real.get(key) != kept.get(key))
-    return difference(real.get(key), kept.get(key), f"{path} {key}")
+def differences(real, kept, path="yuki-core"):
+    """Each command the Host's tree and the table do not have in common, and each that takes something else."""
+    ours, theirs = real.get("commands", {}), kept.get("commands", {})
+    found = [f"`{path}` takes other {part} in the Host" for part in ("options", "arguments")
+             if real.get(part) != kept.get(part)]
+    for name in sorted({*ours, *theirs}):
+        if name not in theirs:
+            found.append(f"`{path} {name}` is only in the Host")
+        elif name not in ours:
+            found.append(f"`{path} {name}` is only in the table")
+        else:
+            found += differences(ours[name], theirs[name], f"{path} {name}")
+    return found
 
 
 def scene(host):
@@ -153,7 +182,10 @@ def scene(host):
 
         character, _ = host.yuki("init-db", "--character-name", "另一個")
         check(character["display_name"] == "小雪", "only the first name initializes the character")
-        check(host.yuki("model", "routes")[0], "the routes and their fallbacks come from one Host")
+        routes, _ = host.yuki("model", "routes")
+        check(sorted(routes) == sorted(TASKS) and all(
+            (route["profile_id"], route["fallback_profile_ids"]) == ("only", []) for route in routes.values()),
+              "the routes and their fallbacks come from one Host")
 
         own = f"sqlite+aiosqlite:///{host.data / 'core.sqlite'}"
         status, _ = host.yuki("memory", "resident", "status", "--database-url", own)
@@ -186,7 +218,11 @@ def scene(host):
         host.yuki(*setting, SOURCE=value)
         stored = host.work / "command.secrets.json"
         check(stored.stat().st_mode & 0o777 == 0o600, "the secret file is private")
-        check(json.loads(stored.read_text()) == {person: {"TOKEN": {"value": value}}}, "the secret is stored")
+        kept = json.loads(stored.read_text())
+        # The id is the Host's own mark of this save. A later delete names the save by it.
+        mark = kept.get(person, {}).get("TOKEN", {}).get("id")
+        check(isinstance(mark, str) and mark and kept == {person: {"TOKEN": {"id": mark, "value": value}}},
+              "the secret is stored")
         revision = json.loads(subprocess.run(
             [host.binary, "--data", host.data, "operator", "person", "get", person], env=host.base,
             capture_output=True, timeout=20, check=True).stdout)["revision"]
