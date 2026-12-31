@@ -51,7 +51,8 @@ def deployment_command(settings: Settings, args: argparse.Namespace) -> int:
         print(json.dumps(_gateway_contract(), ensure_ascii=False, indent=2))
         return 0
     if args.command == "render-snowluma-runtime":
-        raise CommandUnavailable("render-snowluma-runtime", "yuki-core 没有写出 SnowLuma 运行时脚本的命令")
+        core(settings, "render-snowluma-runtime", f"--output={args.output}")
+        return 0
     # The token stays in the child's environment, where yuki-core reads it.
     environment = dict(os.environ)
     if (token := settings.optional("ONEBOT_ACCESS_TOKEN")) is not None:
@@ -92,13 +93,11 @@ def _initialize(settings: Settings, name: str | None) -> int:
         character = None
     if character is None:
         data = settings.core_data
-        known = any((data / name).exists() for name in ("yuki.toml", "core.sqlite"))
-        print(core(settings, "migrate" if known else "init").strip())
-        if name is not None:
-            raise CommandUnavailable(
-                "init-db --character-name",
-                "数据库已就绪，但角色名称由正在运行的 Host 写入；启动 Host 后重跑本命令",
-            )
+        if not any((data / item).exists() for item in ("yuki.toml", "core.sqlite")):
+            print(core(settings, "init").strip())
+        # Only a character that has no name of its own yet takes this one.
+        named = () if name is None else (f"--character-name={name}",)
+        print(core(settings, "migrate", *named).strip())
         return 0
     # A running Host migrated its database when it started.
     if name is not None:

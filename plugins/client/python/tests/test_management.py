@@ -774,12 +774,13 @@ def test_init_db(core, capsys):
     core.reply("init", value={"status": "initialized", "schema_version": 1})
     core.reply("migrate", value={"status": "migrated", "schema_version": 1})
     assert main(["init-db"]) == 0
-    assert shown(capsys)["status"] == "initialized"
+    assert [json.loads(line)["status"] for line in capsys.readouterr().out.splitlines()] == ["initialized", "migrated"]
     (core.data / "yuki.toml").write_text("format_version = 1\n")
-    assert main(["init-db", "--character-name", "Yuki"]) == 1
-    output = capsys.readouterr()
-    assert json.loads(output.out)["status"] == "migrated" and "启动 Host" in output.err
-    assert [call[0] for call in core.calls()] == ["operator", "init", "operator", "migrate"]
+    assert main(["init-db", "--character-name", "Yuki"]) == 0
+    assert shown(capsys)["status"] == "migrated"
+    first, init, migrate, again, named = core.calls()
+    assert (first[0], init, migrate, again[0]) == ("operator", ["init"], ["migrate"], "operator")
+    assert named == ["migrate", "--character-name=Yuki"]
 
     character = {"id": "c", "display_name": "Yuki", "revision": 1, "avatar_revision": 0}
     core.reply(*read, value=character)
@@ -826,8 +827,24 @@ def test_snowluma_config_takes_the_token_out_of_sight(core, tmp_path, capfd):
     assert row["token"] == SECRET and SECRET not in " ".join(row["argv"])
     output = capfd.readouterr()
     assert SECRET not in output.out + output.err
-    assert main(["render-snowluma-runtime", "--output", "x"]) == 1
-    assert "不可用" in capfd.readouterr().err
+    core.reply("render-snowluma-runtime", value={})
+    core.calls()
+    assert main(["render-snowluma-runtime", "--output", "x"]) == 0
+    assert core.calls() == [["render-snowluma-runtime", "--output=x"]]
+
+
+def test_the_pairing_link_install_sh_prints(monkeypatch):
+    from yuki.config import Settings
+    from yuki.services.client_link import pairing_link
+
+    assert Settings().client_public_url == ""
+    monkeypatch.setenv("CLIENT_PUBLIC_URL", " https://yuki.example/ ")
+    link = pairing_link(Settings().client_public_url, "a b")
+    assert link == "yuki://pair?server=https%3A%2F%2Fyuki.example&code=a+b"
+    for bad in ("yuki.example", "ftp://yuki.example", "https://u:p@yuki.example", "https://yuki.example?x=1"):
+        monkeypatch.setenv("CLIENT_PUBLIC_URL", bad)
+        with pytest.raises(ValueError, match="CLIENT_PUBLIC_URL"):
+            _ = Settings().client_public_url
 
 
 LEGACY_CORE = """#!{python}

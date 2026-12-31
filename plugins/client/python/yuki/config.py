@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
@@ -32,6 +33,23 @@ class Settings:
     @property
     def admin_api_url(self) -> str:
         return self.get("ADMIN_API_URL", "http://127.0.0.1:8080")
+
+    @property
+    def client_public_url(self) -> str:
+        """The address Yuki Desktop reaches this server at; empty when none is set."""
+        value = self.get("CLIENT_PUBLIC_URL", "").strip().rstrip("/")
+        if value:
+            url = urlsplit(value)
+            if (
+                url.scheme not in {"http", "https"}
+                or not url.hostname
+                or url.username
+                or url.password
+                or url.query
+                or url.fragment
+            ):
+                raise ValueError("CLIENT_PUBLIC_URL must be a client HTTP(S) base URL")
+        return value
 
     @property
     def core_binary(self) -> str:

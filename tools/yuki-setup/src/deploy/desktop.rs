@@ -13,7 +13,7 @@ use super::{
 use crate::Error;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, io, net::IpAddr, path::Path};
+use std::{fs, io, path::Path};
 
 const OPERATORS: &str = "config/control-operators.toml";
 const MODELS: &str = "webui-config/model_profiles.toml";
@@ -117,8 +117,7 @@ fn uuid4() -> Result<String, Error> {
     .join("-"))
 }
 
-/// The Host calls a model over https, or over http on its own loopback address. It refuses to
-/// start with any other endpoint, so an installation must not record one.
+/// The Host refuses to start with any other address, so an installation must not record one.
 fn check_endpoint(base: &str) -> Result<(), Error> {
     let invalid = "LLM_BASE_URL 必须是绝对 HTTP(S) 地址，且不含账号、查询或片段";
     let (scheme, rest) = base.split_once("://").ok_or(invalid)?;
@@ -144,11 +143,8 @@ fn check_endpoint(base: &str) -> Result<(), Error> {
     {
         return Err(invalid.into());
     }
-    let loopback = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     match scheme.to_ascii_lowercase().as_str() {
-        "https" => Ok(()),
-        "http" if loopback => Ok(()),
-        "http" => Err("endpoint_requires_https: Rust 版 Bot 只接受 https 模型地址，或 127.0.0.1 这类回环 IP 上的 http；未写入任何文件".into()),
+        "http" | "https" => Ok(()),
         _ => Err(invalid.into()),
     }
 }
@@ -531,8 +527,6 @@ mod tests {
             String::new(),
             good.replace("\"model\"", "\"modle\""),
             good.replace("chat_completions", KEY),
-            body("http://host.docker.internal:12345/v1", "m"),
-            body("http://localhost:1234/v1", "m"),
             body("https://user:isolated-local-test@api.example/v1", "m"),
             body("https://api.example/v1?key=isolated-local-test", "m"),
             body("https:///v1", "m"),
@@ -547,6 +541,8 @@ mod tests {
             "https://api.example",
             "http://127.0.0.1:1234/v1",
             "http://[::1]:1/v1",
+            "http://host.docker.internal:12345/v1",
+            "http://localhost:1234/v1",
         ] {
             check_endpoint(base).unwrap();
         }
