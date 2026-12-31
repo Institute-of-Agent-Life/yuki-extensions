@@ -36,6 +36,11 @@ MESSAGES = {
     "path_outside_workspace": "Yuki 环境里文件工具只读写 /workspace 下的路径（可写相对路径）；"
     "其他目录的文件先用 run_command 复制到 /workspace",
 }
+UNREACHED = frozenset({"sandbox_unavailable", "environment_unavailable"})
+UNREACHED_MESSAGES = {
+    "terminal_read": "这次读取没有结果，不代表原命令失败",
+    "terminal_control": "控制没有执行",
+}
 
 
 class HostRefused(ValueError):
@@ -147,7 +152,11 @@ class Bridge:
         except HostRefused:
             return failed("permission_denied", "这个命令不属于当前任务，本次没有执行")
         if name != "terminal_exec":
-            return self.answer(await self.client.execute(name, args, request_id=handle))
+            result = await self.client.execute(name, args, request_id=handle)
+            if result.get("error") in UNREACHED and not result.get("message"):
+                # What failed is this look or this control, not the command it is about.
+                result = {**result, "message": UNREACHED_MESSAGES[name]}
+            return self.answer(result)
         if scope["mode"] == "reconcile":
             result = await self.client.recover_command(handle)
         elif not await self.reachable():

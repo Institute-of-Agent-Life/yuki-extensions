@@ -170,6 +170,17 @@ async def test_absent_manager_is_unavailable_and_not_unknown(tmp_path):
         assert (answer["ok"], answer["error"]) == (False, "sandbox_unavailable"), request["name"]
 
 
+async def test_a_failed_look_at_a_command_does_not_say_that_it_never_ran(tmp_path):
+    bridge = Bridge(tmp_path / "absent", Host().ask)
+    read = await bridge.call(call("terminal_read", run_id="run-1"))
+    assert read["data"]["message"] == "这次读取没有结果，不代表原命令失败"
+    ended = {"run_id": "run-1", "status": "failed", "pending": False, "exit_code": -15, "error": "timeout",
+             "output": "half", "next_cursor": 4}
+    async with recorded({"terminal_read": [ended]}) as (bridge, _, _):
+        read = await bridge.call(call("terminal_read", run_id="run-1"))
+    assert read == {"ok": False, "error": "timeout", "data": {k: v for k, v in ended.items() if k != "error"}}
+
+
 async def test_original_manager_keeps_one_run_for_one_handle(tmp_path):
     manager = manager_at(tmp_path)
     try:
