@@ -663,3 +663,37 @@ async def test_native_explicit_timeout_keeps_written_file_and_real_exit(tmp_path
     state = json.loads((job / "state/status.json").read_text())
     assert state["status"] == "failed" and state["error"] == "timeout"
     assert (tmp_path / "result.txt").read_text() == "preserved"
+
+
+async def test_a_timed_out_command_is_read_whole_page_by_page_and_keeps_its_reason(tmp_path):
+    manager = manager_at(tmp_path)
+    try:
+        written = "".join(f"line {number}\n" for number in range(9000)).encode()
+        started = await manager.submit("terminal_exec", {"command": "seq"}, "long-run")
+        run = started["run_id"]
+        state = state_path(manager, run)
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "output-0.log").write_bytes(written)
+        (state / "status.json").write_text(json.dumps({"output_offset": len(written)}))
+        assert manager.finish(
+            run, "failed", {"exit_code": -15, "error": "timeout", "output": "line 0\n"}
+        )
+        pages, cursor = [], 0
+        while cursor < len(written):
+            page = await manager.handle(
+                {"method": "terminal_read", "args": {"run_id": run, "cursor": cursor}}
+            )
+            assert (page["error"], page["status"], page["exit_code"]) == ("timeout", "failed", -15)
+            assert page["cursor"] == cursor < page["next_cursor"]
+            pages.append(page["output"])
+            cursor = page["next_cursor"]
+        assert len(pages) > 1 and "".join(pages).encode() == written
+
+        # Its files are gone with their environment: the stored end still says what it knows.
+        (state / "status.json").unlink()
+        left = await manager.handle(
+            {"method": "terminal_read", "args": {"run_id": run, "cursor": 0}}
+        )
+        assert (left["error"], left["output"]) == ("timeout", "line 0\n")
+    finally:
+        await manager.close()
