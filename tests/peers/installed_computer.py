@@ -1,7 +1,11 @@
+import asyncio
 from dataclasses import replace
+import threading
 from types import SimpleNamespace
 
 import pytest
+from yuki_agent_connector import terminal as local
+from yuki_agent_connector.journal import Journal
 from yuki_local_agent.computer import ComputerAccess, FileRoute
 from yuki_local_agent.devices import Binding, Devices
 from yuki_local_agent.wire import Catalog
@@ -59,3 +63,41 @@ async def test_no_agent_needed_and_every_use_is_checked(tmp_path):
             access.terminal("owner", "computer", "run", "read")
     finally:
         devices.db.close()
+
+
+async def test_the_words_the_host_reads_of_a_slow_start_and_a_lost_observation(tmp_path, monkeypatch):
+    """The released Connector's own answers; the Host's scenes (CORE-063) repeat them word for word."""
+    journal = Journal(tmp_path / "journal.db", namespace="words")
+
+    async def broken(kind, event):
+        raise RuntimeError("the end could not be stored")
+
+    terminal = local.LocalTerminal(tmp_path / "runs", journal, broken)
+    prepare, held = local.process_arguments, threading.Event()
+
+    def slowly(args):
+        held.wait(20)
+        return prepare(args)
+
+    monkeypatch.setattr(local, "process_arguments", slowly)
+    command = dict(type="command", id="run", run_id="run", resource="terminal", action="exec",
+                   arguments=dict(command="exit 0"))
+
+    def words(receipt):
+        return receipt["status"], receipt.get("reason"), receipt["pending"]
+
+    assert journal.begin(command) is None
+    launch = asyncio.create_task(terminal.execute(command))
+    try:
+        await asyncio.sleep(0.1)
+        assert words(journal.operation("run")) == ("unknown", "original_dispatch_not_confirmed", True)
+        assert words(terminal.read("run", 0)) == ("unknown", "process_owner_lost", True)
+        held.set()
+        journal.complete("run", dict(type="response", id="run", result=await launch))
+        await asyncio.wait_for(terminal.runs["run"].done.wait(), 20)
+        await asyncio.sleep(0.1)
+        lost = ("unknown", "terminal_observation_lost", True)
+        assert words(journal.operation("run")) == words(terminal.read("run", 0)) == lost
+    finally:
+        held.set()
+        await asyncio.gather(launch, return_exceptions=True)
