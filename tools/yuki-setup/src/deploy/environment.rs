@@ -460,7 +460,7 @@ impl Document {
                     && !among(dropped, name)
                     && !updates.iter().any(|(updated, _)| updated == name)
                 {
-                    found.insert(name, entry.value.clone());
+                    found.insert(name.clone(), entry.value.clone());
                 }
             }
             found
@@ -563,7 +563,6 @@ mod tests {
         table[kind].as_array().unwrap().clone()
     }
 
-    /// What python-dotenv 1.2.2's `dotenv_values` gives for the same text, name by name.
     #[test]
     fn the_documented_spelling_of_a_setting_counts_before_another() {
         let document = Document::new("LLM_MODEL=ours\nllm_model=other\nllm_api_key=key\n");
@@ -573,6 +572,7 @@ mod tests {
         assert_eq!(document.values().get("LLM_API_KEY"), "");
     }
 
+    /// What python-dotenv 1.2.2's `dotenv_values` gives for the same text, name by name.
     #[test]
     fn a_file_reads_as_python_dotenv_reads_it() {
         let process = |name: &str| (name == "OUTSIDE").then(|| "process".to_owned());
