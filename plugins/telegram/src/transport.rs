@@ -125,6 +125,7 @@ pub fn upload(
     name: &str,
     mime: &str,
     caption: Option<&str>,
+    html: bool,
     reply: Option<i64>,
     bytes: Vec<u8>,
     timeout_seconds: u32,
@@ -155,6 +156,12 @@ pub fn upload(
         write!(
             body,
             "--{boundary}\r\nContent-Disposition: form-data; name=\"reply_parameters\"\r\n\r\n{parameters}\r\n"
+        )?;
+    }
+    if html {
+        write!(
+            body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n"
         )?;
     }
     if let Some(caption) = caption {

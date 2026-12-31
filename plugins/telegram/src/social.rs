@@ -1,9 +1,10 @@
-//! Original plain-text Telegram delivery. The Host owns each operation and its retry policy.
-use crate::{Error, transport};
+//! Original Telegram delivery, the text as it is and with links to whom it names. The Host owns each operation and its retry policy.
+use crate::{Error, mentions, transport};
 use serde_json::{Value, json};
 use yuki_plugin_sdk::Id;
 
 const TEXT_LIMIT: usize = 4096;
+const CAPTION_LIMIT: usize = 1024;
 
 pub(crate) fn route(arguments: &Value, bot: i64) -> Result<(&str, Option<i64>), Error> {
     let route = &arguments["route"];
@@ -55,7 +56,7 @@ pub fn plan(arguments: &Value, bot: i64) -> Result<Value, Error> {
     if let Some(message) = plain["message"].as_object_mut() {
         message.remove("reply_to_event_id");
     }
-    let mut planned = plan_parts(&plain, bot)?;
+    let mut planned = plan_parts(&plain)?;
     if let Some(reply) = reply {
         planned["parts"][0]["reply"] = reply.clone();
     }
@@ -104,45 +105,27 @@ fn without_reply(part: &Value) -> Value {
     plain
 }
 
-fn plan_parts(arguments: &Value, bot: i64) -> Result<Value, Error> {
+fn plan_parts(arguments: &Value) -> Result<Value, Error> {
     let message = &arguments["message"];
     if !arguments["media"].is_null() {
         let text = match message.get("text") {
             None => "",
             Some(text) => text.as_str().ok_or("invalid attachment caption")?,
         };
-        let end = text
-            .char_indices()
-            .nth(1024)
-            .map_or(text.len(), |(byte, _)| byte);
+        let named = mentions::read(arguments, text)?;
+        let pieces = mentions::pieces(text, &named, CAPTION_LIMIT, TEXT_LIMIT);
         let mut first = arguments.clone();
-        first["message"]["text"] = json!(&text[..end]);
+        first["message"]["text"] = json!(pieces[0]);
         let mut parts = vec![crate::attachment::part(&first)?];
-        if end < text.len() {
-            let tail = plan(
-                &json!({"route":arguments["route"],"message":{"text":&text[end..]}}),
-                bot,
-            )?;
-            parts.extend(
-                tail["parts"]
-                    .as_array()
-                    .ok_or("invalid text plan")?
-                    .iter()
-                    .cloned(),
-            );
-        }
+        parts.extend(pieces[1..].iter().map(|text| json!({ "text": text })));
         return Ok(json!({"parts":parts}));
     }
     let text = plain_text(message)?;
-    let mut start = 0;
-    let mut parts = Vec::new();
-    for (index, (byte, _)) in text.char_indices().enumerate().skip(1) {
-        if index % TEXT_LIMIT == 0 {
-            parts.push(json!({"text":&text[start..byte]}));
-            start = byte;
-        }
-    }
-    parts.push(json!({"text":&text[start..]}));
+    let named = mentions::read(arguments, text)?;
+    let parts: Vec<_> = mentions::pieces(text, &named, TEXT_LIMIT, TEXT_LIMIT)
+        .iter()
+        .map(|text| json!({ "text": text }))
+        .collect();
     Ok(json!({"parts":parts}))
 }
 
@@ -228,8 +211,13 @@ impl Pending {
         if text.chars().count() > TEXT_LIMIT || arguments["part_ordinal"].as_u64().is_none() {
             return Err(failed());
         }
+        let named = mentions::read(arguments, text).map_err(|_| failed())?;
         // Plain text has no parse_mode. Telegram displays the original literal characters.
         let mut payload = json!({"chat_id":chat, "text":text});
+        if !named.is_empty() {
+            payload["text"] = json!(mentions::html(text, &named));
+            payload["parse_mode"] = json!("HTML");
+        }
         if let Some(topic) = topic {
             payload["message_thread_id"] = topic.into();
         }
@@ -277,6 +265,11 @@ impl Pending {
         if checked != part {
             return Err("attachment part changed".into());
         }
+        let caption = part["caption"].as_str();
+        let named = mentions::read(args, caption.unwrap_or_default())?;
+        let linked = caption
+            .filter(|_| !named.is_empty())
+            .map(|text| mentions::html(text, &named));
         let sticker = part["sticker"].as_str();
         let mime = sticker.unwrap_or(mime);
         let (method, field) = native(part["kind"].as_str(), sticker.is_some(), mime)?;
@@ -288,7 +281,8 @@ impl Pending {
             topic,
             part["name"].as_str().ok_or("missing name")?,
             mime,
-            part["caption"].as_str(),
+            linked.as_deref().or(caption),
+            linked.is_some(),
             reply,
             bytes,
             seconds,
@@ -431,6 +425,17 @@ mod tests {
         );
         assert_eq!(joined, text);
         assert!(plan(&request, 102).is_err());
+    }
+    #[test]
+    fn a_name_at_the_edge_of_a_message_goes_whole_into_the_next() {
+        let text = format!("{}@Ice", "雪".repeat(4094));
+        let at = text.find('@').unwrap();
+        let named = json!([{"start":at,"end":text.len(),"native":"42"}]);
+        let mut asked = json!({"route":{"bot":"101","chat":"-15"},"message":{"text":text},"mentions":named});
+        let parts = plan(&asked, 101).unwrap();
+        assert_eq!(parts["parts"][1], json!({"text":"@Ice"}));
+        asked["mentions"][0]["start"] = json!(at + 1);
+        assert!(plan(&asked, 101).is_err());
     }
     #[test]
     fn preserves_unicode_and_rejects_unsupported_parts_before_dispatch() {

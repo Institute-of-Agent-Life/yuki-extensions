@@ -2,6 +2,7 @@ mod activity;
 mod attachment;
 mod ingress;
 mod media;
+mod mentions;
 mod receipts;
 mod social;
 mod transport;
@@ -65,15 +66,26 @@ fn frame(input: &HostInput) -> Result<Vec<u8>, Error> {
     Ok(input.recv()?.1?)
 }
 
+/// What this installation may do with this Host.
+struct Allowed {
+    media: bool,
+    send: bool,
+    activity: bool,
+    recall: bool,
+    mentions: bool,
+}
+
 fn initialize(
     input: &HostInput,
     out: &mut impl Write,
-) -> Result<(Calls, String, bool, bool, bool, bool), Error> {
+) -> Result<(Calls, String, Allowed), Error> {
     let binding: Binding = serde_json::from_str(&env::var("YUKI_PLUGIN_BINDING")?)?;
     let namespace = binding.namespace.clone();
     let media_grant = binding.grants.iter().any(|g| g == "gateway.media");
     let recall_grant = binding.grants.iter().any(|g| g == "gateway.recall");
     let send_grant = binding.grants.iter().any(|g| g == "gateway.send");
+    // The Host hands over whom a text names only to a gateway that can be asked to forget them.
+    let erasure_grant = binding.grants.iter().any(|g| g == "forget.owner");
     let activity_grant = binding.grants.iter().any(|g| g == "gateway.activity");
     let offer = binding.offer();
     let mut peer = Peer::new(binding)?;
@@ -107,7 +119,11 @@ fn initialize(
                 let recall = recall_grant && init["method_revisions"].as_array().is_some_and(|ms| {
                     ms.iter().any(|m| m["name"] == "gateway.recall" && m["revision"] == 1)
                 });
-                return Ok((Calls::negotiated(init)?, namespace, media, send, activity, recall));
+                let mentions = send && erasure_grant && init["method_revisions"].as_array().is_some_and(|ms| {
+                    ms.iter().any(|m| m["name"] == "gateway.read_mentions" && m["revision"] == 1)
+                });
+                let allowed = Allowed { media, send, activity, recall, mentions };
+                return Ok((Calls::negotiated(init)?, namespace, allowed));
             }
             Received::Response { result: Err(_), .. } => return Err("initialize refused".into()),
             Received::Notification => {}
@@ -190,10 +206,31 @@ struct Delivery {
     sources: Value,
 }
 enum Stage {
+    /// The Host is handing over whom the text names.
+    Naming(mentions::Reading),
     /// The Host is handing over the file's pages.
     Reading(attachment::Read),
     /// Telegram has the request.
     Sending(social::Pending),
+}
+impl Stage {
+    /// Asks the Host for the next page of what this stage reads.
+    fn ask(&self, calls: &mut Calls, out: &mut impl Write) -> Result<(), Error> {
+        let request = match self {
+            Self::Naming(reading) => {
+                calls.request(reading.request_id(), "gateway.read_mentions", reading.next())?
+            }
+            Self::Reading(read) => calls.request(read.request_id(), "media.open", read.next())?,
+            Self::Sending(_) => return Ok(()),
+        };
+        emit(out, &request)
+    }
+}
+/// A plan that waits for whom its text names.
+struct Planning {
+    reading: mentions::Reading,
+    since: Instant,
+    sources: Value,
 }
 struct Waiting {
     id: Id,
@@ -209,14 +246,12 @@ struct Gateway<'a> {
     bot: i64,
     base: &'a str,
     token: &'a str,
-    enabled: bool,
-    send: bool,
-    activity_enabled: bool,
-    recall_enabled: bool,
+    allowed: Allowed,
     directory: &'a Path,
     activity: activity::Activity,
     deliveries: Vec<Delivery>,
     waiting: VecDeque<Waiting>,
+    plans: Vec<Planning>,
     media: media::Media,
 }
 
@@ -230,6 +265,10 @@ fn no_media(out: &mut impl Write, id: &Id, why: &Error) -> Result<(), Error> {
         (-32000, "Telegram media unavailable")
     };
     emit(out, &json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
+}
+
+fn no_plan(out: &mut impl Write, id: &Id) -> Result<(), Error> {
+    emit(out, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported original Telegram delivery"}}))
 }
 
 impl Gateway<'_> {
@@ -256,32 +295,110 @@ impl Gateway<'_> {
             }
             Err(result) => return answer(out, &id, &result),
         };
-        let seconds = left(since).unwrap_or_default();
-        let begun = if seconds == 0 {
-            Err(json!({"state":"failed"}))
-        } else if method == "gateway.recall" {
-            social::Pending::recall(id.clone(), &params["arguments"], self.bot, self.base, self.token, seconds)
-                .map(Stage::Sending)
+        let begun = if method == "gateway.recall" {
+            match left(since) {
+                Some(seconds) => social::Pending::recall(
+                    id.clone(), &params["arguments"], self.bot, self.base, self.token, seconds,
+                )
+                .map(Stage::Sending),
+                None => Err(json!({"state":"failed"})),
+            }
+        } else {
+            self.begin(&id, params, since)
+        };
+        self.enter(&id, claim, begun, since, sources, calls, out)
+    }
+    /// The next stage of a part: whom it names, its file's pages, then Telegram.
+    fn begin(&self, id: &Id, params: Value, since: Instant) -> Result<Stage, Value> {
+        let failed = || json!({"state":"failed"});
+        let seconds = left(since).ok_or_else(failed)?;
+        if self.allowed.mentions && mentions::Reading::wanted(&params) {
+            mentions::Reading::new(id.clone(), params)
+                .map(Stage::Naming)
+                .map_err(|_| failed())
         } else if !params["arguments"]["media"].is_null() {
             attachment::Read::new(id.clone(), params)
                 .map(Stage::Reading)
-                .map_err(|_| json!({"state":"failed"}))
+                .map_err(|_| failed())
         } else {
             social::Pending::start(id.clone(), &params["arguments"], self.bot, self.base, self.token, seconds)
                 .map(Stage::Sending)
-        };
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn enter(
+        &mut self,
+        id: &Id,
+        claim: receipts::Claim,
+        begun: Result<Stage, Value>,
+        since: Instant,
+        sources: Value,
+        calls: &mut Calls,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
         match begun {
             Ok(stage) => {
-                if let Stage::Reading(read) = &stage {
-                    emit(out, &calls.request(read.request_id(), "media.open", read.next())?)?;
-                }
+                stage.ask(calls, out)?;
                 self.deliveries.push(Delivery { claim, stage, since, sources });
                 Ok(())
             }
             Err(result) => {
                 claim.save(&result)?;
-                answer(out, &id, &result)
+                answer(out, id, &result)
             }
+        }
+    }
+    /// The next page of whom a part names; after the last one the part goes on.
+    fn named(
+        &mut self,
+        index: usize,
+        page: Result<Value, Error>,
+        calls: &mut Calls,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        let Delivery { claim, stage, since, sources } = self.deliveries.remove(index);
+        let Stage::Naming(mut reading) = stage else {
+            return Err("unexpected page of mentions".into());
+        };
+        let id = reading.id.clone();
+        let begun = match page.and_then(|page| reading.receive(&page)) {
+            Ok(false) => Ok(Stage::Naming(reading)),
+            Ok(true) => reading
+                .finish()
+                .map_err(|_| json!({"state":"failed"}))
+                .and_then(|params| self.begin(&id, params, since)),
+            Err(_) => Err(json!({"state":"failed"})),
+        };
+        self.enter(&id, claim, begun, since, sources, calls, out)
+    }
+    /// How a text is divided, once it is known whom it names.
+    fn plan(&self, id: &Id, params: &Value, out: &mut impl Write) -> Result<(), Error> {
+        match social::plan(&params["arguments"], self.bot) {
+            Ok(plan) => answer(out, id, &plan),
+            Err(_) => no_plan(out, id),
+        }
+    }
+    fn planned(
+        &mut self,
+        index: usize,
+        page: Result<Value, Error>,
+        calls: &mut Calls,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        let Planning { mut reading, since, sources } = self.plans.remove(index);
+        let id = reading.id.clone();
+        match page.and_then(|page| reading.receive(&page)) {
+            Ok(false) => {
+                let request = calls.request(reading.request_id(), "gateway.read_mentions", reading.next())?;
+                emit(out, &request)?;
+                self.plans.push(Planning { reading, since, sources });
+                Ok(())
+            }
+            Ok(true) => match reading.finish() {
+                Ok(params) => self.plan(&id, &params, out),
+                Err(_) => no_plan(out, &id),
+            },
+            Err(_) => no_plan(out, &id),
         }
     }
     /// The next page of a file on its way out; with the last one it goes to Telegram.
@@ -328,7 +445,7 @@ impl Gateway<'_> {
     ) -> Result<(), Error> {
         match incoming {
             Incoming::Notification { method, params } => {
-                if self.activity_enabled && method == "gateway.activity" {
+                if self.allowed.activity && method == "gateway.activity" {
                     self.activity.receive(&params, self.bot, Instant::now());
                 }
                 Ok(())
@@ -343,6 +460,20 @@ impl Gateway<'_> {
                         self.page(index, page, calls, out)
                     }
                     // Late, for a delivery that was given up.
+                    None => Ok(()),
+                }
+            }
+            Incoming::Result { id, method, result } if method == "gateway.read_mentions" => {
+                let page = result.map_err(|_| "whom the text names is unavailable".into());
+                if let Some(index) = self.plans.iter().position(|p| p.reading.request_id() == id) {
+                    return self.planned(index, page, calls, out);
+                }
+                let asked = self.deliveries.iter().position(
+                    |d| matches!(&d.stage, Stage::Naming(reading) if reading.request_id() == id),
+                );
+                match asked {
+                    Some(index) => self.named(index, page, calls, out),
+                    // Late, for what was given up.
                     None => Ok(()),
                 }
             }
@@ -363,9 +494,10 @@ impl Gateway<'_> {
                         }
                         let Delivery { claim, stage, .. } = delivery;
                         match stage {
-                            Stage::Reading(read) => {
+                            Stage::Naming(mentions::Reading { id, .. })
+                            | Stage::Reading(attachment::Read { dispatch: id, .. }) => {
                                 claim.save(&json!({"state":"failed"}))?;
-                                answer(out, &read.dispatch, &json!({"state":"failed"}))?;
+                                answer(out, &id, &json!({"state":"failed"}))?;
                             }
                             // Its claim already says unknown.
                             Stage::Sending(upload) => {
@@ -373,6 +505,13 @@ impl Gateway<'_> {
                                 drop(upload);
                                 answer(out, &dispatch, &json!({"state":"unknown"}))?;
                             }
+                        }
+                    }
+                    for planning in std::mem::take(&mut self.plans) {
+                        if touched(&planning.sources, forgotten) {
+                            no_plan(out, &planning.reading.id)?;
+                        } else {
+                            self.plans.push(planning);
                         }
                     }
                     for waiting in std::mem::take(&mut self.waiting) {
@@ -389,19 +528,24 @@ impl Gateway<'_> {
                         "proof":"volatile-media-cleared-and-upload-pipe-closed"}}),
                     );
                 }
-                if self.send && method == "gateway.plan_send" {
-                    let reply = match social::plan(&params["arguments"], self.bot) {
-                        Ok(plan) => json!({"jsonrpc":"2.0","id":id,"result":plan}),
-                        Err(_) => {
-                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported original Telegram delivery"}})
-                        }
+                if self.allowed.send && method == "gateway.plan_send" {
+                    if !self.allowed.mentions || !mentions::Reading::wanted(&params) {
+                        return self.plan(&id, &params, out);
+                    }
+                    let sources = params["arguments"]["sources"].clone();
+                    let reading = match mentions::Reading::new(id.clone(), params) {
+                        Ok(reading) if self.plans.len() < WAITING => reading,
+                        _ => return no_plan(out, &id),
                     };
-                    return emit(out, &reply);
+                    let request = calls.request(reading.request_id(), "gateway.read_mentions", reading.next())?;
+                    emit(out, &request)?;
+                    self.plans.push(Planning { reading, since, sources });
+                    return Ok(());
                 }
-                if self.send
+                if self.allowed.send
                     && matches!(method.as_str(), "gateway.dispatch_part" | "gateway.recall")
                 {
-                    if method == "gateway.recall" && !self.recall_enabled {
+                    if method == "gateway.recall" && !self.allowed.recall {
                         return emit(out,&json!({"jsonrpc":"2.0","id":id,"result":{"state":"failed"}}));
                     }
                     // Not part of what is sent, and so not of the fingerprint its receipt is found by.
@@ -410,7 +554,7 @@ impl Gateway<'_> {
                     let asked = Waiting { id, method, params, since, sources };
                     return self.deliver(asked, calls, out);
                 }
-                if self.enabled && method == "gateway.media" {
+                if self.allowed.media && method == "gateway.media" {
                     return match self.media.page(&id, self.namespace, self.bot, &params, since) {
                         Ok(Some(page)) => answer(out, &id, &page),
                         Ok(None) => Ok(()),
@@ -440,7 +584,7 @@ impl Gateway<'_> {
                     lost
                 },
                 // Pages that do not come in time leave nothing of the send with Telegram.
-                Stage::Reading(_) => left(*since).is_none(),
+                Stage::Naming(_) | Stage::Reading(_) => left(*since).is_none(),
             };
             if !ended {
                 index += 1;
@@ -456,10 +600,14 @@ impl Gateway<'_> {
                     continue;
                 }
                 Stage::Sending(request) => (request.id.clone(), request.finish()),
+                Stage::Naming(reading) => (reading.id, json!({"state":"failed"})),
                 Stage::Reading(read) => (read.dispatch, json!({"state":"failed"})),
             };
             claim.save(&result)?;
             answer(out, &id, &result)?;
+        }
+        while let Some(index) = self.plans.iter().position(|p| left(p.since).is_none()) {
+            no_plan(out, &self.plans.remove(index).reading.id)?;
         }
         while self.waiting.front().is_some_and(|w| left(w.since).is_none()) {
             if let Some(late) = self.waiting.pop_front() {
@@ -493,7 +641,7 @@ impl Gateway<'_> {
 
 fn main() -> Result<(), Error> {
     let (input, mut out) = (host_input(), io::stdout().lock());
-    let (mut calls, namespace, enabled, send, activity_enabled, recall_enabled) = initialize(&input, &mut out)?;
+    let (mut calls, namespace, allowed) = initialize(&input, &mut out)?;
     if env::var("YUKI_PLUGIN_START_MODE").as_deref() == Ok("erasure_only") {
         // All retained media bytes and upload pipes belong to the previous process.
         // A cleanup-only instance acknowledges before opening any Bot connection.
@@ -564,14 +712,12 @@ fn main() -> Result<(), Error> {
         bot,
         base: &base,
         token: &token,
-        enabled,
-        send,
-        activity_enabled,
-        recall_enabled,
+        allowed,
         directory: &dir,
         activity: activity::Activity::default(),
         deliveries: Vec::new(),
         waiting: VecDeque::new(),
+        plans: Vec::new(),
         media: media::Media::default(),
     };
     loop {
@@ -620,7 +766,7 @@ fn main() -> Result<(), Error> {
             }
             let next = id.checked_add(1).ok_or("offset overflow")?;
             let mut envelope = ingress::normalize(update, bot, username)?;
-            if enabled {
+            if gateway.allowed.media {
                 envelope["media_identity"] = json!({"application":bot.to_string()});
             }
             let request_id = Id::Number(id);

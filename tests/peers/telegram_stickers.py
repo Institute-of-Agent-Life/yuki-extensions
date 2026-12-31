@@ -174,6 +174,135 @@ def forgetting(binary, directory):
         api.server_close()
 
 
+def naming(binary, directory):
+    """Whom a text names comes from the Host by pages, and only that account is linked."""
+    directory.mkdir()
+    sent = []
+
+    class API(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            method = self.path.removeprefix("/bot101:fixture/")
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if method == "getMe":
+                result = {"id": 101, "is_bot": True, "username": "OriginalBot"}
+            elif method == "getUpdates":
+                time.sleep(.05)
+                result = []
+            else:
+                if method == "sendMessage":
+                    asked = json.loads(raw)
+                    sent.append((method, asked["text"], asked.get("parse_mode")))
+                else:
+                    form = uploaded(self.headers, raw)
+                    sent.append((method, form["caption"], "HTML" if "parse_mode" in form["fields"] else None))
+                result = {"chat": {"id": -1001}, "message_id": 23}
+            body = json.dumps({"ok": True, "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except ConnectionError:
+                pass
+
+    api = ThreadingHTTPServer(("127.0.0.1", 0), API)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    passed, numbers = [], iter(range(1, 100))
+    file = b"original file"
+    media = {"artifact_id": "held", "version": hashlib.sha256(file).hexdigest()}
+
+    def equal(name, actual, expected):
+        assert actual == expected, (name, actual, expected)
+        passed.append(name)
+
+    def mention(text, name, native, long=0):
+        start = text.encode().index(name.encode())
+        return {"start": start, "end": start + len(name.encode()), "account": "account", "native": native,
+                "label": name[1:] + "x" * long, "assignment": None, "source": 1}
+
+    def source(mentions):
+        data = json.dumps(mentions, ensure_ascii=False, separators=(",", ":")).encode()
+        return data, {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    try:
+        with bot_process(binary, directory, api, 101, ("media.open", "forget.owner")) as (send, read):
+            def exchange(method, arguments, mentions=(), broken=False):
+                number, pages = next(numbers), 0
+                data, described = source(list(mentions))
+                if mentions:
+                    arguments = {**arguments, "mentions_source": described}
+                send(id=number, method=method, params={"handle": f"call-{number}", "arguments": arguments})
+                while (frame := read()).get("method") in ("gateway.read_mentions", "media.open"):
+                    asked = frame["params"]
+                    assert asked["handle"] == f"call-{number}", frame
+                    naming = frame["method"] == "gateway.read_mentions"
+                    whole = data if naming else file
+                    pages += naming
+                    piece = whole[asked["offset"]:asked["offset"] + asked["length"]]
+                    page = {"offset": asked["offset"], "total": len(whole), "bytes": base64.b64encode(piece).decode(),
+                            "done": asked["offset"] + len(piece) == len(whole)}
+                    if naming:
+                        page["sha256"] = "0" * 64 if broken else described["sha256"]
+                    else:
+                        page |= {"mime": "text/plain", "version": media["version"]}
+                    send(id=frame["id"], result=page)
+                assert frame["id"] == number, frame
+                return frame, pages
+
+            route = {"route": CHAT}
+            text = '雪 @Ice<a href="tg://user?id=7">我</a> & @群友'
+            names = [mention(text, "@Ice<a", "42", long=20000), mention(text, "@群友", "guest")]
+            planned, pages = exchange("gateway.plan_send", {**route, "message": {"text": text}}, names)
+            equal("a text is planned as it is written, once all pages of whom it names have come",
+                  (planned["result"], pages), ({"parts": [{"text": text}]}, 2))
+            part = {**route, "part_ordinal": 0, "part": {"text": text}}
+            answer, _ = exchange("gateway.dispatch_part", part, names)
+            equal("a name goes to Telegram as a link to its own account, and nothing in a text makes one",
+                  (answer["result"], sent.pop()),
+                  (CONFIRMED[0], ("sendMessage", '雪 <a href="tg://user?id=42">@Ice&lt;a</a> href=&quot;tg://user?id=7&quot;'
+                                                 "&gt;我&lt;/a&gt; &amp; @群友", "HTML")))
+            answer, _ = exchange("gateway.dispatch_part", part)
+            equal("a text that names nobody goes out as it is written, without a parse mode",
+                  (answer["result"], sent.pop()), (CONFIRMED[0], ("sendMessage", text, None)))
+            edge = "雪" * 4094 + "@Ice"
+            planned, _ = exchange("gateway.plan_send", {**route, "message": {"text": edge}}, [mention(edge, "@Ice", "42")])
+            equal("a name at the end of a full message goes whole into the next one",
+                  planned["result"], {"parts": [{"text": "雪" * 4094}, {"text": "@Ice"}]})
+            answer, _ = exchange("gateway.dispatch_part", part, names, broken=True)
+            refused, _ = exchange("gateway.plan_send", {**route, "message": {"text": text}}, names, broken=True)
+            equal("when whom a text names cannot be read, nothing is sent",
+                  (answer["result"], "error" in refused, sent), ({"state": "failed"}, True, []))
+            caption = "给 @Ice <看>"
+            message = {"artifact_id": "held", "attachment_kind": "file", "name": "a.txt", "text": caption}
+            named = [mention(caption, "@Ice", "42")]
+            planned, _ = exchange("gateway.plan_send", {**route, "message": message, "media": media}, named)
+            part, = planned["result"]["parts"]
+            answer, _ = exchange("gateway.dispatch_part", {**route, "media": media, "purpose": "deliver",
+                                                           "part_ordinal": 0, "part": part}, named)
+            equal("a file's caption links whom it names too", (answer["result"], part["caption"], sent),
+                  (CONFIRMED[0], caption,
+                   [("sendDocument", '给 <a href="tg://user?id=42">@Ice</a> &lt;看&gt;', "HTML")]))
+            number = next(numbers)
+            _, described = source(names)
+            send(id=number, method="gateway.plan_send", params={"handle": "forgotten", "arguments": {
+                **route, "message": {"text": text}, "sources": [5], "mentions_source": described}})
+            asked = read()
+            assert asked["method"] == "gateway.read_mentions", asked
+            send(id=99, method="forget.request", params={"key": "one", "watermark": 1, "sources": [5]})
+            ended = {frame["id"]: "error" in frame for frame in (read(), read())}
+            send(id=asked["id"], error={"code": -32000, "message": "gone"})
+            planned, _ = exchange("gateway.plan_send", {**route, "message": {"text": "还在"}})
+            equal("forgetting a message ends the plan that reads its names, and a late page changes nothing",
+                  (ended, planned["result"]), ({number: True, 99: False}, {"parts": [{"text": "还在"}]}))
+        return passed
+    finally:
+        api.shutdown()
+        api.server_close()
+
+
 def exercise(binary, directory):
     """The assertions that passed, and the upstream nodes they answer."""
     directory.mkdir(parents=True)
@@ -270,6 +399,7 @@ def exercise(binary, directory):
             equal("each sticker or file asked for made one platform request", len(uploads), len(FORMATS) + 1)
         passed += busy(binary, directory / "busy")
         passed += forgetting(binary, directory / "forgetting")
+        passed += naming(binary, directory / "naming")
         return {"assertions": passed, "nodes": nodes}
     finally:
         api.shutdown()
