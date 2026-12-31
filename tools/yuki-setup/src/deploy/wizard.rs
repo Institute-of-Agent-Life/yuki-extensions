@@ -88,6 +88,13 @@ struct Draft {
     saved: Option<Saved>,
     /// Whether an existing model file is to search with its own model.
     search: bool,
+    /// Whether the model file that a first installation found has an auxiliary model.
+    kept: Option<bool>,
+    /// Whether the main model of a deployment that is set up can search.
+    searches: bool,
+    /// What the model file itself switches on or off, whatever the settings say.
+    own_search: Option<bool>,
+    own_vision: Option<bool>,
 }
 
 fn configured(value: &str) -> &str {
@@ -118,6 +125,10 @@ impl Draft {
             platforms: BTreeMap::new(),
             saved: None,
             search: false,
+            kept: None,
+            searches: true,
+            own_search: None,
+            own_vision: None,
         }
     }
 
@@ -134,6 +145,15 @@ impl Draft {
         configured(self.values.get(name)).to_owned()
     }
 
+    /// Whether a search that is switched on finds an address.
+    fn can_search(&self) -> bool {
+        if self.saved.is_some() {
+            return self.searches;
+        }
+        let value = |name| self.values.get(name);
+        desktop::searchable(value("LLM_PROVIDER"), &self.protocol, value("LLM_BASE_URL"))
+    }
+
     fn on(&self, name: &str, unset: bool) -> bool {
         match self.values.get(name) {
             "" => unset,
@@ -143,11 +163,7 @@ impl Draft {
 }
 
 fn absolute(label: &str, value: &str) -> Result<(), Stop> {
-    let valid = value.split_once("://").is_some_and(|(scheme, rest)| {
-        ["http", "https"].contains(&scheme.to_lowercase().as_str())
-            && rest.split(['/', '?', '#']).next() != Some("")
-    });
-    if valid {
+    if desktop::absolute(value) {
         Ok(())
     } else {
         Err(format!("{label} 必须是绝对 HTTP(S) 地址").into())
@@ -244,6 +260,13 @@ fn basic(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     secret(ui, draft, "主模型 API Key", "LLM_API_KEY")?;
     let model = ui.ask("主模型名称", &draft.configured("LLM_MODEL"))?;
     draft.set("LLM_MODEL", &model);
+    let missing: Vec<&str> = ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL"]
+        .into_iter()
+        .filter(|name| draft.configured(name).is_empty())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("基础配置不完整：{}", missing.join(", ")).into());
+    }
     absolute("主模型 Base URL", &base)?;
     answers(draft).map(|_| ())
 }
@@ -262,7 +285,15 @@ fn answers(draft: &Draft) -> Result<Answers, Stop> {
 
 fn auxiliary(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     ui.info("辅助任务模型沿用主模型协议，用于自省和 Dream，需要能用文本返回 JSON。");
-    draft.auxiliary = ui.confirm("启用辅助任务模型？", draft.auxiliary)?;
+    let wanted = ui.confirm("启用辅助任务模型？", draft.auxiliary)?;
+    if let Some(kept) = draft.kept.filter(|kept| *kept != wanted) {
+        return Err(format!(
+            "已有的模型配置文件会保留，它的辅助任务模型是{}的；请照它选择，或退出后移走这个文件",
+            state(kept)
+        )
+        .into());
+    }
+    draft.auxiliary = wanted;
     if !draft.auxiliary {
         return Ok(());
     }
@@ -317,7 +348,15 @@ fn embedding(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     )
 }
 
+const OWN: &str = "它优先于这里的选择；请用 yuki admin model 修改。";
+const NO_SEARCH: &str =
+    "主模型的服务没有可用的搜索接口，开启后也不能搜索；可在模型管理里另外指定搜索连接。";
+
 fn web(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
+    if draft.own_search.is_some() {
+        ui.info(&format!("模型配置文件里有自己的 [search]，{OWN}"));
+        return Ok(());
+    }
     ui.info("读网页由 Yuki 自己完成；搜索沿用主模型的密钥另发请求。");
     let choices = [
         ("disabled", "关闭"),
@@ -335,11 +374,18 @@ fn web(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     draft.search = mode == "native";
     if draft.search {
         draft.set("WEB_SEARCH_BACKEND", "model");
+        if !draft.can_search() {
+            ui.warning(NO_SEARCH);
+        }
     }
     Ok(())
 }
 
 fn vision(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
+    if draft.own_vision.is_some() {
+        ui.info(&format!("模型配置文件里有自己的 [vision]，{OWN}"));
+        return Ok(());
+    }
     ui.info(
         "按模型配置中的 image_input 判断是否把图片交给主模型。独立识图可供插件和表情识别使用。",
     );
@@ -478,12 +524,16 @@ fn with_gateway(values: &Values, snowluma: bool) -> String {
 }
 
 /// What the bundled SnowLuma's containers need, checked before they are started with it.
-fn check_gateway(values: &Values) -> Result<(), Stop> {
+pub(super) fn check_gateway(values: &Values) -> Result<(), Error> {
     let or = |name: &str, unset: &str| match values.get(name).trim() {
         "" => unset.to_owned(),
         value => value.to_owned(),
     };
-    let whole = |text: &str| text.parse::<u64>().ok();
+    // Digits alone, as the original and the start script take it: the parser would accept a sign.
+    let whole = |text: &str| {
+        let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+        text.parse::<u64>().ok().filter(|_| digits)
+    };
     for name in ["SNOWLUMA_IMAGE", "SNOWLUMA_VNC_PASSWORD"] {
         if configured(values.get(name)).is_empty() {
             return Err(format!("SnowLuma 模式必须配置 {name}").into());
@@ -671,8 +721,12 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
         value => value,
     };
     let embedding = draft.on("MEMORY_EMBEDDING_ENABLED", false);
-    let vision = draft.on("VISION_ENABLED", false);
+    let own_vision = draft.own_vision.is_some();
+    let vision = draft
+        .own_vision
+        .unwrap_or(draft.on("VISION_ENABLED", false));
     let web = web_mode(draft);
+    let web_on = draft.own_search.unwrap_or(web != "disabled");
     let (model, key) = match &draft.saved {
         Some(saved) => (saved.model.as_str(), saved.key),
         None => (value("LLM_MODEL"), true),
@@ -691,7 +745,8 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
         (embedding, "Embedding", "MEMORY_EMBEDDING_MODEL"),
         (vision, "Vision", "VISION_MODEL"),
     ] {
-        if on {
+        // The model file has its own.
+        if on && !(own_vision && name == "VISION_MODEL") {
             let gap = if name == "LLM_FLASH_MODEL" {
                 ""
             } else {
@@ -704,7 +759,7 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
     for (name, on) in [
         ("Flash", draft.auxiliary),
         ("Embedding", embedding),
-        ("Web", web != "disabled"),
+        ("Web", web_on && draft.can_search()),
         ("Vision", vision),
         ("Plugin", draft.on("PLUGIN_SYSTEM_ENABLED", false)),
         ("Automation", automation),
@@ -717,6 +772,9 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
         }
     }
     ui.line(&format!("Web 模式：{web}"));
+    if web_on && !draft.can_search() {
+        ui.warning(NO_SEARCH);
+    }
     if let Some(selected) = &draft.plugins {
         let selected = if selected.is_empty() {
             "全部关闭".to_owned()
@@ -1056,6 +1114,9 @@ fn standing(root: &Path, document: &Document) -> Result<(Draft, bool), Stop> {
     }
     let found = desktop::standing(root, &settings)?;
     draft.auxiliary = found.auxiliary;
+    draft.searches = found.searches;
+    draft.own_search = found.search;
+    draft.own_vision = found.vision;
     let connection = found.connection.unwrap_or_default();
     let named = |name: &str| connection[name].as_str().map(str::trim).unwrap_or_default();
     if !named("protocol").is_empty() {
@@ -1096,9 +1157,7 @@ fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
     if tempfile::tempfile_in(root).is_err() {
         return Err("部署目录不可写".into());
     }
-    if !root.join(desktop::MODELS).is_file() && root.join("config/model_profiles.toml").is_file() {
-        return Err("发现旧 config/model_profiles.toml，但新 webui-config/model_profiles.toml 不存在；先按 Model-Profile-Path-Migration.md 核对并迁移模型文件及同目录 secrets，再运行 setup。".into());
-    }
+    desktop::migrated(root)?;
     ui.success("部署目录可写，配置模板存在");
     let new = !taken(&root.join(".env"))?;
     let left = {
@@ -1124,6 +1183,12 @@ fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
     let mut draft = if first {
         let mut draft = Draft::new(document.values());
         draft.set("MODEL_PROFILES_FILE", desktop::MODELS);
+        // Left by an installation that did not come to its end.
+        let found = desktop::standing(root, &document.settings())?;
+        draft.auxiliary = found.auxiliary;
+        draft.kept = found.found.then_some(found.auxiliary);
+        draft.own_search = found.search;
+        draft.own_vision = found.vision;
         draft
     } else {
         let (draft, whole) = standing(root, &document)?;
@@ -1627,6 +1692,62 @@ mod tests {
         assert_eq!(read(root, desktop::MODELS), "models");
     }
 
+    // Upstream: model_profiles_use_flash gives the first answer of the page.
+    #[test]
+    fn a_model_file_that_is_kept_decides_about_the_auxiliary_model() {
+        let work = deployment();
+        let root = work.path();
+        let mut answers = vec![
+            "openai_compatible",
+            "https://api.example.com/v1",
+            "test-model",
+            "y",
+            "y",
+            "small",
+        ];
+        let rest = PLAIN[4..].iter().copied().chain(["", "", "", "y"]);
+        answers.extend(rest.clone());
+        assert_eq!(told(root, &answers).code, 0);
+        fs::remove_file(root.join(".env")).unwrap();
+        // The first answer is refused, the second is the one that Enter gives.
+        let mut again = answers[..3].to_vec();
+        again.extend(["n", "", "y", "small"]);
+        again.extend(rest);
+        let done = told(root, &again);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("它的辅助任务模型是开启的"));
+        let env = Document::load(root).unwrap().values();
+        assert_eq!(env.get("LLM_FLASH_MODEL"), "small");
+    }
+
+    #[test]
+    fn a_search_that_finds_no_address_is_not_shown_as_on() {
+        for (provider, on) in [("groq", false), ("deepseek", true)] {
+            let work = deployment();
+            let mut answers = with(&["", "", "", "y"]);
+            answers[0] = provider;
+            answers[5] = "native";
+            let done = told(work.path(), &answers);
+            assert_eq!(done.code, 0, "{}", done.output);
+            assert_eq!(done.output.contains("✓ Web：开启"), on, "{provider}");
+            assert_eq!(done.output.contains(NO_SEARCH), !on, "{provider}");
+        }
+    }
+
+    #[test]
+    fn a_model_that_was_not_filled_in_is_named_as_upstream_names_it() {
+        let work = deployment();
+        let mut answers = vec![
+            "openai_compatible",
+            "https://api.example.com/v1",
+            "replace-with-model-name",
+        ];
+        answers.extend(with(&["", "", "", "y"]));
+        let done = told(work.path(), &answers);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("× 基础配置不完整：LLM_MODEL"));
+    }
+
     #[test]
     fn a_choice_of_plugins_that_is_there_stays_when_none_is_made() {
         let work = deployment();
@@ -1747,7 +1868,7 @@ mod tests {
             values.set("SNOWLUMA_IMAGE", "own/snowluma:1");
             values.set("SNOWLUMA_VNC_PASSWORD", "long-enough");
             values.set(name, value);
-            check_gateway(&values)
+            check_gateway(&values).map_err(Stop::from)
         };
         assert_eq!(given("SNOWLUMA_MEMORY_LIMIT", "4g"), Ok(()));
         for (name, value) in [
@@ -1755,6 +1876,7 @@ mod tests {
             ("SNOWLUMA_VNC_PASSWORD", "short"),
             ("SNOWLUMA_WEBUI_HOST_PORT", "70000"),
             ("SNOWLUMA_UID", "-1"),
+            ("SNOWLUMA_UID", "+1"),
             ("SNOWLUMA_EXTRA_QQ_HOMES", "/root"),
             ("SNOWLUMA_EXTRA_QQ_HOMES", "/app/qq-accounts/../x"),
             ("SNOWLUMA_MEMORY_LIMIT", "much"),
