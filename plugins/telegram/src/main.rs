@@ -8,6 +8,7 @@ mod transport;
 
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -145,6 +146,30 @@ fn commit_cursor(dir: &Path, cursor: &Path, offset: i64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Deliveries under way at once, and those that wait for one of them to end.
+const DELIVERING: usize = 4;
+const WAITING: usize = 32;
+/// Shorter than the Host waits for a part, so one that never began is answered as what it is.
+const TURN: Duration = Duration::from_secs(8);
+
+/// One operation of the Host's under its durable claim.
+struct Delivery {
+    claim: receipts::Claim,
+    stage: Stage,
+}
+enum Stage {
+    /// The Host is handing over the file's pages.
+    Reading(attachment::Read),
+    /// Telegram has the request.
+    Sending(social::Pending),
+}
+struct Waiting {
+    id: Id,
+    method: String,
+    params: Value,
+    since: Instant,
+}
+
 struct Gateway<'a> {
     namespace: &'a str,
     bot: i64,
@@ -155,16 +180,101 @@ struct Gateway<'a> {
     activity_enabled: bool,
     recall_enabled: bool,
     directory: &'a Path,
-    claim: Option<receipts::Claim>,
     activity: activity::Activity,
-    pending: Option<social::Pending>,
-    reading: Option<attachment::Read>,
+    deliveries: Vec<Delivery>,
+    waiting: VecDeque<Waiting>,
     media: media::Media,
 }
 
+fn answer(out: &mut impl Write, id: &Id, result: &Value) -> Result<(), Error> {
+    emit(out, &json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+fn no_media(out: &mut impl Write, id: &Id) -> Result<(), Error> {
+    emit(out, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Telegram media unavailable"}}))
+}
+
 impl Gateway<'_> {
-    fn settle(&mut self, result: &Value) -> Result<(),Error> {
-        self.claim.take().ok_or("missing dispatch claim")?.save(result)
+    /// Takes up one part or recall, now or when another has ended. The same operation again reads its durable
+    /// receipt, also while it is under way.
+    fn deliver(
+        &mut self,
+        id: Id,
+        method: String,
+        params: Value,
+        calls: &mut Calls,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        let full = self.deliveries.len() >= DELIVERING;
+        let claim = match receipts::Claim::begin(
+            self.directory, self.namespace, self.bot, &method, &params, full,
+        )? {
+            Ok(claim) => claim,
+            Err(result) if result.is_null() => {
+                if self.waiting.len() >= WAITING {
+                    return answer(out, &id, &json!({"state":"failed"}));
+                }
+                self.waiting.push_back(Waiting { id, method, params, since: Instant::now() });
+                return Ok(());
+            }
+            Err(result) => return answer(out, &id, &result),
+        };
+        let begun = if method == "gateway.recall" {
+            social::Pending::recall(id.clone(), &params["arguments"], self.bot, self.base, self.token)
+                .map(Stage::Sending)
+        } else if !params["arguments"]["media"].is_null() {
+            attachment::Read::new(id.clone(), params)
+                .map(Stage::Reading)
+                .map_err(|_| json!({"state":"failed"}))
+        } else {
+            social::Pending::start(id.clone(), &params["arguments"], self.bot, self.base, self.token)
+                .map(Stage::Sending)
+        };
+        match begun {
+            Ok(stage) => {
+                if let Stage::Reading(read) = &stage {
+                    emit(out, &calls.request(read.request_id(), "media.open", read.next())?)?;
+                }
+                self.deliveries.push(Delivery { claim, stage });
+                Ok(())
+            }
+            Err(result) => {
+                claim.save(&result)?;
+                answer(out, &id, &result)
+            }
+        }
+    }
+    /// The next page of a file on its way out; with the last one it goes to Telegram.
+    fn page(
+        &mut self,
+        index: usize,
+        page: Result<Value, Error>,
+        calls: &mut Calls,
+        out: &mut impl Write,
+    ) -> Result<(), Error> {
+        let Delivery { claim, stage } = self.deliveries.remove(index);
+        let Stage::Reading(mut read) = stage else {
+            return Err("unexpected attachment page".into());
+        };
+        let id = read.dispatch.clone();
+        match page.and_then(|page| read.receive(page)) {
+            Ok(false) => {
+                emit(out, &calls.request(read.request_id(), "media.open", read.next())?)?;
+                self.deliveries.push(Delivery { claim, stage: Stage::Reading(read) });
+                return Ok(());
+            }
+            Ok(true) => {
+                let (args, mime, bytes) = read.into_upload()?;
+                let sent = social::Pending::upload(id.clone(), &args, self.bot, self.base, &mime, bytes);
+                if let Ok(request) = sent {
+                    self.deliveries.push(Delivery { claim, stage: Stage::Sending(request) });
+                    return Ok(());
+                }
+            }
+            Err(_) => {}
+        }
+        let failed = json!({"state":"failed"});
+        claim.save(&failed)?;
+        answer(out, &id, &failed)
     }
     fn callback(
         &mut self,
@@ -180,70 +290,43 @@ impl Gateway<'_> {
                 Ok(())
             }
             Incoming::Result { id, method, result } if method == "media.open" => {
-                if self
-                    .reading
-                    .as_ref()
-                    .is_none_or(|read| read.request_id() != id)
-                {
-                    return Ok(());
+                let asked = self.deliveries.iter().position(
+                    |d| matches!(&d.stage, Stage::Reading(read) if read.request_id() == id),
+                );
+                match asked {
+                    Some(index) => {
+                        let page = result.map_err(|_| "original attachment unavailable".into());
+                        self.page(index, page, calls, out)
+                    }
+                    // Late, for a delivery that was given up.
+                    None => Ok(()),
                 }
-                let Some(mut read) = self.reading.take() else {
-                    return Ok(());
-                };
-                let dispatch = read.dispatch.clone();
-                let got = result
-                    .map_err(|_| "original attachment unavailable".into())
-                    .and_then(|p| read.receive(p));
-                let state = match got {
-                    Ok(false) => {
-                        self.read_page(read, calls, out)?;
-                        return Ok(());
-                    }
-                    Ok(true) => {
-                        let (args, mime, bytes) = read.into_upload()?;
-                        if let Ok(request) = social::Pending::upload(
-                            dispatch.clone(),
-                            &args,
-                            self.bot,
-                            self.base,
-                            &mime,
-                            bytes,
-                        ) {
-                            self.pending = Some(request);
-                            return Ok(());
-                        }
-                        "failed"
-                    }
-                    Err(_) => "failed",
-                };
-                self.settle(&json!({"state":state}))?;
-                emit(
-                    out,
-                    &json!({"jsonrpc":"2.0","id":dispatch,"result":{"state":state}}),
-                )
             }
             Incoming::Result { .. } => Err("unexpected gateway receipt".into()),
             Incoming::Call { id, method, params } => {
                 if method == "forget.request" {
                     // A forgotten source must not leave readable bytes or a live upload.
-                    // Dropping the transfer waits for curl and its bounded pipe to close.
-                    self.media = media::Media::default();
-                    self.activity.clear();
-                    if let Some(read) = self.reading.take() {
-                        self.settle(&json!({"state":"failed"}))?;
-                        emit(
-                            out,
-                            &json!({"jsonrpc":"2.0","id":read.dispatch,"result":{"state":"failed"}}),
-                        )?;
+                    // Dropping a transfer waits for curl and its bounded pipe to close.
+                    for asked in self.media.clear() {
+                        no_media(out, &asked)?;
                     }
-                    if let Some(upload) = self.pending.take() {
-                        let dispatch = upload.id.clone();
-                        drop(upload);
-                        self.claim = None;
-                        emit(
-                            out,
-                            &json!({"jsonrpc":"2.0","id":dispatch,"result":{"state":"unknown"}}),
-                        )?;
+                    self.activity.clear();
+                    for Delivery { claim, stage } in std::mem::take(&mut self.deliveries) {
+                        match stage {
+                            Stage::Reading(read) => {
+                                claim.save(&json!({"state":"failed"}))?;
+                                answer(out, &read.dispatch, &json!({"state":"failed"}))?;
+                            }
+                            // Its claim already says unknown.
+                            Stage::Sending(upload) => {
+                                let dispatch = upload.id.clone();
+                                drop(upload);
+                                answer(out, &dispatch, &json!({"state":"unknown"}))?;
+                            }
+                        }
+                    }
+                    for waiting in std::mem::take(&mut self.waiting) {
+                        answer(out, &waiting.id, &json!({"state":"failed"}))?;
                     }
                     return emit(
                         out,
@@ -267,91 +350,55 @@ impl Gateway<'_> {
                     if method == "gateway.recall" && !self.recall_enabled {
                         return emit(out,&json!({"jsonrpc":"2.0","id":id,"result":{"state":"failed"}}));
                     }
-                    match receipts::Claim::begin(
-                        self.directory, self.namespace, self.bot, &method, &params, self.claim.is_some(),
-                    )? {
-                        Ok(claim) => self.claim=Some(claim),
-                        Err(result) => return emit(out,&json!({"jsonrpc":"2.0","id":id,"result":result})),
-                    }
-                    let result = if method == "gateway.recall" {
-                        match social::Pending::recall(
-                            id.clone(),
-                            &params["arguments"],
-                            self.bot,
-                            self.base,
-                            self.token,
-                        ) {
-                            Ok(request) => {
-                                self.pending = Some(request);
-                                return Ok(());
-                            }
-                            Err(result) => result,
-                        }
-                    } else if !params["arguments"]["media"].is_null() {
-                        if let Ok(read) = attachment::Read::new(id.clone(), params.clone()) {
-                            if self.read_page(read, calls, out).is_ok() {
-                                return Ok(());
-                            }
-                        }
-                        json!({"state":"failed"})
-                    } else {
-                        match social::Pending::start(
-                            id.clone(),
-                            &params["arguments"],
-                            self.bot,
-                            self.base,
-                            self.token,
-                        ) {
-                            Ok(request) => {
-                                self.pending = Some(request);
-                                return Ok(());
-                            }
-                            Err(result) => result,
-                        }
-                    };
-                    self.settle(&result)?;
-                    return emit(out, &json!({"jsonrpc":"2.0","id":id,"result":result}));
+                    return self.deliver(id, method, params, calls, out);
                 }
-                let reply = if self.enabled && method == "gateway.media" {
-                    match self
-                        .media
-                        .page(self.namespace, self.bot, self.base, self.token, &params)
-                    {
-                        Ok(page) => json!({"jsonrpc":"2.0","id":id,"result":page}),
-                        Err(_) => {
-                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Telegram media unavailable"}})
-                        }
-                    }
-                } else {
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method_not_found"}})
-                };
-                emit(out, &reply)
+                if self.enabled && method == "gateway.media" {
+                    return match self.media.page(&id, self.namespace, self.bot, &params) {
+                        Ok(Some(page)) => answer(out, &id, &page),
+                        Ok(None) => Ok(()),
+                        Err(_) => no_media(out, &id),
+                    };
+                }
+                emit(out, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method_not_found"}}))
             }
         }
     }
-    fn read_page(
-        &mut self,
-        read: attachment::Read,
-        calls: &mut Calls,
-        out: &mut impl Write,
-    ) -> Result<(), Error> {
-        let req = calls.request(read.request_id(), "media.open", read.next())?;
-        emit(out, &req)?;
-        self.reading = Some(read);
-        Ok(())
-    }
-    fn poll_delivery(&mut self, out: &mut impl Write) -> Result<(), Error> {
+    /// Everything under way beside the loop, one step on and without waiting for any of it.
+    fn poll_delivery(&mut self, calls: &mut Calls, out: &mut impl Write) -> Result<(), Error> {
         self.activity.tick(self.base, self.token, Instant::now());
-        if self.pending.as_mut().is_some_and(social::Pending::ready)
-            && let Some(request) = self.pending.take()
+        for (id, page) in self.media.poll(self.base, self.token) {
+            match page {
+                Ok(page) => answer(out, &id, &page)?,
+                Err(_) => no_media(out, &id)?,
+            }
+        }
+        let mut index = 0;
+        while index < self.deliveries.len() {
+            let ended = match &mut self.deliveries[index].stage {
+                Stage::Sending(request) => request.ready(),
+                Stage::Reading(_) => false,
+            };
+            if !ended {
+                index += 1;
+                continue;
+            }
+            let Delivery { claim, stage } = self.deliveries.remove(index);
+            if let Stage::Sending(request) = stage {
+                let id = request.id.clone();
+                let result = request.finish();
+                claim.save(&result)?;
+                answer(out, &id, &result)?;
+            }
+        }
+        while self.waiting.front().is_some_and(|w| w.since.elapsed() >= TURN) {
+            if let Some(late) = self.waiting.pop_front() {
+                answer(out, &late.id, &json!({"state":"failed"}))?;
+            }
+        }
+        while self.deliveries.len() < DELIVERING
+            && let Some(next) = self.waiting.pop_front()
         {
-            let id = request.id.clone();
-            let result = request.finish();
-            self.settle(&result)?;
-            emit(
-                out,
-                &json!({"jsonrpc":"2.0","id":id,"result":result}),
-            )?;
+            self.deliver(next.id, next.method, next.params, calls, out)?;
         }
         Ok(())
     }
@@ -361,8 +408,7 @@ impl Gateway<'_> {
         calls: &mut Calls,
         out: &mut impl Write,
     ) -> Result<bool, Error> {
-        self.media.expire();
-        self.poll_delivery(out)?;
+        self.poll_delivery(calls, out)?;
         match input.recv_timeout(Duration::from_millis(25)) {
             Err(RecvTimeoutError::Disconnected) => Ok(false),
             Err(RecvTimeoutError::Timeout) => Ok(true),
@@ -452,10 +498,9 @@ fn main() -> Result<(), Error> {
         activity_enabled,
         recall_enabled,
         directory: &dir,
-        claim: None,
         activity: activity::Activity::default(),
-        pending: None,
-        reading: None,
+        deliveries: Vec::new(),
+        waiting: VecDeque::new(),
         media: media::Media::default(),
     };
     loop {
@@ -511,13 +556,10 @@ fn main() -> Result<(), Error> {
             let request = calls.request(request_id.clone(), "gateway.inbound", envelope)?;
             emit(&mut out, &request)?;
             loop {
-                gateway.poll_delivery(&mut out)?;
+                gateway.poll_delivery(&mut calls, &mut out)?;
                 let raw = match input.recv_timeout(Duration::from_millis(50)) {
                     Ok(raw) => raw?,
-                    Err(RecvTimeoutError::Timeout) => {
-                        gateway.media.expire();
-                        continue;
-                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 };
                 match calls.receive(&raw)? {

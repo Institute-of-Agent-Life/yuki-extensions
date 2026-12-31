@@ -1,25 +1,48 @@
 //! Resolve only Telegram's original file_id, using the authenticated Bot API.
-//! The Host owns event/slot authorization. This process holds one bounded transfer.
-use crate::{Error, api, transport};
+//! The Host owns event/slot authorization. Files are fetched beside the gateway's loop, a few at a time, and each
+//! page is answered when it is there: a slow file holds up neither a message nor another file.
+use crate::{Error, result, transport};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
+use yuki_plugin_sdk::Id;
 
 const MAX: usize = 16 * 1024 * 1024;
 const PAGE: usize = 24576;
 const IDLE: Duration = Duration::from_secs(30);
+/// Files being fetched or read at once, and all that may be asked for.
+const ACTIVE: usize = 4;
+const ASKED: usize = 32;
+/// The Host counts a gateway that does not answer as lost, so every question is answered before it does.
+const PATIENCE: Duration = Duration::from_secs(50);
+const LOCATE_SECONDS: u32 = 10;
+const FETCH_SECONDS: u32 = 40;
+
+enum Stage {
+    Queued,
+    Locating(transport::Request),
+    Fetching(transport::Request, Option<u64>),
+    Held {
+        data: Vec<u8>,
+        digest: String,
+        next: usize,
+    },
+}
 
 struct Transfer {
     key: Value,
-    data: Vec<u8>,
-    digest: String,
-    next: usize,
+    stage: Stage,
+    /// The question for the first page, until the file is there.
+    asked: Option<(Id, usize)>,
     touched: Instant,
 }
 
+/// What became of a question that was answered later.
+pub type Answered = (Id, Result<Value, Error>);
+
 #[derive(Default)]
-pub struct Media(Option<Transfer>);
+pub struct Media(Vec<Transfer>);
 
 fn file_path(path: &str) -> Result<String, Error> {
     if path.len() > 4096
@@ -41,21 +64,149 @@ fn file_path(path: &str) -> Result<String, Error> {
     Ok(out)
 }
 
+fn locate(base: &str, token: &str, key: &Value) -> Result<Stage, Error> {
+    let request = transport::start_with_timeout(
+        &format!("{base}/bot{token}/getFile"),
+        Some(&json!({"file_id":key["reference"]})),
+        128 * 1024,
+        LOCATE_SECONDS,
+    )?;
+    Ok(Stage::Locating(request))
+}
+
+fn fetch(base: &str, token: &str, located: transport::Request) -> Result<Stage, Error> {
+    let meta = result(located.finish()?)?;
+    let declared = if let Some(size) = meta.get("file_size") {
+        Some(
+            size.as_u64()
+                .filter(|n| (1..=MAX as u64).contains(n))
+                .ok_or("invalid Telegram size")?,
+        )
+    } else {
+        None
+    };
+    let path = file_path(meta["file_path"].as_str().ok_or("missing Telegram file")?)?;
+    let url = format!("{base}/file/bot{token}/{path}");
+    let request = transport::start_with_timeout(&url, None, MAX, FETCH_SECONDS)?;
+    Ok(Stage::Fetching(request, declared))
+}
+
+fn hold(fetched: transport::Request, declared: Option<u64>) -> Result<Stage, Error> {
+    let data = fetched.finish()?;
+    if data.is_empty() || declared.is_some_and(|n| n != data.len() as u64) {
+        return Err("incomplete Telegram download".into());
+    }
+    let digest = format!("{:x}", Sha256::digest(&data));
+    Ok(Stage::Held {
+        data,
+        digest,
+        next: 0,
+    })
+}
+
+impl Transfer {
+    /// The page at `offset`, only in order and only once the file is there.
+    fn read(&mut self, offset: usize, length: usize) -> Result<Value, Error> {
+        let Stage::Held { data, digest, next } = &mut self.stage else {
+            return Err("transfer still on its way".into());
+        };
+        if *next != offset {
+            return Err("transfer mismatch".into());
+        }
+        let size = data.len();
+        let end = (offset + length).min(size);
+        let page = json!({"transfer":self.key["transfer"], "offset":offset, "size":size, "sha256":digest,
+            "data":STANDARD.encode(&data[offset..end])});
+        *next = end;
+        self.touched = Instant::now();
+        Ok(page)
+    }
+    fn read_whole(&self) -> bool {
+        matches!(&self.stage, Stage::Held { data, next, .. } if *next == data.len())
+    }
+    /// One step without waiting. True when the file is there.
+    fn step(&mut self, base: &str, token: &str) -> Result<bool, Error> {
+        if self.asked.is_some() && self.touched.elapsed() >= PATIENCE {
+            return Err("Telegram file took too long".into());
+        }
+        let ready = match &mut self.stage {
+            Stage::Queued => true,
+            Stage::Locating(request) | Stage::Fetching(request, _) => request.ready()?,
+            Stage::Held { .. } => false,
+        };
+        if !ready {
+            return Ok(false);
+        }
+        self.stage = match std::mem::replace(&mut self.stage, Stage::Queued) {
+            Stage::Queued => locate(base, token, &self.key)?,
+            Stage::Locating(request) => fetch(base, token, request)?,
+            Stage::Fetching(request, declared) => hold(request, declared)?,
+            held => held,
+        };
+        Ok(matches!(self.stage, Stage::Held { .. }))
+    }
+}
+
 impl Media {
     pub fn expire(&mut self) {
-        if self.0.as_ref().is_some_and(|v| v.touched.elapsed() >= IDLE) {
-            self.0 = None;
-        }
+        self.0
+            .retain(|v| v.asked.is_some() || v.touched.elapsed() < IDLE);
     }
 
+    /// Drops every file and transfer. The questions still open are the caller's to answer.
+    pub fn clear(&mut self) -> Vec<Id> {
+        let open = self.0.drain(..);
+        open.filter_map(|v| v.asked.map(|(id, _)| id)).collect()
+    }
+
+    /// Moves every fetch on and returns the questions that now have an answer.
+    pub fn poll(&mut self, base: &str, token: &str) -> Vec<Answered> {
+        self.expire();
+        let mut answered = Vec::new();
+        let mut free = ACTIVE.saturating_sub(
+            self.0
+                .iter()
+                .filter(|v| !matches!(v.stage, Stage::Queued))
+                .count(),
+        );
+        self.0.retain_mut(|transfer| {
+            let late = transfer.touched.elapsed() >= PATIENCE;
+            if matches!(transfer.stage, Stage::Queued) && !late {
+                if free == 0 {
+                    return true;
+                }
+                free -= 1;
+            }
+            let answer = match transfer.step(base, token) {
+                Ok(false) => return true,
+                Ok(true) => {
+                    let Some((id, length)) = transfer.asked.take() else {
+                        return false;
+                    };
+                    (id, transfer.read(0, length))
+                }
+                Err(error) => {
+                    let Some((id, _)) = transfer.asked.take() else {
+                        return false;
+                    };
+                    (id, Err(error))
+                }
+            };
+            let keep = answer.1.is_ok() && !transfer.read_whole();
+            answered.push(answer);
+            keep
+        });
+        answered
+    }
+
+    /// Answers a page that is there, or notes the question for a file that is not yet: None.
     pub fn page(
         &mut self,
+        id: &Id,
         namespace: &str,
         bot: i64,
-        base: &str,
-        token: &str,
         params: &Value,
-    ) -> Result<Value, Error> {
+    ) -> Result<Option<Value>, Error> {
         self.expire();
         let mut key = params.clone();
         let p = key.as_object_mut().ok_or("missing media parameters")?;
@@ -69,11 +220,11 @@ impl Media {
             .and_then(|v| v.as_u64())
             .filter(|n| (1..=PAGE as u64).contains(n))
             .ok_or("invalid length")? as usize;
-        let transfer = params["transfer"]
+        params["transfer"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .ok_or("invalid transfer")?;
-        let reference = params["reference"]
+        params["reference"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 4096)
             .ok_or("invalid file_id")?;
@@ -83,49 +234,33 @@ impl Media {
         {
             return Err("wrong original Telegram installation".into());
         }
-        if self.0.is_none() {
+        let known = self
+            .0
+            .iter()
+            .position(|v| v.key["transfer"] == key["transfer"]);
+        let Some(index) = known else {
             if offset != 0 {
                 return Err("no such transfer".into());
             }
-            let meta = api(base, token, "getFile", &json!({"file_id":reference}))?;
-            let declared = if let Some(size) = meta.get("file_size") {
-                Some(
-                    size.as_u64()
-                        .filter(|n| (1..=MAX as u64).contains(n))
-                        .ok_or("invalid Telegram size")?,
-                )
-            } else {
-                None
-            };
-            let path = file_path(meta["file_path"].as_str().ok_or("missing Telegram file")?)?;
-            let url = format!("{base}/file/bot{token}/{path}");
-            let data = transport::start(&url, None, MAX)?.finish()?;
-            if data.is_empty() || declared.is_some_and(|n| n != data.len() as u64) {
-                return Err("incomplete Telegram download".into());
+            if self.0.len() >= ASKED {
+                return Err("too many Telegram files at once".into());
             }
-            let digest = format!("{:x}", Sha256::digest(&data));
-            self.0 = Some(Transfer {
-                key: key.clone(),
-                data,
-                digest,
-                next: 0,
+            self.0.push(Transfer {
+                key,
+                stage: Stage::Queued,
+                asked: Some((id.clone(), length)),
                 touched: Instant::now(),
             });
-        }
-        let active = self.0.as_mut().ok_or("no active transfer")?;
-        if active.key != key || active.next != offset {
+            return Ok(None);
+        };
+        if self.0[index].key != key {
             return Err("transfer mismatch".into());
         }
-        let size = active.data.len();
-        let end = (offset + length).min(size);
-        let page = json!({"transfer":transfer, "offset":offset, "size":size, "sha256":active.digest,
-            "data":STANDARD.encode(&active.data[offset..end])});
-        active.next = end;
-        active.touched = Instant::now();
-        if end == size {
-            self.0 = None;
+        let page = self.0[index].read(offset, length)?;
+        if self.0[index].read_whole() {
+            self.0.remove(index);
         }
-        Ok(page)
+        Ok(Some(page))
     }
 }
 
@@ -153,14 +288,17 @@ mod tests {
 
     #[test]
     fn abandoned_transfer_releases_its_bytes_without_another_download() {
-        let mut media = Media(Some(Transfer {
+        let mut media = Media(vec![Transfer {
             key: json!({}),
-            data: vec![7; 1024],
-            digest: String::new(),
-            next: 1,
+            stage: Stage::Held {
+                data: vec![7; 1024],
+                digest: String::new(),
+                next: 1,
+            },
+            asked: None,
             touched: Instant::now() - IDLE,
-        }));
+        }]);
         media.expire();
-        assert!(media.0.is_none());
+        assert!(media.0.is_empty());
     }
 }

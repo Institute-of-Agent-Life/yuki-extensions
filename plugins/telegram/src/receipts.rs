@@ -41,9 +41,9 @@ impl Claim {
             Err(error) => return Err(error.into()),
         }
         // A second invocation of the in-flight key must read the durable
-        // unknown above. Only a genuinely new operation needs the free slot.
+        // unknown above. Only a genuinely new operation needs a free slot: null says it waits for one.
         if busy {
-            return Ok(Err(json!({"state":"failed"})));
+            return Ok(Err(Value::Null));
         }
         // The per-bot process lock covers this transition and every cursor update.
         claim.save(&json!({"state":"unknown"}))?;
@@ -80,6 +80,14 @@ mod tests {
         assert_eq!(begin(101,&params).err().unwrap(),sent);
         assert!(!fs::read_to_string(&first.path).unwrap().contains("private"));
         assert_eq!(begin(102,&params).err().unwrap()["state"],"failed");
+        // One that finds no free slot is not a failure and leaves no receipt.
+        let mut other = params.clone();
+        other["handle"] = json!("two");
+        for _ in 0..2 {
+            let waits = Claim::begin(&dir,"fixture",101,"gateway.dispatch_part",&other,true).unwrap();
+            assert!(waits.err().unwrap().is_null());
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
         params["arguments"]["route"]["bot"] = json!("102");
         let second = begin(102,&params).unwrap();
         assert_ne!(first.path,second.path);

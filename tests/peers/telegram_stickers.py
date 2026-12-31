@@ -40,6 +40,86 @@ def uploaded(headers, raw):
             "sha256": hashlib.sha256(parts[field].get_payload(decode=True)).hexdigest()}
 
 
+def busy(binary, directory):
+    """One slow file and two slow sends hold up neither each other nor a message."""
+    directory.mkdir()
+    slow, uploading, release = threading.Event(), threading.Barrier(3), threading.Event()
+    updates, fetched = [], []
+
+    class API(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def answer(self, body):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except ConnectionError:
+                pass
+
+        def do_GET(self):
+            fetched.append(self.path.rpartition("/")[2])
+            if fetched[-1] == "slow":
+                slow.set()
+                release.wait(20)
+            self.answer(b"file " + fetched[-1].encode())
+
+        def do_POST(self):
+            method = self.path.removeprefix("/bot101:fixture/")
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if method == "getMe":
+                result = {"id": 101, "is_bot": True, "username": "OriginalBot"}
+            elif method == "getUpdates":
+                offset = json.loads(raw).get("offset") or 0
+                result = [update for update in list(updates) if update["update_id"] >= offset]
+                if not result:
+                    time.sleep(.05)
+            elif method == "getFile":
+                result = {"file_path": "files/" + json.loads(raw)["file_id"]}
+            else:
+                uploading.wait(8)  # both sends are with Telegram at once, or neither ever ends
+                result = {"chat": {"id": -1001}, "message_id": 23, "text": json.loads(raw)["text"]}
+            self.answer(json.dumps({"ok": True, "result": result}).encode())
+
+    api = ThreadingHTTPServer(("127.0.0.1", 0), API)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    try:
+        with bot_process(binary, directory, api, 101, ("media.open", "gateway.media")) as (send, read):
+            def original(number, name):
+                send(id=number, method="gateway.media", params={
+                    "transfer": name, "namespace": "tg.bot101", "platform": "telegram", "bot_stage": "stage",
+                    "media_identity": {"application": "101"}, "source_event": 1, "attachment_index": 0,
+                    "segment_index": 0, "kind": "image", "reference": name, "locator": {}, "offset": 0, "length": 24576})
+
+            original(1, "slow")
+            assert slow.wait(8)
+            original(2, "quick")
+            quick = read()
+            for number in (3, 4):
+                send(id=number, method="gateway.dispatch_part", params={"handle": f"part-{number}", "arguments": {
+                    "route": CHAT, "part_ordinal": 0, "part": {"text": "雪"}}})
+            uploading.wait(8)
+            sent = {frame["id"]: frame.get("result") for frame in (read(), read())}
+            updates.append({"update_id": 70, "message": {**received(50, {}), "message_id": 50}})
+            message = read()
+            waited = not release.is_set()
+            send(id=message["id"], result={"event": 1, "accepted": True})
+            release.set()
+            late = read()
+        name = "a file still on its way holds up no other file, no send and no message, and two sends go at once"
+        actual = (quick["id"], base64.b64decode(quick["result"]["data"]), sent, message["method"], waited, late["id"],
+                  base64.b64decode(late["result"]["data"]))
+        expected = (2, b"file quick", {3: CONFIRMED[0], 4: CONFIRMED[0]}, "gateway.inbound", True, 1, b"file slow")
+        assert actual == expected, (name, actual, expected)
+        return [name]
+    finally:
+        release.set()
+        api.shutdown()
+        api.server_close()
+
+
 def exercise(binary, directory):
     """The assertions that passed, and the upstream nodes they answer."""
     directory.mkdir(parents=True)
@@ -134,6 +214,7 @@ def exercise(binary, directory):
                                       "sha256": hashlib.sha256(data).hexdigest()}))
             nodes[UPSTREAM + "test_telegram_explicit_gif_file_keeps_document_upload_semantics"] = [name]
             equal("each sticker or file asked for made one platform request", len(uploads), len(FORMATS) + 1)
+        passed += busy(binary, directory / "busy")
         return {"assertions": passed, "nodes": nodes}
     finally:
         api.shutdown()
