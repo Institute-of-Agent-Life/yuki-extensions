@@ -439,7 +439,7 @@ pub(super) fn configure(
         0o600,
         None,
     )?;
-    let env = document.merge(&values);
+    let env = document.merge(&values)?;
     if !add(&root.join(".env"), env.as_bytes(), 0o600, None)? {
         return Err(".env 刚被另一个程序写入，已保留；请重跑".into());
     }

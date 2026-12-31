@@ -4,11 +4,12 @@ use super::host::Core;
 use serde_json::json;
 use std::{
     io::{self, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     time::{Duration, Instant},
 };
 
 const LIMIT: usize = 1 << 20;
+const ELSEWHERE: &str = "the operator credential is sent only over https or to this machine";
 
 pub(super) struct Request<'a> {
     pub(super) method: &'a str,
@@ -47,7 +48,7 @@ fn target(url: &str) -> io::Result<(String, &str)> {
     Ok((address, path))
 }
 
-/// Whether an `host:port` authority is this machine by itself, whatever a resolver says.
+/// Whether an `host:port` authority names this machine. Where it leads is checked on connecting.
 fn local(address: &str) -> bool {
     let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
     let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -124,9 +125,18 @@ fn reply(raw: &[u8], closed: bool) -> io::Result<Option<(u16, Vec<u8>)>> {
     Ok(closed.then(|| (status, body.to_vec())))
 }
 
-fn connect(address: &str, end: Instant) -> io::Result<TcpStream> {
+/// The addresses a request may go to. With a credential every one of them must be this machine: a
+/// hosts file or a resolver may send `localhost` elsewhere.
+fn allowed(found: Vec<SocketAddr>, private: bool) -> io::Result<Vec<SocketAddr>> {
+    if private && !found.iter().all(|address| address.ip().is_loopback()) {
+        return Err(invalid(ELSEWHERE));
+    }
+    Ok(found)
+}
+
+fn connect(address: &str, private: bool, end: Instant) -> io::Result<TcpStream> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);
-    for address in address.to_socket_addrs()? {
+    for address in allowed(address.to_socket_addrs()?.collect(), private)? {
         match TcpStream::connect_timeout(&address, left(end)?) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,
@@ -150,9 +160,7 @@ pub(super) fn send(request: &Request, limit: Duration) -> io::Result<(u16, Vec<u
     let end = Instant::now() + limit;
     let (address, path) = target(request.url)?;
     if request.bearer.is_some() && !local(&address) {
-        return Err(invalid(
-            "the operator credential is sent only over https or to this machine",
-        ));
+        return Err(invalid(ELSEWHERE));
     }
     let mut head = format!(
         "{} {path} HTTP/1.1\r\nHost: {address}\r\nAccept: application/json\r\nConnection: close\r\n",
@@ -171,7 +179,7 @@ pub(super) fn send(request: &Request, limit: Duration) -> io::Result<(u16, Vec<u
             body.len()
         );
     }
-    let mut stream = connect(&address, end)?;
+    let mut stream = connect(&address, request.bearer.is_some(), end)?;
     stream.set_write_timeout(Some(left(end)?))?;
     stream.write_all(format!("{head}\r\n{body}").as_bytes())?;
     let mut raw = Vec::new();
@@ -257,6 +265,48 @@ mod tests {
         let error = send(&request, Duration::from_secs(1)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!error.to_string().contains("private-word"));
+    }
+
+    #[test]
+    fn a_local_name_that_leads_elsewhere_gets_no_credential() {
+        let found = |addresses: &[&str]| -> Vec<SocketAddr> {
+            addresses.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let mixed = found(&["127.0.0.1:80", "192.0.2.1:80"]);
+        assert!(allowed(mixed.clone(), true).is_err());
+        assert_eq!(allowed(mixed.clone(), false).unwrap(), mixed);
+        let here = found(&["127.0.0.1:80", "[::1]:80"]);
+        assert_eq!(allowed(here.clone(), true).unwrap(), here);
+    }
+
+    #[test]
+    fn a_redirect_is_a_reply_and_the_credential_follows_it_nowhere() {
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let to = format!("http://{}/taken", other.local_addr().unwrap());
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", server.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let count = stream.read(&mut [0; 4096]).unwrap();
+            let reply =
+                format!("HTTP/1.1 307 Moved\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n");
+            stream.write_all(reply.as_bytes()).unwrap();
+            count
+        });
+        let request = Request {
+            method: "GET",
+            url: &url,
+            bearer: Some("token"),
+            body: None,
+        };
+        let (status, _) = send(&request, Duration::from_secs(5)).unwrap();
+        assert!(worker.join().unwrap() > 0);
+        assert_eq!(status, 307);
+        assert_eq!(
+            other.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[cfg(unix)]

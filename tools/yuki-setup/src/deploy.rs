@@ -347,13 +347,22 @@ fn settle(path: &Path) {
     let _ = path;
 }
 
-/// Replace one file whole: a reader sees the previous bytes or all of the new ones.
-fn write(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
-    stage(path, content, mode, owner)?
-        .persist(path)
-        .map_err(|error| error.error)?;
+/// Replace one file whole: a reader sees the previous bytes or all of the new ones. `unchanged` is
+/// asked when only the exchange of names is left. False when it says no, and the file stays.
+fn replace(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+    unchanged: &dyn Fn() -> bool,
+) -> io::Result<bool> {
+    let staged = stage(path, content, mode, owner)?;
+    if !unchanged() {
+        return Ok(false);
+    }
+    staged.persist(path).map_err(|error| error.error)?;
     settle(path);
-    Ok(())
+    Ok(true)
 }
 
 /// Publish a file whole where there is none. False when one is there, which stays as it is.
@@ -376,15 +385,18 @@ fn add(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io:
 #[cfg(unix)]
 fn lock(root: &Path) -> Result<fs::File, Error> {
     let directory = fs::File::open(root).map_err(|_| "部署目录无法打开")?;
-    match directory.try_lock() {
-        Ok(()) => Ok(directory),
-        Err(fs::TryLockError::WouldBlock) => Err(BUSY.into()),
-        // Some shared folders have no locks. Files that must only be added still never replace one.
-        Err(fs::TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
-            Ok(directory)
-        }
-        Err(fs::TryLockError::Error(error)) => Err(error.into()),
-    }
+    locked(directory.try_lock())?;
+    Ok(directory)
+}
+
+/// A directory that cannot be locked, as on some shared folders, is not set up: two runs could
+/// each write half of an installation.
+#[cfg(unix)]
+fn locked(outcome: Result<(), fs::TryLockError>) -> Result<(), Error> {
+    outcome.map_err(|error| match error {
+        fs::TryLockError::WouldBlock => BUSY.into(),
+        fs::TryLockError::Error(_) => UNLOCKABLE.into(),
+    })
 }
 
 /// Windows locks no directory: a file nobody else may open, gone when it is closed.
@@ -403,6 +415,9 @@ fn lock(root: &Path) -> Result<fs::File, Error> {
 }
 
 const BUSY: &str = "另一次 yuki setup 正在修改这个部署目录；等它结束后重跑";
+#[cfg(unix)]
+const UNLOCKABLE: &str =
+    "部署目录所在的文件系统不支持加锁；未做任何修改。请把部署目录放到本机磁盘后重跑";
 
 /// Have yuki-core take over a Python Yuki's data, or name what it cannot carry over. Its answer
 /// comes before anything is written here.
@@ -509,6 +524,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_directory_without_locks_is_refused() {
+        for kind in [
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+        ] {
+            let refused = locked(Err(fs::TryLockError::Error(kind.into())));
+            assert_eq!(refused.unwrap_err().to_string(), UNLOCKABLE);
+        }
+        locked(Ok(())).unwrap();
+    }
+
+    #[test]
+    fn a_change_made_while_the_new_file_is_written_stays() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join(".env");
+        fs::write(&path, "A=1\n").unwrap();
+        let done = replace(&path, b"A=2\n", 0o600, None, &|| {
+            // The staged file is complete by now; somebody saves a change before the exchange.
+            assert_eq!(fs::read_dir(work.path()).unwrap().count(), 2);
+            fs::write(&path, "A=theirs\n").unwrap();
+            fs::read(&path).unwrap() == b"A=1\n"
+        });
+        assert!(!done.unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A=theirs\n");
+        assert_eq!(fs::read_dir(work.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_python_deployment_is_handed_to_the_core_before_anything_is_written() {
         let work = tempfile::tempdir().unwrap();
         let root = work.path().join("root");
@@ -551,7 +596,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("new/private");
         for text in ["first", "second"] {
-            write(&path, text.as_bytes(), 0o600, None).unwrap();
+            assert!(replace(&path, text.as_bytes(), 0o600, None, &|| true).unwrap());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
