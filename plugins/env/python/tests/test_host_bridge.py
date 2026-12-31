@@ -23,15 +23,16 @@ LOST = object()
 class Host:
     """What the Rust Host answers to the plugin's callbacks: one Work, one selected file, published parts."""
 
-    def __init__(self, *, denied=(), source=b""):
+    def __init__(self, *, denied=(), source=b"", scope=None):
         self.denied, self.source, self.asked, self.stored = set(denied), source, [], {}
+        self.scope = scope or {"mode": "launch", "work_id": "work-a", "run_id": None}
 
     async def ask(self, method, params):
         self.asked.append((method, params))
         if method in self.denied:
             raise HostRefused(method)
         if method == "terminal.scope":
-            return {"mode": "launch", "work_id": "work-a", "run_id": None}
+            return self.scope
         if method == "terminal.bind":
             assert params["request_id"] == params["handle"]
             return {"request_id": params["request_id"], "run_id": params["run_id"]}
@@ -104,6 +105,31 @@ async def test_command_is_sent_once_under_its_handle_and_bound_to_its_work():
     ]
     assert [method for method, _ in host.asked] == ["terminal.scope", "terminal.bind", "terminal.scope", "terminal.scope"]
     assert host.asked[1][1] == {"handle": "handle-1", "request_id": "handle-1", "run_id": "run-1"}
+
+
+async def test_command_of_a_turn_without_a_work_names_none():
+    run = {"run_id": "run-1", "status": "queued", "pending": True}
+    scope = {"mode": "launch", "execution": "turn-1", "work_id": "turn-1", "run_id": None}
+    async with recorded({"terminal_exec": [run]}, Host(scope=scope)) as (bridge, seen, host):
+        assert await bridge.call(call("terminal_exec", command="echo hi")) == {"ok": True, "data": run}
+    assert seen == [{"method": "terminal_exec", "request_id": "handle-1", "args": {"command": "echo hi"}}]
+    assert host.asked[1] == ("terminal.bind", {"handle": "handle-1", "request_id": "handle-1", "run_id": "run-1"})
+
+
+@pytest.mark.parametrize("policy", ["wait", "keep", "close"])
+async def test_finish_policy_stays_with_the_host(policy):
+    run = {"run_id": "run-1", "status": "queued", "pending": True}
+    scope = {"mode": "launch", "execution": "turn-1", "work_id": "work-a", "run_id": None}
+    async with recorded({"terminal_exec": [run]}, Host(scope=scope)) as (bridge, seen, _):
+        assert (await bridge.call(call("terminal_exec", command="top", tty=True, on_finish=policy)))["ok"]
+    assert seen[0]["args"] == {"command": "top", "tty": True, "env": {"YUKI_WORK_ID": "work-a"}}
+
+
+async def test_command_with_secrets_is_never_relayed():
+    async with recorded({}) as (bridge, seen, host):
+        refused = await bridge.call(call("terminal_exec", command="true", secrets=["DEMO_TOKEN"]))
+        assert (refused["ok"], refused["error"]) == (False, "secret_owner_required")
+    assert seen == [] and host.asked == []
 
 
 async def test_command_outside_its_work_is_refused_before_the_manager():

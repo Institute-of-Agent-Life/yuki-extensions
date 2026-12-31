@@ -32,8 +32,7 @@ MESSAGES = {
     "sandbox_unavailable": "Yuki 的环境暂时连不上，本次没有执行",
     "environment_unavailable": "Yuki 的环境没有就绪，本次没有执行",
     "run_not_found": "没有这个命令 id；用 run_command 返回的 id",
-    "close_on_finish_requires_work": "这里还不能随任务关闭命令，本次没有执行；"
-    "不要用 on_finish=close，用完以 control_command 关闭",
+    "secret_owner_required": "密钥只由 Yuki 自己交给环境，本次没有执行",
     "path_outside_workspace": "Yuki 环境里文件工具只读写 /workspace 下的路径（可写相对路径）；"
     "其他目录的文件先用 run_command 复制到 /workspace",
 }
@@ -140,6 +139,9 @@ class Bridge:
         return {"ok": True, "data": fit(data)}
 
     async def terminal(self, name: str, args: dict[str, Any], handle: str) -> dict[str, Any]:
+        if args.get("secrets"):
+            # The Host resolves a person's secrets and sends such a command to the Manager itself.
+            return failed("secret_owner_required")
         try:
             scope = await self.ask("terminal.scope", {"handle": handle})
         except HostRefused:
@@ -152,7 +154,12 @@ class Bridge:
             # Known before anything is sent, so this is a refusal and not a lost answer.
             return failed("sandbox_unavailable")
         else:
-            result = await self.client.execute(name, args, request_id=handle, source={"work_id": scope["work_id"]})
+            # What becomes of the command when its Work ends is the Host's to keep, not the Manager's.
+            wire = {key: value for key, value in args.items() if key != "on_finish"}
+            # A command of a turn without a Work is scoped to its execution, which is no Work ID.
+            work = scope["work_id"] if scope["work_id"] != scope.get("execution") else None
+            source = {"work_id": work} if work else None
+            result = await self.client.execute(name, wire, request_id=handle, source=source)
         if result.get("run_id"):
             try:
                 await self.ask("terminal.bind", {"handle": handle, "request_id": handle, "run_id": result["run_id"]})
