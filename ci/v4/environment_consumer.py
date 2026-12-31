@@ -11,10 +11,14 @@ UNIT = "plugins/env/python"
 BRIDGE = ("src/yuki/sandbox/host_bridge.py", "deploy/yuki-plugins.toml", "tests/test_host_bridge.py")
 SDK = "compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl"
 SDK_SHA256 = "508e1b6189c10257a43b5db6541ff22d23a7f9676e3ef0eb75b0c99f76ec83ba"
+# The sticker plugin beside it, and what its tests read pictures with.
+STICKERS = ("src/yuki/emoji/library.py", "src/yuki/emoji/models.py", "src/yuki/emoji/host_bridge.py",
+            "tests/test_sticker_bridge.py")
+PICTURES = "plugins/media/inspection-requirements.txt"
 LOCK = "46c3788b8f8cc2e179262f64521383995959b4a50d0ddc4553ecaee0e7853fbf"
 
 
-def exercise(root, card, name, tests, extra, pending, sdk=False):
+def exercise(root, card, name, tests, extra, pending, sdk=False, pictures=False):
     source = root / UNIT
     raw = (source / "source.lock.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != LOCK:
@@ -27,8 +31,9 @@ def exercise(root, card, name, tests, extra, pending, sdk=False):
         python = lr.env_python(runtime)
         place.run(["uv", "venv", "--python", lr.interpreter(place.lock, place), runtime], place.work)
         deps = root / "plugins/client/python/requirements-linux-amd64.txt"
-        place.run(["uv", "pip", "install", "--python", python, "--require-hashes",
-                   "--only-binary", ":all:", "-r", deps], place.work)
+        for listed in (deps, root / PICTURES) if pictures else (deps,):
+            place.run(["uv", "pip", "install", "--python", python, "--require-hashes",
+                       "--only-binary", ":all:", "-r", listed], place.work)
         location = place.work / "environment"
         for path in [*lock["files"], *extra]:
             data = (source / path).read_bytes()
