@@ -111,6 +111,7 @@ class LocalTerminal:
         self.root, self.journal, self.emit = root, journal, emit
         self.root.mkdir(parents=True, exist_ok=True)
         self.runs: dict[str, LocalRun] = {}
+        self.starting: set[str] = set()
         self.owners: set[asyncio.Task[None]] = set()
 
     def _original(self, run_id: str) -> tuple[str, dict[str, Any]]:
@@ -128,7 +129,12 @@ class LocalTerminal:
     async def execute(self, command: dict[str, Any]) -> dict[str, Any]:
         action, args = command["action"], command.get("arguments", {})
         if action == "exec":
-            return await self.start(command)
+            # Journalled already, and no process yet: neither running nor lost.
+            self.starting.add(command["run_id"])
+            try:
+                return await self.start(command)
+            finally:
+                self.starting.discard(command["run_id"])
         run_id = command["run_id"]
         request_id, _ = self._original(run_id)
         run = self.runs.get(run_id)
@@ -307,6 +313,24 @@ class LocalTerminal:
                 run.job.close()
             run.done.set()
 
+    def phase(self, run_id: str, receipt: dict[str, Any]) -> str:
+        """Where an execution of this journal stands: its receipt alone cannot tell the first from the last."""
+        if receipt.get("status") in {"succeeded", "failed", "cancelled"}:
+            return "ended"
+        if run_id in self.starting:
+            return "starting"
+        run = self.runs.get(run_id)
+        # Once its observation is over, nothing is left here that would report an end.
+        return "lost" if run is None or run.done.is_set() else "running"
+
+    def original(self, request_id: str) -> dict[str, Any]:
+        """The receipt of one execution, with where it stands."""
+        receipt = self.journal.operation(request_id)
+        known = self.journal.original(request_id)
+        if known is None or known[0].get("action") != "exec":
+            return receipt
+        return {**receipt, "phase": self.phase(known[0]["run_id"], receipt)}
+
     def _log_segments(self, run_id: str) -> list[tuple[int, Path]]:
         # Segment filenames retain original absolute byte positions across an
         # owner restart. No per-output journal writes or second index are needed.
@@ -346,8 +370,8 @@ class LocalTerminal:
         text = decoder.decode(chunk, final=eof and terminal)
         remainder = decoder.getstate()[0]
         next_cursor = position - len(remainder)
-        run = self.runs.get(run_id)
-        if run is None and receipt.get("pending"):
+        phase = self.phase(run_id, receipt)
+        if phase == "lost" and run_id not in self.runs and receipt.get("pending"):
             receipt = {
                 **receipt,
                 "status": "unknown",
@@ -356,6 +380,7 @@ class LocalTerminal:
             }
         return {
             **receipt,
+            "phase": phase,
             "run_id": run_id,
             "request_id": request_id,
             "output": text,

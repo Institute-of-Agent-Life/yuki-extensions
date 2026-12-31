@@ -289,7 +289,7 @@ class Connector:
                 "browser": await self.desk.browser.tabs(),
             }
         if action == "get" and resource == "terminal":
-            return self.journal.operation(args["operation_id"])
+            return self.terminal.original(args["operation_id"])
         allowed_closed = (
             resource == "terminal" and action in {"read", "interrupt", "cancel", "close"}
         ) or (resource == "file" and action in {"release", "get"})

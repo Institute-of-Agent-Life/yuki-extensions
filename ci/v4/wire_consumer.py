@@ -72,7 +72,7 @@ def verify(root, output, card, *, additional=None):
                    root / LOCAL, "-q", "--tb=short", "-o", "asyncio_mode=auto", "-p", "no:cacheprovider",
                    "--junitxml", report, "."], suite, timeout=180)
         nodes = list(ET.parse(report).iter("testcase"))
-        minimum = {"EXT-011": 7, "EXT-014": 14, "EXT-070": 11}[card]
+        minimum = {"EXT-011": 7, "EXT-014": 15, "EXT-070": 11}[card]
         if len(nodes) < minimum or any(node.find("skipped") is not None for node in nodes):
             raise RuntimeError("incomplete wire suite")
         names = [node.get("name") for node in nodes]
