@@ -66,3 +66,20 @@ description = "Look at a file on the person's own computer."
 parallel_read = false
 cacheable = false
 schema = { type = "object" }
+
+# Self-reflection, and the Dream run of every night. The Host gives it the main model; without one it waits.
+[[plugins]]
+id = "memory-upkeep"
+namespace = "official.memory-upkeep"
+program = "/usr/local/bin/python3.12"
+args = ["-I", "-B", "/usr/local/share/yuki/memory-maintenance/worker.py"]
+erasure_args = ["-I", "-B", "/usr/local/share/yuki/memory-maintenance/worker.py"]
+env = ["YUKI_MEMORY_WORKFLOW_JOBS", "MEMORY_DREAM_POLL_SECONDS", "MEMORY_SELF_REFLECTION_POLL_SECONDS"]
+grants = [
+    "maintenance.upkeep.open", "maintenance.upkeep.candidates", "maintenance.upkeep.queue",
+    "maintenance.upkeep.next", "maintenance.upkeep.settle", "maintenance.upkeep.finish",
+    "maintenance.upkeep.rollback", "llm.complete", "llm.result", "forget.owner",
+]
+
+[plugins.maintenance]
+automatic = true

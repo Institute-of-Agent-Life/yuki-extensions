@@ -17,6 +17,10 @@ from receipts import Ledger, require
 from workflow import encode
 
 
+# A Host with this grant has the plugin keep the memory by itself. What does that work is read only then.
+AUTOMATIC = "maintenance.upkeep.next"
+
+
 def send(**fields):
     print(encode(dict(jsonrpc="2.0", **fields)), flush=True)
 
@@ -38,6 +42,7 @@ class Host:
     def __init__(self):
         self.inbox = queue.Queue(16)
         self.sequence = 0
+        self.abandoned = set()
         self.methods = set()
         threading.Thread(target=read_frames, args=(self.inbox,), daemon=True).start()
         binding = json.loads(os.environ["YUKI_PLUGIN_BINDING"])
@@ -61,14 +66,22 @@ class Host:
                 raise Erasure(frame)
             send(id=frame["id"], error=dict(code=-32601, message="operator jobs only"))
             return None
+        if frame["id"] in self.abandoned:
+            self.abandoned.remove(frame["id"])
+            return None
         return frame
 
-    def call(self, method, params):
+    def call(self, method, params, patience=180):
         require(method == "initialize" or method in self.methods, "method not granted")
         self.sequence += 1
         send(id=self.sequence, method=method, params=params)
-        while (frame := self.receive(180)) is None:
-            pass
+        try:
+            while (frame := self.receive(patience)) is None:
+                pass
+        except Erasure:
+            # The answer still comes, after the erasure is acknowledged. The Host keeps what was paid.
+            self.abandoned.add(self.sequence)
+            raise
         require(frame["id"] == self.sequence, "unexpected Host reply")
         if "error" in frame:
             raise PermissionError("Host refused or deferred request")
@@ -119,6 +132,13 @@ def erase(root, ledger, frame):
         send(id=frame["id"], error=dict(code=-32000, message="incomplete workflow erasure"))
 
 
+def undo(host, job):
+    """Take back a whole run of the automatic upkeep, newest change first, or one of its operations."""
+    names = set(job) - {"action"}
+    require(names in ({"run"}, {"operation"}), "name one run or one operation")
+    return host.call("maintenance.upkeep.rollback", {name: job[name] for name in names})
+
+
 def serve(root, ledger, host):
     def enqueue(day, job):
         path = root / ("scheduled-" + day + ".job")
@@ -130,6 +150,11 @@ def serve(root, ledger, host):
 
     schedule = root / "night.schedule"
     poll_at = 0
+    upkeep = None
+    if AUTOMATIC in host.methods:
+        from upkeep import KINDS, Upkeep, polls
+        upkeep = Upkeep(host.call, polls(os.environ, ledger.config["poll_seconds"]), time.monotonic,
+                        lambda kind, report: publish(root / ("upkeep-" + kind + ".last"), report))
     cleanup = os.environ.get("YUKI_PLUGIN_START_MODE") == "erasure_only"
     while True:
         try:
@@ -145,12 +170,16 @@ def serve(root, ledger, host):
                         ledger.schedule(read(schedule), datetime.now(timezone.utc), enqueue)
                     except (ValueError, TypeError, KeyError, OSError) as exc:
                         print("night schedule rejected", type(exc).__name__, file=sys.stderr)
+            if upkeep:
+                # An operator's own night schedule asks for reviewed nights instead.
+                upkeep.step(KINDS[1:] if schedule.exists() else KINDS)
             for path in sorted(root.glob("*.job")):
                 result = path.with_suffix(".result")
                 if result.exists() or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", path.stem):
                     continue
                 try:
-                    report = ledger.execute(read(path))
+                    job = read(path)
+                    report = undo(host, job) if job.get("action") == "undo" else ledger.execute(job)
                 except (ValueError, PermissionError, TypeError, IndexError, KeyError, sqlite3.IntegrityError) as exc:
                     report = dict(state="not_completed", reason=type(exc).__name__)
                 publish(result, report)
@@ -170,10 +199,13 @@ def main():
         with closing(sqlite3.connect(state, timeout=2)) as db:
             host = Host()
             ledger = Ledger(db, host.call, os.environ)
-            try:
-                serve(root, ledger, host)
-            except Erasure as request:
-                erase(root, ledger, request.args[0])
+            while True:
+                try:
+                    serve(root, ledger, host)
+                except Erasure as request:
+                    erase(root, ledger, request.args[0])
+                    if AUTOMATIC not in host.methods:
+                        break
             # The Host commits ForgetResult against this live generation after
             # receiving the reply. Keep the pipe open for that commit and any
             # further obligations. A fresh generation must resume normal work.
