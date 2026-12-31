@@ -198,7 +198,8 @@ def deployment(root, output, binary=None):
         return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
     scenes = {}
-    for scene in (platforms_scene, configure_scene, environment_scene, pairing_scene):
+    for scene in (platforms_scene, configure_scene, environment_scene, pairing_scene,
+                  verify_scene):
         scenes[scene.__name__.removesuffix("_scene")] = scene(work, setup, tree)
     return "setup-deployment.json", {"status": "PASS", "scenes": scenes}
 
@@ -409,3 +410,26 @@ def pairing_scene(work, setup, tree):
         setup("desktop-pair", "--deployment-root", work, body={**body, "pair_request_id": "x"}, env=env, code=1)
         assert not server.effects
     return results
+
+
+def verify_scene(work, setup, tree):
+    presets = json.loads(setup("provider-presets", "--json").stdout)
+    rows = [line.split("\t") for line in setup("provider-presets").stdout.splitlines()]
+    assert rows == [[p["display_name"], p["protocol"], p["default_base_url"]] for p in presets] and len(rows) == 25
+    with bot() as (server, url):
+        args = ("--deployment-root", work, "--timeout", "3", "--health-url", url + "/healthz")
+        assert "4.2.1" in setup("verify", *args).stdout
+        for wrong in ({"status": "degraded"}, {"version": "4.2.0"}, {"database": "unavailable"}):
+            healthy, server.health = server.health, {**server.health, **wrong}
+            setup("verify", *args, code=1)
+            server.health = healthy
+        del server.health["version"]  # The Rust Host names no version yet, so its release cannot be confirmed.
+        assert "version" in setup("verify", *args, code=1).stderr
+    before = tree(work)
+    refused = {}
+    for action in ("configure", "validate", "apply-pending", "snowluma"):
+        refused[action] = setup(action, "--deployment-root", work, code=1).stderr.strip()
+        assert action in refused[action]
+    assert setup("--deployment-root", work, code=1).stderr.strip() == refused["configure"]
+    assert tree(work) == before
+    return {"presets": len(rows), "refused": refused}

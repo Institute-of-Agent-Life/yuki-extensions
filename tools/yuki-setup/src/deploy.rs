@@ -4,6 +4,7 @@
 //! No message carries a value from .env, stdin or a secret file.
 mod desktop;
 mod environment;
+mod health;
 mod http;
 #[cfg(unix)]
 mod manager;
@@ -21,6 +22,9 @@ use std::{
 
 /// The release whose deployment bundle this installs.
 const RELEASE: &str = "4.2.1";
+/// Upstream 4.2.1's `yuki setup provider-presets --json`, one preset to a line.
+const PRESETS: &str = include_str!("../inputs/provider-presets.json");
+const HEALTH: &str = "http://127.0.0.1:8080/healthz";
 const ACTIONS: [&str; 10] = [
     "configure",
     "validate",
@@ -47,6 +51,9 @@ struct Options {
     root: PathBuf,
     network: bool,
     url: String,
+    json: bool,
+    health_url: String,
+    timeout: Duration,
 }
 
 /// Whether these arguments are upstream's `yuki setup` ones. Like upstream, no action means
@@ -89,11 +96,24 @@ fn parse(args: &[String]) -> Result<Options, Error> {
         Some(root) => std::path::absolute(root)?,
         None => env::current_dir()?,
     };
+    let timeout = match values.remove("--timeout") {
+        Some(value) => value
+            .parse::<f64>()
+            .ok()
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .ok_or("--timeout requires a number of seconds")?,
+        None => Duration::from_secs(180),
+    };
     Ok(Options {
         action: action.unwrap_or_else(|| "configure".into()),
         root,
         network: switches.contains("--network"),
         url: values.remove("--url").unwrap_or_default(),
+        json: switches.contains("--json"),
+        health_url: values
+            .remove("--health-url")
+            .unwrap_or_else(|| HEALTH.into()),
+        timeout,
     })
 }
 
@@ -155,6 +175,19 @@ fn environment_check(_: &Options) -> Result<i32, Error> {
     Ok(1)
 }
 
+fn provider_presets(json: bool) -> Result<String, Error> {
+    let presets: Value = serde_json::from_str(PRESETS)?;
+    if json {
+        return Ok(presets.to_string());
+    }
+    let lines = presets.as_array().into_iter().flatten().map(|preset| {
+        ["display_name", "protocol", "default_base_url"]
+            .map(|name| preset[name].as_str().unwrap_or_default())
+            .join("\t")
+    });
+    Ok(lines.collect::<Vec<_>>().join("\n"))
+}
+
 /// Pair through the running Bot's own Admin interface, with the operator credential that setup
 /// created. Neither the credential nor a reply's content enters an error message.
 fn desktop_pair(root: &Path) -> Result<Value, Error> {
@@ -194,6 +227,15 @@ fn act(options: &Options) -> Result<i32, Error> {
         }
         "environment-check" => environment_check(options),
         "platforms-migrate" => done(platforms::migrate(&options.root, &process)?),
+        "provider-presets" => {
+            println!("{}", provider_presets(options.json)?);
+            Ok(0)
+        }
+        "verify" => {
+            health::verify(&options.health_url, options.timeout)?;
+            println!("Yuki {RELEASE} 健康检查通过");
+            Ok(0)
+        }
         "snowluma" => Err("setup snowluma belongs to yuki-core; nothing was changed".into()),
         action => Err(format!(
             "yuki setup {action} is not available in the Rust image; nothing was changed"
@@ -294,9 +336,27 @@ mod tests {
         assert_eq!(options.action, "configure");
         assert_eq!(options.root, std::path::absolute("/deploy").unwrap());
         assert_eq!(parse(&args("--no-color verify")).unwrap().action, "verify");
-        for line in ["verify verify", "verify --unknown", "verify --timeout"] {
+        for line in [
+            "verify verify",
+            "verify --unknown",
+            "verify --timeout",
+            "verify --timeout soon",
+            "verify --timeout -1",
+        ] {
             assert!(parse(&args(line)).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn presets_are_listed_as_upstream_prints_them() {
+        let listed: Value = serde_json::from_str(&provider_presets(true).unwrap()).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 25);
+        let text = provider_presets(false).unwrap();
+        assert_eq!(text.lines().count(), 25);
+        assert_eq!(
+            text.lines().next(),
+            Some("OpenAI\tresponses\thttps://api.openai.com/v1")
+        );
     }
 
     #[cfg(unix)]
