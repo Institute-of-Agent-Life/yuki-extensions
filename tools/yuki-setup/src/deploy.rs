@@ -282,6 +282,24 @@ fn guided(options: &Options) -> i32 {
     wizard::run(&place, &mut ui)
 }
 
+/// `verify`: upstream's list, once the Bot reports itself well and of this release.
+fn verify(options: &Options) -> Result<i32, Error> {
+    let report = health::verify(&options.health_url, options.timeout)?;
+    let root = &options.root;
+    let (mut auxiliary, mut values) = (false, environment::Values::default());
+    // Upstream refuses a directory without .env here. What the Bot says of itself needs none.
+    if root.join(".env").is_file() {
+        values = environment::Document::load(root)?.settings();
+        desktop::known_models(root, &values)?;
+        auxiliary = desktop::standing(root, &values)?.auxiliary;
+    }
+    let (mut keyboard, mut output) = (terminal::Console, io::stdout());
+    let color = terminal::colored(options.no_color);
+    let mut ui = terminal::Terminal::new(color, &mut keyboard, &mut output);
+    health::show(&mut ui, &report, auxiliary, &values);
+    Ok(0)
+}
+
 fn act(options: &Options) -> Result<i32, Error> {
     let done = |value: Value| {
         println!("{value}");
@@ -328,11 +346,7 @@ fn act(options: &Options) -> Result<i32, Error> {
             println!("{}", provider_presets(options.json)?);
             Ok(0)
         }
-        "verify" => {
-            health::verify(&options.health_url, options.timeout)?;
-            println!("Yuki {RELEASE} 健康检查通过");
-            Ok(0)
-        }
+        "verify" => verify(options),
         "snowluma" => Err("setup snowluma belongs to yuki-core; nothing was changed".into()),
         action => Err(format!(
             "yuki setup {action} is not available in the Rust image; nothing was changed"
