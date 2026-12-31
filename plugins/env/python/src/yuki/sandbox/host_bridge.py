@@ -31,6 +31,7 @@ CLIENT_ONLY = frozenset({"retryable", "uncertain", "error", "completion", "manag
 MESSAGES = {
     "sandbox_unavailable": "Yuki 的环境暂时连不上，本次没有执行",
     "environment_unavailable": "Yuki 的环境没有就绪，本次没有执行",
+    "environment_replaced": "Yuki 的环境刚换过，本次没有执行；可以重新执行",
     "run_not_found": "没有这个命令 id；用 run_command 返回的 id",
     "secret_owner_required": "密钥只由 Yuki 自己交给环境，本次没有执行",
     "path_outside_workspace": "Yuki 环境里文件工具只读写 /workspace 下的路径（可写相对路径）；"
@@ -165,17 +166,24 @@ class Bridge:
             return failed("sandbox_unavailable", admitted=False)
         else:
             # What becomes of the command when its Work ends is the Host's to keep, not the Manager's.
-            wire = {key: value for key, value in args.items() if key != "on_finish"}
+            # The Host's name for the Manager it means is no argument of the command either.
+            wire = {key: value for key, value in args.items() if key not in {"on_finish", "manager"}}
             # A command of a turn without a Work is scoped to its execution, which is no Work ID.
             work = scope["work_id"] if scope["work_id"] != scope.get("execution") else None
             source = {"work_id": work} if work else None
-            result = await self.client.execute(name, wire, request_id=handle, source=source)
+            result = await self.client.execute(
+                name, wire, request_id=handle, source=source, manager=args.get("manager")
+            )
         if result.get("run_id"):
             try:
                 await self.ask("terminal.bind", {"handle": handle, "request_id": handle, "run_id": result["run_id"]})
             except HostRefused:
                 raise OutcomeUnknown("run_not_bound") from None
-        return self.answer(result)
+        answer = self.answer(result)
+        if result.get("manager") and "data" in answer:
+            # The Host asks whoever really has the run.
+            answer["data"]["manager"] = result["manager"]
+        return answer
 
     async def reachable(self) -> bool:
         try:
