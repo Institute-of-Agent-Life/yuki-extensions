@@ -2,6 +2,7 @@
 //! The files written here are the ones the Rust Host opens: its data directory is `data/`, so
 //! SOUL.md, yuki.toml and platforms.toml live there, beside the .env that Compose reads.
 //! No message carries a value from .env, stdin or a secret file.
+mod desktop;
 mod environment;
 mod platforms;
 use crate::Error;
@@ -9,10 +10,12 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
+/// The release whose deployment bundle this installs.
+const RELEASE: &str = "4.2.1";
 const ACTIONS: [&str; 10] = [
     "configure",
     "validate",
@@ -89,12 +92,22 @@ fn process(name: &str) -> Option<String> {
     env::var(name).ok()
 }
 
+fn stdin() -> Result<String, Error> {
+    let mut input = String::new();
+    io::stdin()
+        .take(1 << 20)
+        .read_to_string(&mut input)
+        .map_err(|_| "无法读取标准输入")?;
+    Ok(input)
+}
+
 fn act(options: &Options) -> Result<i32, Error> {
     let done = |value: Value| {
         println!("{value}");
         Ok(0)
     };
     match options.action.as_str() {
+        "desktop-configure" => done(desktop::configure(&options.root, &stdin()?)?),
         "platforms-migrate" => done(platforms::migrate(&options.root, &process)?),
         "snowluma" => Err("setup snowluma belongs to yuki-core; nothing was changed".into()),
         action => Err(format!(

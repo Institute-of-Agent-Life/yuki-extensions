@@ -8,6 +8,7 @@ import runpy
 import shutil
 import subprocess
 import time
+import tomllib
 from urllib.request import build_opener, ProxyHandler
 
 from package import build
@@ -192,7 +193,7 @@ def deployment(root, output, binary=None):
         return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
     scenes = {}
-    for scene in (platforms_scene,):
+    for scene in (platforms_scene, configure_scene):
         scenes[scene.__name__.removesuffix("_scene")] = scene(work, setup, tree)
     return "setup-deployment.json", {"status": "PASS", "scenes": scenes}
 
@@ -221,3 +222,39 @@ def platforms_scene(work, setup, tree):
     setup("platforms-migrate", "--deployment-root", half, code=1)
     assert set(tree(half)) == {".env"}
     return {"first": first, "again": again, "unpaired": "refused, nothing written"}
+
+
+def configure_scene(work, setup, tree):
+    place = work / "configure"
+    (place / "config").mkdir(parents=True)
+    template = "# note\nYUKI_CHARACTER_NAME=Yuki\nLLM_MODEL=replace-with-model-name\nAUTOMATION_ENABLED=true\n"
+    (place / ".env.example").write_text(template, encoding="utf-8")
+    (place / "config/SOUL.md").write_text("{{name}}\n", encoding="utf-8")
+    bundle = tree(place)
+    answers = {"protocol": "chat_completions", "base_url": "https://api.example/v1", "api_key": "fixture-secret-key",
+               "model": "local-test-model"}
+
+    def configure(body, code=0):
+        return setup("desktop-configure", "--deployment-root", place, body=body, code=code)
+
+    # The Host opens no plain http endpoint but its own loopback, so the installer must refuse one.
+    for wrong in ({"base_url": "http://host.docker.internal:12345/v1"}, {"protocol": "fixture-secret"}, {"extra": 1}):
+        configure({**answers, **wrong}, code=1)
+        assert tree(place) == bundle
+    first = json.loads(configure(answers).stdout)
+    assert first == {"configured": True, "version": "4.2.1", "connection_check": None}
+    saved = tree(place)
+    assert set(saved) - set(bundle) == {".env", "character/SOUL.md", "data/SOUL.md", "data/yuki.toml",
+                                        "webui-config/model_profiles.toml", "config/control-operators.toml"}
+    assert [name for name, content in saved.items() if b"fixture-secret" in content] == [".env"]
+    host = tomllib.loads(saved["data/yuki.toml"].decode())
+    for key, name in (("model_profiles_file", "webui-config/model_profiles.toml"),
+                      ("operator_registry_file", "config/control-operators.toml")):
+        assert (place / "data" / host[key]).resolve() == (place / name).resolve()
+    # What the user changes afterwards stays, whatever a second run is told.
+    (place / ".env").write_bytes(saved[".env"].replace(b"NAME=Yuki", b"NAME=Mine"))
+    (place / "data/SOUL.md").write_text("mine\n", encoding="utf-8")
+    edited = tree(place)
+    again = json.loads(configure({**answers, "model": "must-not-replace-existing"}).stdout)
+    assert again["preserved"] is True and tree(place) == edited
+    return {"first": first, "again": again, "written": sorted(set(saved) - set(bundle))}
