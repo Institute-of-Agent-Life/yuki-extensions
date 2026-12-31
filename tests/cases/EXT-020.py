@@ -116,8 +116,9 @@ def prepare(root, output):
 
 def run(root, output):
     sys.path.insert(0, str(root / "ci/v4"))
-    from environment_consumer import exercise
+    from environment_consumer import BRIDGE, exercise
 
+    bridge = "tests/test_host_bridge.py::test_"
     terminal = "tests/unit/test_terminal_environment.py::test_"
     tests = [
         "tests/test_command_channel.py",
@@ -128,6 +129,14 @@ def run(root, output):
         terminal + "native_pty_keeps_shell_state_and_arbitrary_stdin",
         terminal + "native_shell_file_operations_and_detached_child",
         terminal + "native_explicit_timeout_keeps_written_file_and_real_exit",
+        bridge + "command_is_sent_once_under_its_handle_and_bound_to_its_work",
+        bridge + "command_outside_its_work_is_refused_before_the_manager",
+        bridge + "lost_command_answer_is_looked_up_and_never_sent_again",
+        bridge + "absent_manager_is_unavailable_and_not_unknown",
+        bridge + "original_manager_keeps_one_run_for_one_handle",
+        bridge + "long_page_is_cut_where_the_next_read_goes_on",
+        bridge + "installed_process_speaks_the_plugin_wire",
     ]
-    return exercise(root, "EXT-020", "env-terminal-log.json", tests, ["tests/test_command_channel.py"],
-                    ["Host Work finish reconciliation", "personal secret store", "live execd and Connector"])
+    return exercise(root, "EXT-020", "env-terminal-log.json", tests, ["tests/test_command_channel.py", *BRIDGE],
+                    ["Host Work finish reconciliation", "personal secret store", "live execd and Connector",
+                     "the bridge process under the Rust Host with its current SDK"], sdk=True)

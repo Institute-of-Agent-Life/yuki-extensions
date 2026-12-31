@@ -7,5 +7,7 @@ the result. Only the readiness flag crosses the plugin boundary. The Manager's
 list of other runs and services remains private. A missing Manager yields
 `manager_unavailable` on this call; other Host tools remain online.
 
-Terminal execution/read/control await a host-authorized original Work and run.
+Commands, the screen, the browser and file copies are not in this program.
+`python/src/yuki/sandbox/host_bridge.py` offers them to the Rust Host; the
+deployment image installs it from `python/deploy/yuki-plugins.toml`.
 The independent Manager/execd source lock lives in `backend/source.lock.json`.
