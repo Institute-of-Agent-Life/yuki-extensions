@@ -146,6 +146,21 @@ fn plan_parts(arguments: &Value, bot: i64) -> Result<Value, Error> {
     Ok(json!({"parts":parts}))
 }
 
+/// The Bot API method and upload field that keep what is sent as it is.
+fn native(
+    kind: Option<&str>,
+    sticker: bool,
+    mime: &str,
+) -> Result<(&'static str, &'static str), Error> {
+    Ok(match (kind, mime) {
+        _ if sticker && crate::attachment::STICKER.contains(&mime) => ("sendSticker", "sticker"),
+        (Some("file"), _) if !sticker => ("sendDocument", "document"),
+        (_, "image/gif") => ("sendAnimation", "animation"),
+        (Some("image"), m) if m.starts_with("image/") => ("sendPhoto", "photo"),
+        _ => return Err("unsupported attachment type".into()),
+    })
+}
+
 pub struct Pending {
     pub id: Id,
     receipt: Receipt,
@@ -252,16 +267,16 @@ impl Pending {
         if let Some(caption) = part.get("caption") {
             message["text"] = caption.clone();
         }
+        if let Some(sticker) = part.get("sticker") {
+            message["sticker"] = sticker.clone();
+        }
         let checked = crate::attachment::part(&json!({"media":args["media"],"message":message}))?;
         if checked != part {
             return Err("attachment part changed".into());
         }
-        let (method, field) = match (part["kind"].as_str(), mime) {
-            (Some("file"), _) => ("sendDocument", "document"),
-            (Some("image"), "image/gif") => ("sendAnimation", "animation"),
-            (Some("image"), m) if m.starts_with("image/") => ("sendPhoto", "photo"),
-            _ => return Err("unsupported attachment type".into()),
-        };
+        let sticker = part["sticker"].as_str();
+        let mime = sticker.unwrap_or(mime);
+        let (method, field) = native(part["kind"].as_str(), sticker.is_some(), mime)?;
         let transfer = transport::upload(
             base,
             method,

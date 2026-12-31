@@ -217,6 +217,24 @@ def withheld(out: Path) -> tuple[list[str], list[str]]:
             sorted(f"{'/'.join(final[parts])} ({why})" for parts, why in sealed))
 
 
+def witnessed(out: Path, report: dict) -> dict:
+    """The manifest's part of a report's `witness`: {"assertions": names that passed, "nodes": {upstream node: the names
+    that answer it}}. yuki-core's ci/upstream_nodes.py reads exactly this form, beside upstream-nodes.json."""
+    proof = report.pop("witness", None)
+    if proof is None:
+        return {}
+    names = proof["assertions"]
+    if len(set(names)) != len(names):
+        raise ValueError("an assertion was recorded twice")
+    for node, by in proof["nodes"].items():
+        if not by or not set(by) <= set(names):
+            raise ValueError("no passed assertion answers " + node)
+    raw = (redact(json.dumps(proof["nodes"], ensure_ascii=False, indent=2)) + "\n").encode()
+    (out / "upstream-nodes.json").write_bytes(raw)
+    return {"assertions": [{"name": name, "passed": True} for name in names],
+            "artifacts": {"upstream-nodes.json": hashlib.sha256(raw).hexdigest()}}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task")
@@ -234,11 +252,14 @@ def main() -> int:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     status = "PASS"
-    report = {}
+    report, proof = {}, {}
     try:
         runner = module.prepare if args.preparation else module.run
         report_name, report = runner(root, args.out.resolve())
         status = report.get("status", "PASS")
+        if status == "PASS" and not args.preparation:
+            proof = witnessed(args.out, report)
+        report.pop("witness", None)
         (args.out / report_name).write_text(redact(json.dumps(report, ensure_ascii=False, indent=2)) + "\n",
                                             encoding="utf-8")
     except Exception:
@@ -265,7 +286,7 @@ def main() -> int:
                 "card_status": report.get("card_status", status),
                 "host": os.environ.get("YUKI_V4_HOST"), "platform": platform.platform(), "python": sys.version,
                 "source_commit": commit.stdout.strip() if commit and commit.returncode == 0 else None,
-                "source_snapshot_sha256": snapshot,
+                "source_snapshot_sha256": snapshot, **(proof if status == "PASS" else {}),
                 "command": [sys.executable, "ci/check.py", args.task, *(["--preparation"] if args.preparation else []), "--out", str(args.out)],
                 "files": {p.relative_to(args.out).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                           for p in sorted(args.out.rglob("*")) if p.is_file()

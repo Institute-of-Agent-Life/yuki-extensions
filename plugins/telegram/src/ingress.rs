@@ -86,7 +86,14 @@ fn content(raw: &Value, bot: i64, username: &str) -> Result<Vec<Value>, &'static
             "sticker" if file["is_animated"] == true => "file",
             _ => base_kind,
         };
-        segments.push(json!({"type":"media","kind":kind,"reference":file["file_id"]}));
+        let mut segment = json!({"type":"media","kind":kind,"reference":file["file_id"]});
+        if field == "sticker" {
+            segment["sticker"] = match file["emoji"].as_str() {
+                Some(emoji) => json!({"summary":emoji}),
+                None => json!({}),
+            };
+        }
+        segments.push(segment);
     }
     Ok(segments)
 }
@@ -181,6 +188,25 @@ mod tests {
         let foreign = normalize(&update,102,"other").unwrap();
         assert_eq!(foreign["accept"],false);
         assert_eq!(foreign["kind"],"data");
+    }
+
+    #[test]
+    fn a_sticker_keeps_its_kind_and_the_emoji_it_stands_for() {
+        for (flag, kind) in [("", "image"), ("is_animated", "file"), ("is_video", "video")] {
+            let mut sticker = json!({"file_id":"original","emoji":"笑"});
+            sticker[flag] = json!(true);
+            let update = json!({"update_id":5,"message":{"message_id":22,"date":1792368000,
+                "chat":{"id":-1001,"type":"supergroup"},"from":{"id":42},"sticker":sticker,
+                "reply_to_message":{"message_id":21,"chat":{"id":-1001}}}});
+            let said = normalize(&update, 999, "yuki").unwrap();
+            assert_eq!(
+                said["segments"],
+                json!([{"type":"media","kind":kind,"reference":"original","sticker":{"summary":"笑"}},
+                    {"type":"reply","native_id":"-1001:21"}])
+            );
+        }
+        let plain = json!({"photo":[{"file_id":"p"}]});
+        assert!(content(&plain, 999, "yuki").unwrap()[0].get("sticker").is_none());
     }
 
     #[test]

@@ -6,6 +6,8 @@ import sys
 UNCHANGED = ("test_sticker_cache_open_race", "test_sticker_file_facts", "test_sticker_active_index",
              "test_sticker_search_terms", "test_emoji_media_facts")
 FITTED = ("test_sticker_library", "test_sticker_catalog_edits", "test_sticker_deletion", "test_emoji_chain_repairs")
+# Its check that a repeat buys no description is the Host's, so upstream's test is not answered here.
+ALTERED = {"tests/unit/test_sticker_library.py::test_native_repeat_updates_only_real_sticker_fact"}
 
 
 def run(root, output):
@@ -17,6 +19,8 @@ def run(root, output):
     bridge = "tests/test_sticker_bridge.py"
     name, result = exercise(root, "EXT-032", "sticker-collection.json", [bridge, *suites],
                             [*STICKERS, *BRIDGE, *suites],
-                            ["paid descriptions of a new sticker", "Telegram and app stickers"], sdk=True, pictures=True)
+                            ["paid descriptions of a new sticker"], sdk=True, pictures=True,
+                            answers={suite: ALTERED for suite in suites})
+    witness = result.pop("witness")
     (output / name).write_text(json.dumps(result, ensure_ascii=False))
-    return "drawing-receipts.json", installed(root, "EXT-032")
+    return "drawing-receipts.json", dict(installed(root, "EXT-032"), witness=witness)

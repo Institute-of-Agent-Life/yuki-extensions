@@ -1,0 +1,137 @@
+"""Stickers on the packaged Telegram gateway: stdio with a fixture Host, and a loopback Bot API."""
+import base64
+from email import policy
+from email.parser import BytesParser
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+import time
+
+from gateway_main import bot_process
+
+UPSTREAM = "tests/unit/test_sticker_platforms.py::"
+SENDS = UPSTREAM + "test_telegram_sticker_upload_preserves_real_content_and_method"
+CHAT = {"bot": "101", "chat": "-1001"}
+CONFIRMED = [{"state": "confirmed", "locator": "-1001:23"}]
+# The collection's format, what the Host's own page calls such bytes, the attachment kind, and upstream's answer.
+FORMATS = (("image/webp", "image/webp", "image", "sendSticker", "sticker"),
+           ("application/x-tgsticker", "application/gzip", "file", "sendSticker", "sticker"),
+           ("video/webm", "video/webm", "file", "sendSticker", "sticker"),
+           ("image/gif", "image/gif", "image", "sendAnimation", "animation"),
+           ("image/png", "image/png", "image", "sendPhoto", "photo"))
+RECEIVED = (({}, "image"), ({"is_animated": True}, "file"), ({"is_video": True}, "video"))
+
+
+def received(number, flags):
+    return {"message_id": number, "date": 1792368000, "chat": {"id": -1001, "type": "supergroup"}, "from": {"id": 42},
+            "sticker": {"file_id": f"original-{number}", "width": 64, "height": 64, "emoji": "笑", **flags}}
+
+
+def uploaded(headers, raw):
+    header = "Content-Type: " + headers["Content-Type"] + "\r\n\r\n"
+    form = BytesParser(policy=policy.default).parsebytes(header.encode() + raw)
+    parts = {part.get_param("name", header="content-disposition"): part for part in form.iter_parts()}
+    field = next(name for name, part in parts.items() if part.get_filename())
+    caption = parts["caption"].get_payload(decode=True).decode() if "caption" in parts else None
+    return {"field": field, "mime": parts[field].get_content_type(), "name": parts[field].get_filename(),
+            "caption": caption, "fields": sorted(parts),
+            "sha256": hashlib.sha256(parts[field].get_payload(decode=True)).hexdigest()}
+
+
+def exercise(binary, directory):
+    """The assertions that passed, and the upstream nodes they answer."""
+    directory.mkdir(parents=True)
+    uploads, passed, nodes, numbers = [], [], {}, iter(range(300, 400))
+    updates = [{"update_id": 40 + index, "message": {**received(20 + index, flags), "message_id": 30 + index,
+                                                     "reply_to_message": received(20 + index, flags)}}
+               for index, (flags, _) in enumerate(RECEIVED)]
+
+    class API(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            method = self.path.removeprefix("/bot101:fixture/")
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if method == "getMe":
+                result = {"id": 101, "is_bot": True, "username": "OriginalBot"}
+            elif method == "getUpdates":
+                offset = json.loads(raw).get("offset") or 0
+                result = [update for update in updates if update["update_id"] >= offset]
+                if not result:
+                    time.sleep(.05)
+            else:
+                sent = uploaded(self.headers, raw)
+                uploads.append({"method": method, **sent})
+                result = {"chat": {"id": -1001}, "message_id": 23, sent["field"]: {}}
+                if sent["field"] == "animation":
+                    result["document"] = {}  # as Telegram answers one
+            body = json.dumps({"ok": True, "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except ConnectionError:
+                pass
+
+    def equal(name, actual, expected):
+        assert actual == expected, (name, actual, expected)
+        passed.append(name)
+        return name
+
+    api = ThreadingHTTPServer(("127.0.0.1", 0), API)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    try:
+        with bot_process(binary, directory, api, 101, ("media.open",)) as (send, read):
+            for index, (flags, kind) in enumerate(RECEIVED):
+                frame = read()
+                assert frame["method"] == "gateway.inbound", frame
+                equal(f"a Telegram sticker marked {sorted(flags)} is handed over as {kind} with its emoji",
+                      frame["params"]["segments"],
+                      [{"type": "media", "kind": kind, "reference": f"original-{20 + index}",
+                        "sticker": {"summary": "笑"}}, {"type": "reply", "native_id": f"-1001:{20 + index}"}])
+                send(id=frame["id"], result={"event": index + 1, "accepted": True})
+
+            def deliver(handle, data, mime, message):
+                version = hashlib.sha256(data).hexdigest()
+                target = {"route": CHAT, "media": {"artifact_id": handle, "version": version}}
+
+                def exchange(method, arguments):
+                    number = next(numbers)
+                    send(id=number, method=method, params={"handle": handle, "arguments": arguments})
+                    while (frame := read()).get("method") == "media.open":
+                        send(id=frame["id"], result={"offset": 0, "total": len(data), "done": True, "mime": mime,
+                                                     "version": version, "bytes": base64.b64encode(data).decode()})
+                    assert frame["id"] == number and "error" not in frame, frame
+                    return frame["result"]
+
+                parts = exchange("gateway.plan_send", {**target, "message": {"artifact_id": handle, **message}})
+                return [exchange("gateway.dispatch_part", {**target, "purpose": "deliver", "part_ordinal": index,
+                                                           "part": part}) for index, part in enumerate(parts["parts"])]
+
+            for mime, paged, kind, method, field in FORMATS:
+                data = b"original " + mime.encode()
+                answers = deliver("held-" + mime.replace("/", "-"), data, paged,
+                                  {"attachment_kind": kind, "name": "sticker.bin", "sticker": mime})
+                name = equal(f"a {mime} sticker is uploaded by {method} as it is, without a caption",
+                             (answers, uploads[-1]),
+                             (CONFIRMED, {"method": method, "field": field, "mime": mime, "name": "sticker.bin",
+                                          "caption": None, "fields": sorted(["chat_id", field]),
+                                          "sha256": hashlib.sha256(data).hexdigest()}))
+                nodes[f"{SENDS}[{mime}-{method}-{field}]"] = [name]
+            data = b"original-gif"
+            answers = deliver("explicit", data, "image/gif",
+                              {"attachment_kind": "file", "name": "original.gif", "text": "文件附言"})
+            name = equal("a GIF sent as a file stays a document with its caption", (answers, uploads[-1]),
+                         (CONFIRMED, {"method": "sendDocument", "field": "document", "mime": "image/gif",
+                                      "name": "original.gif", "caption": "文件附言",
+                                      "fields": ["caption", "chat_id", "document"],
+                                      "sha256": hashlib.sha256(data).hexdigest()}))
+            nodes[UPSTREAM + "test_telegram_explicit_gif_file_keeps_document_upload_semantics"] = [name]
+            equal("each sticker or file asked for made one platform request", len(uploads), len(FORMATS) + 1)
+        return {"assertions": passed, "nodes": nodes}
+    finally:
+        api.shutdown()
+        api.server_close()

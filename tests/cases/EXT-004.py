@@ -9,17 +9,19 @@ from package import build
 def prepare(root, output):
     sys.path.insert(0,str(root / 'tests/peers'))
     from telegram_media_wire import exercise
+    from telegram_stickers import exercise as stickers
     package = build(root, 'telegram', output/'packages')
     name = 'yuki-telegram' + ('.exe' if os.name == 'nt' else '')
     result = exercise(output/'packages'/name,output/'work')
     result["delivery"] = outbound(output / "packages" / name, output / "outbound")
+    result["witness"] = stickers(output / "packages" / name, output / "stickers")
     (output/'wire.json').write_text(json.dumps(result.pop('wire'),indent=2)+'\n',encoding='utf-8')
     pin = json.loads((root/package['source']['sdk_contract']).read_bytes())
     # Bind this receipt to the inputs actually used by the Windows package builder.
     paths = [root/'catalog/telegram.json',root/package['source']['sdk_contract'],
              root/'ci/package.py',root/'ci/handshake_cargo.py',root/'ci/check.py',
              root/'tests/cases/EXT-004.py',root/'tests/peers/telegram_media_wire.py',
-             root/'tests/peers/gateway_main.py',
+             root/'tests/peers/gateway_main.py', root/'tests/peers/telegram_stickers.py',
              *(root/'plugins/telegram').glob('*'),*(root/'plugins/telegram/src').glob('*.rs')]
     result.update(plugin_sha256=package['artifacts'][name],sdk_sha256=pin['rust_crate_sha256'],
                   sdk_version=pin['sdk']['rust'],sdk_source=pin['source_commit'],
@@ -35,6 +37,8 @@ def run(root, output):
     result = check_original_delivery(root, output / "native")
     name = "yuki-telegram.exe" if os.name == "nt" else "yuki-telegram"
     result["delivery"] = outbound(output / "native" / "packages" / name, output / "outbound")
+    from telegram_stickers import exercise as stickers
+    result["witness"] = stickers(output / "native" / "packages" / name, output / "stickers")
     return "telegram-delivery.json", result
 
 
@@ -219,10 +223,12 @@ def focused(root, output, binary):
     from telegram_media_wire import exercise
     media = exercise(binary, output / "media")
     media.pop("wire")
+    from telegram_stickers import exercise as stickers
     return "telegram-delivery.json", {
         "upstream": "704dd0bb48d25cd2997aa7cb1deb61aa456221d8",
         "plugin_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "scope": "Rust stdio with fixture Host and loopback Telegram Bot API",
         "paid_calls": 0, "bot_isolation": telegram(binary, output / "bots"),
         "delivery": outbound(binary, output / "outbound"), "media": media,
+        "witness": stickers(binary, output / "stickers"),
     }

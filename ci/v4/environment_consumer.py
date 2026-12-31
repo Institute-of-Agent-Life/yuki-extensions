@@ -18,7 +18,18 @@ PICTURES = "plugins/media/inspection-requirements.txt"
 LOCK = "46c3788b8f8cc2e179262f64521383995959b4a50d0ddc4553ecaee0e7853fbf"
 
 
-def exercise(root, card, name, tests, extra, pending, sdk=False, pictures=False):
+def witness(cases, answers):
+    """The run's passed tests, and those of `answers` (files copied from upstream) as the upstream nodes they are."""
+    names = [case.attrib["classname"].replace(".", "/") + ".py::" + case.attrib["name"] for case in cases]
+    nodes = {name: [name] for name in names
+             if (file := name.split("::")[0]) in answers and name.split("[")[0] not in answers[file]}
+    if {name.split("::")[0] for name in nodes} != set(answers):
+        raise AssertionError("a copied upstream file ran no test")
+    return {"assertions": names, "nodes": nodes}
+
+
+def exercise(root, card, name, tests, extra, pending, sdk=False, pictures=False, answers=None):
+    """`answers` is {copied upstream test file: its tests whose body differs here}; it adds the report's witness."""
     source = root / UNIT
     raw = (source / "source.lock.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != LOCK:
@@ -91,6 +102,8 @@ raise SystemExit(pytest.main(sys.argv[1:], plugins=[SocketPaths()]))
                   "dependencies_sha256": hashlib.sha256(deps.read_bytes()).hexdigest(),
                   "scope": "Linux isolated Manager store and local fixture inputs",
                   "tests": [case.attrib["name"] for case in cases], "pending": pending}
+        if answers:
+            report["witness"] = witness(cases, answers)
     finally:
         place.reclaim()
     if place.escapes() or place.residue() or place.left_running:
