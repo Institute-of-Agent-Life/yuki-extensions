@@ -424,7 +424,7 @@ const UNLOCKABLE: &str =
     "部署目录所在的文件系统不支持加锁；未做任何修改。请把部署目录放到本机磁盘后重跑";
 
 /// Have yuki-core take over a Python Yuki's data, or name what it cannot carry over. Its answer
-/// comes before anything is written here.
+/// comes before anything is written here, and any other than a finished takeover ends the setup.
 fn take_over(root: &Path, core: &host::Core) -> Result<Option<Value>, Error> {
     let data = root.join("data");
     if fs::symlink_metadata(data.join("yuki.db")).is_err() {
@@ -442,7 +442,15 @@ fn take_over(root: &Path, core: &host::Core) -> Result<Option<Value>, Error> {
         "--deployment-root".as_ref(),
         root.as_os_str(),
     ];
-    core.act(&arguments, &settings).map(Some)
+    let report = core.act(&arguments, &settings)?;
+    match report["status"].as_str() {
+        Some("complete" | "host_present" | "no_python_database") => Ok(Some(report)),
+        // The old Bot may still change its settings. A copy made now would be taken for the last one.
+        Some("waiting_for_the_python_bot_to_stop") => {
+            Err("旧的 Python Bot 还在运行；未做任何修改。停止它后重跑".into())
+        }
+        _ => Err("yuki-core 没有完成升级；未做任何修改".into()),
+    }
 }
 
 fn migrate(root: &Path, core: &host::Core) -> Result<Value, Error> {
@@ -588,16 +596,32 @@ mod tests {
         );
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
 
+        let before = fs::read(root.join(".env")).unwrap();
+        for (answer, word) in [
+            (
+                "{\"status\":\"waiting_for_the_python_bot_to_stop\"}",
+                "停止它",
+            ),
+            ("{\"status\":\"something_new\"}", "没有完成"),
+            ("{}", "没有完成"),
+        ] {
+            let unfinished = host::Core::script(work.path(), &format!("echo '{answer}'\n"));
+            let error = migrate(&root, &unfinished).unwrap_err().to_string();
+            assert!(error.contains(word), "{error}");
+            assert_eq!(fs::read(root.join(".env")).unwrap(), before);
+            assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
+        }
+
         let taking = host::Core::script(
             work.path(),
-            "printf '{\"arguments\":\"%s\",\"accepted\":\"%s\"}' \"$*\" \"$YUKI_UPGRADE_HISTORY_ONLY\"\n",
+            "printf '{\"status\":\"complete\",\"arguments\":\"%s\",\"accepted\":\"%s\"}' \"$*\" \"$YUKI_UPGRADE_HISTORY_ONLY\"\n",
         );
         let result = migrate(&root, &taking).unwrap();
         assert_eq!(result["migrated"], serde_json::json!(["telegram"]));
         let root = root.display();
         assert_eq!(
             result["upgrade"],
-            serde_json::json!({"accepted":"yes",
+            serde_json::json!({"status":"complete","accepted":"yes",
                 "arguments":format!("--data {root}/data upgrade --deployment-root {root}")})
         );
     }
