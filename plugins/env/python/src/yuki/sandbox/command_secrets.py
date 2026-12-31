@@ -58,6 +58,16 @@ def read_private_file(path: Path) -> bytes | None:
     return raw
 
 
+def _hand_over(descriptor: int, folder: Path) -> None:
+    """Give a file that root made to the folder's owner. `docker exec` runs a command as root, and the Host,
+    which clears forgotten people from the file, does not run as root."""
+    if os.name != "posix" or os.geteuid() != 0:
+        return
+    owner, made = folder.stat(), os.fstat(descriptor)
+    if made.st_uid != owner.st_uid:
+        os.fchown(descriptor, owner.st_uid, owner.st_gid)
+
+
 def _replace(path: Path, original: bytes | None, content: bytes) -> None:
     """Replace the file atomically if it still holds `original`. A new one is created 0600."""
     # Parent directories are deployment-owned; do not create arbitrary trees.
@@ -66,6 +76,7 @@ def _replace(path: Path, original: bytes | None, content: bytes) -> None:
         with os.fdopen(descriptor, "wb") as stream:
             if original is not None:
                 os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
+            _hand_over(stream.fileno(), path.parent)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -97,6 +108,10 @@ class CommandSecrets:
         except OSError as exc:
             raise SecretError("secret_unavailable", "无法访问私有密钥文件。") from exc
         try:
+            made, named = os.fstat(descriptor), self.lock.path.lstat()
+            # Never through a link: only the lock file itself changes hands.
+            if (made.st_dev, made.st_ino, made.st_nlink) == (named.st_dev, named.st_ino, 1):
+                _hand_over(descriptor, self.path.parent)
             raw = read_private_file(self.path)
             entries: Entries = json.loads(raw) if raw else {}
             result = use(entries)

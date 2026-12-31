@@ -1,7 +1,7 @@
 """The `yuki` management command: its unit tests in the locked environment, then the real command on a real Host.
 
-The client and env packages lie in separate folders, as two installed wheels may, so each run also imports one
-`yuki` out of both. The Host part needs the pinned candidate of YUKI_HOST_BINARY, _SHA256 and _COMMIT; without
+The client and env packages and the Plugin API 10 SDK lie in separate folders, as installed wheels may, so each run
+also imports one `yuki` out of all three. The Host part needs the pinned candidate of YUKI_HOST_BINARY, _SHA256 and _COMMIT; without
 one it is recorded as not run. No model is configured.
 """
 from contextlib import contextmanager
@@ -19,24 +19,27 @@ from uuid import uuid4
 import language_runner as lr
 
 CLIENT, ENV = "plugins/client/python", "plugins/env/python"
+API10, ECHO = "compat/plugin-api10", "com.example.echo"
 SUITE = "test_management.py"
+# The stand-in core of those tests parses with this table, which must be the pinned Host's own.
+TABLE, PARSER = "core_commands.json", "core_commands.py"
 HOST = ("YUKI_HOST_BINARY", "YUKI_HOST_SHA256", "YUKI_HOST_COMMIT")
 CAPABILITIES = [
     "control.character.mutate", "control.character.read", "control.health.read", "control.operation.read",
     "control.plugin.read", "control.system.read", "identity.binding.read", "identity.person.create",
-    "identity.person.disable", "identity.person.read", "identity.person.rename",
+    "identity.person.disable", "identity.person.forget", "identity.person.read", "identity.person.rename",
 ]
 TESTS = (
     "import sys, pytest\n"
     "def local(event, args):\n"
     "    if event == 'socket.connect' and args[1][0] != '127.0.0.1': raise RuntimeError('loopback only')\n"
     "sys.addaudithook(local)\n"
-    "sys.path[:0] = sys.argv[1:3]; del sys.argv[1:3]\n"
+    "sys.path[:0] = sys.argv[1:4]; del sys.argv[1:4]\n"
     "raise SystemExit(pytest.main(sys.argv[1:]))\n"
 )
 COMMAND = (
     "import sys\n"
-    "sys.path[:0] = sys.argv[1:3]; del sys.argv[1:3]\n"
+    "sys.path[:0] = sys.argv[1:4]; del sys.argv[1:4]\n"
     "from yuki.__main__ import main\n"
     "raise SystemExit(main())\n"
 )
@@ -56,6 +59,7 @@ class Host:
             check(file_digest(stream, "sha256").hexdigest() == os.environ[HOST[1]], "host digest mismatch")
         self.work, self.python, self.packages = work, python, packages
         self.data, self.token = work / "data", secrets.token_urlsafe(36)
+        self.profiles = work / "model_profiles.toml"
         self.base = dict(PATH=os.defpath, HOME=str(work), TMPDIR=str(work), LANG="C.UTF-8")
         work.mkdir()
         self.core("init", "--memory-mode", "lexical-only")
@@ -73,7 +77,7 @@ class Host:
 
     @contextmanager
     def running(self):
-        env = {**self.base, "YUKI_TEST_OPERATOR": self.token}
+        env = {**self.base, "YUKI_TEST_OPERATOR": self.token, "MODEL_PROFILES_FILE": str(self.profiles)}
         with subprocess.Popen([self.binary, "--data", self.data, "run"], cwd=self.work, env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as server:
@@ -107,8 +111,32 @@ class Host:
             return done.stdout, done.stderr
 
 
+def same_commands(host, table):
+    """The stand-in core of the tests accepts exactly what this Host's parser accepts."""
+    done = subprocess.run([host.binary, "command-tree"], cwd=host.work, env=host.base, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=20)
+    check(done.returncode == 0, "the Host prints its command tree")
+    real, kept = json.loads(done.stdout), json.loads(table.read_text(encoding="utf-8"))
+    if real != kept:
+        raise AssertionError(f"{CLIENT}/tests/{TABLE} is not this Host's command tree (first difference: "
+                             f"{difference(real, kept)}); replace it with the output of `yuki-core command-tree`")
+
+
+def difference(real, kept, path="yuki-core"):
+    if not (isinstance(real, dict) and isinstance(kept, dict)):
+        return path
+    key = next(key for key in sorted({*real, *kept}) if real.get(key) != kept.get(key))
+    return difference(real.get(key), kept.get(key), f"{path} {key}")
+
+
 def scene(host):
-    check(host.yuki("init-db")[0]["status"] == "migrated", "init-db migrates a stopped Host's data")
+    check(host.yuki("init-db", "--character-name", "小雪")[0]["status"] == "migrated",
+          "init-db migrates a stopped Host's data")
+    empty = str(host.work / "empty")
+    first, _ = host.yuki("init-db", YUKI_CORE_DATA=empty)
+    check([json.loads(line)["status"] for line in first.splitlines()] == ["initialized", "migrated"],
+          "init-db prepares an empty directory")
+    check(host.yuki("init-db", YUKI_CORE_DATA=empty)[0]["status"] == "migrated", "and the core loads it again")
     _, error = host.yuki("memory", "resident", "status", code=1)
     check("yuki-core" in error, "a stopped Host is reported")
     with host.running():
@@ -123,17 +151,20 @@ def scene(host):
         check("version_conflict" in error, "a stale revision is refused")
         host.yuki("admin", "binding", "list", "--person", person)
 
-        for name in ("小雪", "另一個"):
-            character, _ = host.yuki("init-db", "--character-name", name)
-            check(character["display_name"] == "小雪", "only the first name initializes the character")
+        character, _ = host.yuki("init-db", "--character-name", "另一個")
+        check(character["display_name"] == "小雪", "only the first name initializes the character")
 
         own = f"sqlite+aiosqlite:///{host.data / 'core.sqlite'}"
         status, _ = host.yuki("memory", "resident", "status", "--database-url", own)
         check(status["due_owners"] == 0, "nothing is due")
         _, error = host.yuki("memory", "resident", "status", "--database-url", "sqlite:///other.db", code=1)
         check("只能有一个写入者" in error, "another database is refused")
-        shown, _ = host.yuki("memory", "resident", "show", "--self")
-        check(shown["owner"] == "self:self", "the SELF set is readable")
+        shown, _ = host.yuki("memory", "resident", "show", "--self", "--content")
+        check((shown["owner"], shown["explicit_fact_ids"], shown["content"]) == ("self:self", [], {}),
+              "the SELF set is readable")
+        for layer in ("resident", "episodes"):
+            rendered, _ = host.yuki("memory", layer, "check")
+            check(rendered["unstable"] == [], "every conversation renders the same twice")
         refused, _ = host.yuki("memory", "resident", "set", "--self", "--facts", "999", code=1)
         check(refused["error"], "an unknown fact is refused")
         plan = host.work / "episodes.json"
@@ -150,9 +181,8 @@ def scene(host):
         check(refused == {"error": "unknown_version"}, "an unknown version is refused")
 
         value = secrets.token_urlsafe(24)
-        profiles = str(host.work / "model_profiles.toml")
         setting = ("secret", "set", person, "TOKEN", "--from-env", "SOURCE")
-        host.yuki(*setting, SOURCE=value, MODEL_PROFILES_FILE=profiles)
+        host.yuki(*setting, SOURCE=value)
         stored = host.work / "command.secrets.json"
         check(stored.stat().st_mode & 0o777 == 0o600, "the secret file is private")
         check(json.loads(stored.read_text()) == {person: {"TOKEN": {"value": value}}}, "the secret is stored")
@@ -160,10 +190,17 @@ def scene(host):
             [host.binary, "--data", host.data, "operator", "person", "get", person], env=host.base,
             capture_output=True, timeout=20, check=True).stdout)["revision"]
         host.yuki("admin", "person", "disable", person, "--revision", str(revision))
-        _, error = host.yuki(*setting, code=1, SOURCE=value + "2", MODEL_PROFILES_FILE=profiles)
+        _, error = host.yuki(*setting, code=1, SOURCE=value + "2")
         check("需要当前可用的本人身份" in error, "a disabled person stores nothing")
+        host.yuki("admin", "person", "forget", person)
+        check(json.loads(stored.read_text()) == {}, "forgetting the person clears the stored secret")
 
         host.yuki("gateway", "doctor", "--provider", "snowluma")
+        plugin = str(host.work / ECHO)
+        check(host.yuki("plugin", "validate", plugin)[0]["id"] == ECHO, "a plugin's manifest is read")
+        check(host.yuki("plugin", "test", plugin)[0]["passed"], "upstream's example passes the plugin contract")
+        _, error = host.yuki("runtime", "snapshot", code=1)
+        check("不可用" in error, "the missing runtime settings are named")
         _, error = host.yuki("memory", "audit", "--database-url", own, code=1)
         check("不可用" in error, "a missing operation is named")
     return {"status": "passed", "commit": os.environ[HOST[2]], "runs": host.runs}
@@ -179,19 +216,26 @@ def verify(root, output):
         locked = root / CLIENT / "requirements-linux-amd64.txt"
         place.run(["uv", "pip", "install", "--python", python, "--require-hashes", "--only-binary", ":all:",
                    "-r", locked], place.work)
-        packages = [place.work / "client", place.work / "env"]
+        packages = [place.work / "client", place.work / "env", place.work / "api10"]
         shutil.copytree(root / CLIENT / "yuki", packages[0] / "yuki")
         shutil.copytree(root / ENV / "src/yuki", packages[1] / "yuki")
+        shutil.copytree(root / API10 / "src", packages[2])
         test, xml = place.work / SUITE, place.work / "tests.xml"
-        shutil.copyfile(root / CLIENT / "tests" / SUITE, test)
+        for name in (SUITE, TABLE, PARSER):
+            shutil.copyfile(root / CLIENT / "tests" / name, place.work / name)
         place.run([python, "-I", "-B", "-c", TESTS, *packages, "-q", "-p", "no:cacheprovider", "--tb=short",
                    "--junitxml", xml, "-o", "asyncio_mode=auto", test], place.work)
         cases = list(ET.parse(xml).iter("testcase"))
         check(cases and all(case.find("skipped") is None for case in cases), "incomplete yuki command suite")
         report = {"lock": sha256(locked.read_bytes()).hexdigest(), "tests": [case.attrib["name"] for case in cases]}
         missing = [name for name in HOST if not os.environ.get(name)]
-        report["host"] = ({"status": "not_run", "reason": "no pinned Host: " + ", ".join(missing)} if missing
-                          else scene(Host(place.work / "host", python, packages)))
+        if missing:
+            report["host"] = {"status": "not_run", "reason": "no pinned Host: " + ", ".join(missing)}
+        else:
+            host = Host(place.work / "host", python, packages)
+            same_commands(host, place.work / TABLE)
+            shutil.copytree(root / API10 / "examples/plugins" / ECHO, host.work / ECHO)
+            report["host"] = scene(host)
         (output / "yuki-command.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     finally:
         place.reclaim()
