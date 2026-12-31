@@ -268,13 +268,20 @@ def exercise(host, package, out, work):
         asked = model.seen("distill")[before:]
         assert len(asked) == 2 and asked.count(held) == 1
         assert owner.rows("SELECT count(*) FROM memory_distill_unread") == [(1,)]
+        # What that request carried is never sent again: the next night reads only what was said since.
+        with owner.running():
+            say("I learned to juggle")
+        hours(3, 3)
+        with owner.running():
+            owner.ended("reflection", 3)
+        assert owner.rows("SELECT count(*) FROM memory_distill_unread") == [(2,)]
         # A person takes the message back while the model reads it: the call's result is dropped with its input.
         model.accepted.clear()
         model.release.clear()
         model.hold = "distill"
-        text = "I collect old maps" if held["conversation"] == "group" else "I sold my boat"
+        text = "I learned to juggle"
         event, = owner.rows("SELECT id FROM events WHERE envelope LIKE ?", "%" + text + "%")[0]
-        hours(4, 2)
+        hours(4, 3)
         with owner.running():
             assert model.accepted.wait(30)
             owner.op("privacy", "erase", "erase-upkeep", ACTOR, json.dumps([event]))
@@ -288,9 +295,10 @@ def exercise(host, package, out, work):
             settled()
         assert owner.rows("SELECT state,reason FROM memory_upkeep_items WHERE run=? AND kind='distill'", run) == [("failed", "source_erased")]
         assert not any(text in body for _, body in owner.rows(live))
-        assert owner.rows("SELECT count(*) FROM memory_distill_unread") == [(0,)]
+        assert model.seen("distill").count(held) == 1
+        assert owner.rows("SELECT count(*) FROM memory_distill_unread") == [(1,)]
         kept = [path for path in owner.probe_root.iterdir() if path.suffix != ".lock" and path.is_file()]
-        assert not any(word.encode() in path.read_bytes() for path in kept for word in ("green tea", "old maps", "my boat"))
+        assert not any(word.encode() in path.read_bytes() for path in kept for word in ("green tea", "old maps", "my boat", "juggle"))
         return dict(host_sha256=sha(host), model="loopback fixture", real_provider=False, calls=len(model.calls),
                     nights=4, scenes=["no_model", "disabled", "no_catch_up", "distil", "repair", "merge", "scopes",
                                       "no_vectors", "rollback", "crash", "forget"],

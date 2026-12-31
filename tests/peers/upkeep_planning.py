@@ -83,6 +83,7 @@ class Host:
     def __init__(self):
         self.now, self.log, self.bought = 0, [], set()
         self.states, self.refuse, self.lose, self.repair, self.phase = {"a": "open", "b": "open"}, 0, 0, set(), "episodes"
+        self.waits, self.asked = False, None
 
     def call(self, method, params, patience=180):
         name = method.rsplit(".", 1)[1]
@@ -97,8 +98,13 @@ class Host:
                 self.lose -= 1
                 raise PermissionError
             return {}
+        if name == "open" and params.get("asked"):
+            run = self.asked if params["kind"] == "dream" else None
+            return dict(run=run, phase=run and "organize", reason=None)
         if name == "open":
             return dict(run="night" if params["kind"] == "dream" and self.phase != "over" else None, phase=None, reason=None)
+        if name == "next" and params["run"] == "plan":
+            return dict(phase="organize" if self.asked else "planned", item=None)
         if name == "next":
             waiting = [item for item, state in self.states.items() if state == "open"]
             if self.phase == "episodes" and waiting:
@@ -113,13 +119,16 @@ class Host:
             second = params.get("after") == "first"
             return dict(partitions=[] if second else [dict(key="first", facts=[[1, True, None], [2, True, None], [3, True, None]],
                         pairs=[[1, 2, .9]])], next=None if second else "first", cluster=6)
+        if name == "queue" and params["run"] == "plan":
+            self.asked = None
+            return dict(queued=1)
         if name == "queue":
             assert (params["clusters"], params["reviewed"]) == ([[1, 2]], [3])
             self.phase = "finish"
             return dict(queued=1)
         if name == "settle":
             item = params["item"]
-            if params.get("abandon"):
+            if params.get("abandon") and not self.waits:
                 self.states[item] = "failed"
             elif item + ":2" in self.bought or (item + ":1" in self.bought and item != "b"):
                 self.states[item] = "applied"
@@ -151,6 +160,22 @@ def the_night_is_driven():
     host.refuse = 3
     drive(host, finished)
     assert host.states == dict(a="failed", b="applied") and finished == [("dream", "completed")]
+    # Unless the Host says that it only waits: then it stays the next one, and nothing after it is asked.
+    host, finished = Host(), []
+    host.refuse, host.waits = 100, True
+    drive(host, finished)
+    assert host.states == dict(a="open", b="open") and not finished and not host.bought
+
+
+def a_plan_somebody_asked_for_is_taken_up_and_waits():
+    host, finished = Host(), []
+    host.asked = "plan"
+    upkeep = Upkeep(host.call, polls({}, 86400), lambda: host.now, lambda kind, report: finished.append(kind))
+    upkeep.due = dict(dream=86400, reflection=86400)
+    for _ in range(4):
+        upkeep.step(("reflection",))
+        host.now += 5
+    assert host.log.count("queue") == 1 and not finished and not host.bought and not upkeep.runs
 
 
 def the_material_stays_with_the_host():
@@ -165,7 +190,7 @@ def the_material_stays_with_the_host():
 
 def exercise():
     cases = (unchanged_facts_cost_nothing, closest_pairs_first, a_synonym_joins_what_it_repeats, a_chain_is_split,
-             those_never_asked_about_come_first, the_night_is_driven, the_material_stays_with_the_host)
+             those_never_asked_about_come_first, the_night_is_driven, a_plan_somebody_asked_for_is_taken_up_and_waits, the_material_stays_with_the_host)
     for case in cases:
         case()
     return [case.__name__ for case in cases]
