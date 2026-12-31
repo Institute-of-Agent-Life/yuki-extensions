@@ -468,8 +468,26 @@ impl Stage {
             .collect()
     }
 
-    /// Everything in `path`, files and directories apart, each directory after what is in it. None when one
-    /// of them is not on the list.
+    /// Whether `path` has nothing, or only the beginning of a marker that an earlier version was writing in place.
+    fn cut_off(path: &Path) -> Result<bool, Error> {
+        for item in fs::read_dir(path)? {
+            let item = item?;
+            if item.file_name() != MARKER || !item.file_type()?.is_file() {
+                return Ok(false);
+            }
+        }
+        let begun = match fs::read(path.join(MARKER)) {
+            Ok(begun) => begun,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(format!("{{\"kind\":\"{KIND}\",\"operation\":\"")
+            .as_bytes()
+            .starts_with(&begun))
+    }
+
+    /// Put everything in `path` into `found`, files and directories apart, each directory after what is in it.
+    /// False when something there is not on the list.
     fn contents(
         path: &Path,
         below: &Path,
@@ -513,7 +531,7 @@ impl Stage {
         }
         let mut listed = match Self::listed(path) {
             Some(listed) => listed,
-            None if unnamed(name) || fs::read_dir(path)?.next().is_none() => Vec::new(),
+            None if unnamed(name) || Self::cut_off(path)? => Vec::new(),
             None => return Err(foreign().into()),
         };
         listed.push(MARKER.into());
@@ -1011,13 +1029,18 @@ mod tests {
         assert!(!root.join(".env").exists());
         fs::remove_dir_all(&place).unwrap();
 
-        // What a killed run left is removed: a full directory, and one with half a marker, which does not have
-        // its name yet.
+        // What a killed run left is removed: a full directory, and one with half a marker.
         std::mem::forget(Stage::new(root, &["data/copy".into()]).unwrap());
         fs::create_dir(place.join("data")).unwrap();
         fs::write(place.join("data/copy"), KEY).unwrap();
         configure(root, &answers).unwrap();
         assert!(!place.exists());
+        fs::create_dir(&place).unwrap();
+        fs::write(place.join(MARKER), "{").unwrap();
+        fs::remove_file(root.join(".env")).unwrap();
+        configure(root, &answers).unwrap();
+        assert!(!place.exists());
+        // One that did not have its name yet.
         let half = root.join(format!("{CHECK}-{}", uuid4().unwrap()));
         fs::create_dir(&half).unwrap();
         fs::write(half.join(".yuki-setup-abc"), "{").unwrap();
@@ -1028,9 +1051,9 @@ mod tests {
         // A file that only has the marker's name, and one put beside this program's own, are somebody else's.
         fs::remove_file(root.join(".env")).unwrap();
         fs::create_dir(&place).unwrap();
-        fs::write(place.join(MARKER), "{").unwrap();
+        fs::write(place.join(MARKER), "{\"mine\":1}").unwrap();
         assert!(configure(root, &answers).is_err());
-        assert_eq!(fs::read(place.join(MARKER)).unwrap(), b"{");
+        assert_eq!(fs::read(place.join(MARKER)).unwrap(), b"{\"mine\":1}");
         fs::remove_dir_all(&place).unwrap();
         std::mem::forget(Stage::new(root, &["data/copy".into()]).unwrap());
         fs::create_dir(place.join("data")).unwrap();
