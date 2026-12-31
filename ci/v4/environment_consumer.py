@@ -1,15 +1,20 @@
 """Exercise the reviewed Manager and the extension in one isolated Linux slot."""
 import hashlib
 import json
+import zipfile
 import xml.etree.ElementTree as ET
 
 import language_runner as lr
 
 UNIT = "plugins/env/python"
+# The Host bridge, its declaration for the image and its tests; the first two are what an installation runs.
+BRIDGE = ("src/yuki/sandbox/host_bridge.py", "deploy/yuki-plugins.toml", "tests/test_host_bridge.py")
+SDK = "compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl"
+SDK_SHA256 = "508e1b6189c10257a43b5db6541ff22d23a7f9676e3ef0eb75b0c99f76ec83ba"
 LOCK = "46c3788b8f8cc2e179262f64521383995959b4a50d0ddc4553ecaee0e7853fbf"
 
 
-def exercise(root, card, name, tests, extra, pending):
+def exercise(root, card, name, tests, extra, pending, sdk=False):
     source = root / UNIT
     raw = (source / "source.lock.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != LOCK:
@@ -32,6 +37,12 @@ def exercise(root, card, name, tests, extra, pending):
             target = location / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
+        if sdk:
+            wheel = root / SDK
+            if hashlib.sha256(wheel.read_bytes()).hexdigest() != SDK_SHA256:
+                raise ValueError("unreviewed plugin SDK")
+            with zipfile.ZipFile(wheel) as packed:
+                packed.extractall(location / "src")
         xml = place.work / "manager.xml"
         # Child supervisors and process-restart tests import exactly the same staged modules.
         bootstrap = """
