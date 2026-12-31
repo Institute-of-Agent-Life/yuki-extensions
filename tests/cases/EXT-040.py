@@ -587,4 +587,76 @@ def wizard_scene(work, setup, tree):
     code, seen = typed(command, env, [*TYPED, ("现在向主模型发送一次纯文字请求", "y")])
     assert code == 0 and "本次总用量（token）：7" in seen
     assert calls.read_text(encoding="utf-8") == "asked\n"
-    return {"written": sorted(set(saved) - set(before)), "requests_without_a_yes": 0}
+    changed = change_scene(work, setup, tree, env, bundle)
+    return {"written": sorted(set(saved) - set(before)), "requests_without_a_yes": 0, "changed": changed}
+
+
+def change_scene(work, setup, tree, env, bundle):
+    """A deployment that has its .env: one section is changed, then the same change is stopped at several moments."""
+    place, command = bundle("wizard-changed")
+    first = "".join(answer + "\n" for _, answer in TYPED)
+    done = subprocess.run(command, input=first, text=True, encoding="utf-8", capture_output=True, env=env, timeout=60,
+                          start_new_session=True)
+    assert done.returncode == 0, done.stdout[-600:]
+    (place / "data/setup/pending.json").unlink()
+    mine = "# mine\nEXTENSION=fixture-secret-extension\nVISION_API_KEY=${LLM_API_KEY}\n"
+    with (place / ".env").open("a", encoding="utf-8") as file:
+        file.write(mine)
+    before = tree(place)
+    # Enter alone changes nothing, and so does leaving at the last question.
+    code, seen = typed(command, env, [("请选择编号", "")])
+    assert code == 2 and "未选择任何配置区块，未写入配置" in seen and tree(place) == before
+    native = [("请选择编号", "3"), ("请选择 [", "native")]
+    code, seen = typed(command, env, [*native, ("确认写入以上配置", ":quit")])
+    assert code == 2 and tree(place) == before
+
+    copy = work / "wizard-stopped"
+    shutil.copytree(place, copy)
+    code, seen = typed(command, env, [*native, ("确认写入以上配置", "y")])
+    assert code == 0 and "fixture-secret" not in seen, seen[-600:]
+    after = tree(place)
+    backup = re.search(r"原配置已备份到 (\.yuki/backups/\d{8}T\d{6}\.\d{6}Z)", seen)[1]
+    models = "webui-config/model_profiles.toml"
+    assert set(after) - set(before) == {f"{backup}/.env", f"{backup}/{models}", "data/setup/restart-required"}
+    assert after["data/setup/restart-required"] == b"configuration-changed\n"
+    for name in (".env", models):
+        assert after[f"{backup}/{name}"] == before[name]
+        assert (place / backup / name).stat().st_mode & 0o777 == 0o600
+    assert {name for name in before if before[name] != after[name]} == {".env", models}
+    assert mine in after[".env"].decode() and "WEB_MODE=native\n" in after[".env"].decode()
+    assert tomllib.loads(after[models].decode())["search_backend"] == "model"
+
+    # Killed at any moment, it has changed nothing or the next run finishes it. The files never stay apart.
+    states = set()
+    for number in range(8):
+        root = work / f"wizard-stopped-{number}"
+        shutil.copytree(copy, root)
+        again = [str(setup.binary), "--deployment-root", str(root)]
+        child = subprocess.Popen(again, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, start_new_session=True)
+        child.stdin.write("3\nnative\ny\n".encode())
+        child.stdin.flush()
+        shown = b""
+        while "确认写入以上配置".encode() not in shown:
+            more = os.read(child.stdout.fileno(), 4096)
+            assert more, shown.decode(errors="replace")[-600:]
+            shown += more
+        time.sleep(number * .003)
+        child.kill()
+        child.communicate(timeout=30)
+        done = subprocess.run(again, input="\n", text=True, encoding="utf-8", capture_output=True, env=env, timeout=60,
+                              start_new_session=True)
+        assert done.returncode == 2, done.stdout[-600:]
+        left = tree(root)
+        state = tuple("new" if left[name] == after[name] else "old" if left[name] == before[name] else "neither"
+                      for name in (".env", models))
+        assert state in (("old", "old"), ("new", "new")), state
+        assert not any(name.startswith(".yuki/") and "/backups/" not in name for name in left), sorted(left)
+        assert not any(".yuki-setup-" in name for name in left), sorted(left)
+        states.add(state[0])
+
+    with bot() as (server, url):
+        server.health.update(web_configured=True, automation_enabled=False)
+        args = ("--deployment-root", place, "--timeout", "3", "--health-url", url + "/healthz")
+        listed = setup("verify", *args).stdout.splitlines()
+        assert listed == ["Yuki 部署状态", "✓ Yuki 版本：4.2.1", "✓ Bot 状态：ok", "✓ 数据库：ok", "i 已启用功能：Web"], listed
+    return {"backup": backup, "stopped": sorted(states)}
