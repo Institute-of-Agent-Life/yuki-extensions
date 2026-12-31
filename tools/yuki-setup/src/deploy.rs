@@ -4,8 +4,10 @@
 //! No message carries a value from .env, stdin or a secret file.
 mod desktop;
 mod environment;
+mod http;
 #[cfg(unix)]
 mod manager;
+mod pairing;
 mod platforms;
 use crate::Error;
 use serde_json::Value;
@@ -14,6 +16,7 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// The release whose deployment bundle this installs.
@@ -124,7 +127,6 @@ fn setting(root: &Path, name: &str, fallback: &str) -> Result<String, Error> {
 
 #[cfg(unix)]
 fn environment_check(options: &Options) -> Result<i32, Error> {
-    use std::time::Duration;
     let root = &options.root;
     let socket = setting(root, "SANDBOX_SOCKET", "/run/yuki-sandbox/manager.sock")?;
     let store = setting(root, "WORKSPACE_DIRECTORY", "workspace")?;
@@ -153,6 +155,27 @@ fn environment_check(_: &Options) -> Result<i32, Error> {
     Ok(1)
 }
 
+/// Pair through the running Bot's own Admin interface, with the operator credential that setup
+/// created. Neither the credential nor a reply's content enters an error message.
+fn desktop_pair(root: &Path) -> Result<Value, Error> {
+    let credential = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
+    if credential.is_empty() {
+        return Err("缺少 YUKI_CONTROL_OPERATOR_TOKEN".into());
+    }
+    let base = setting(root, "ADMIN_API_URL", "http://127.0.0.1:8080")?;
+    let base = base.trim_end_matches('/');
+    pairing::pair(&stdin()?, &|method, path, body| {
+        let request = http::Request {
+            method,
+            url: &format!("{base}/admin/v1/{path}"),
+            bearer: Some(&credential),
+            body: body.map(Value::to_string),
+        };
+        let (status, reply) = http::send(&request, Duration::from_secs(30))?;
+        Ok((status, serde_json::from_slice(&reply).unwrap_or_default()))
+    })
+}
+
 fn act(options: &Options) -> Result<i32, Error> {
     let done = |value: Value| {
         println!("{value}");
@@ -160,6 +183,15 @@ fn act(options: &Options) -> Result<i32, Error> {
     };
     match options.action.as_str() {
         "desktop-configure" => done(desktop::configure(&options.root, &stdin()?)?),
+        "desktop-pair" => {
+            let result = desktop_pair(&options.root)?;
+            if result["code"].is_null() {
+                eprintln!(
+                    "配对码只显示一次，这个请求的配对码已经发出；请运行 sh deploy/pair.sh 取得新的"
+                );
+            }
+            done(result)
+        }
         "environment-check" => environment_check(options),
         "platforms-migrate" => done(platforms::migrate(&options.root, &process)?),
         "snowluma" => Err("setup snowluma belongs to yuki-core; nothing was changed".into()),

@@ -12,6 +12,8 @@ import subprocess
 import threading
 import time
 import tomllib
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import build_opener, ProxyHandler
 
 from package import build
@@ -196,7 +198,7 @@ def deployment(root, output, binary=None):
         return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
     scenes = {}
-    for scene in (platforms_scene, configure_scene, environment_scene):
+    for scene in (platforms_scene, configure_scene, environment_scene, pairing_scene):
         scenes[scene.__name__.removesuffix("_scene")] = scene(work, setup, tree)
     return "setup-deployment.json", {"status": "PASS", "scenes": scenes}
 
@@ -309,3 +311,101 @@ def environment_scene(work, setup, tree):
     assert network["stage"] == "ok" and seen[0]["args"] == {"url": "https://example.org/"}
     ask("--network", reply={"stage": "dns"}, code=1)
     return {"ready": ready, "waiting": waiting, "network": network}
+
+
+class Bot(BaseHTTPRequestHandler):
+    """The Admin routes pairing uses, with one receipt for each request id as the Host keeps them."""
+    protocol_version = "HTTP/1.1"
+    person = "11111111-1111-4111-8111-111111111111"
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body):
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def allowed(self):
+        if self.headers["Authorization"] == "Bearer " + self.server.token:
+            return True
+        self.answer(401, {"problem": {"code": "unauthorized"}})
+        return False
+
+    def do_GET(self):
+        state = self.server
+        if self.path == "/healthz":
+            return self.answer(200, state.health)
+        if not self.allowed():
+            return None
+        if self.path.startswith("/admin/v1/operations/"):
+            kept = state.receipts.get(self.path.rsplit("/", 1)[1])
+            if kept is None:
+                return self.answer(404, {"problem": {"code": "not_found"}})
+            return self.answer(200, {"data": {"expected_revision": kept[0].get("expected_revision")}})
+        assert self.path == "/admin/v1/persons/" + self.person
+        return self.answer(200, {"data": {"id": self.person, "revision": state.revision}})
+
+    def do_POST(self):
+        state = self.server
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if not self.allowed():
+            return None
+        path = self.path.removeprefix("/admin/v1/")
+        first, result = state.receipts.get(body["request_id"], (body, None))
+        if first != body:
+            return self.answer(409, {"problem": {"code": "request_conflict"}})
+        if result is None:
+            state.effects.append(path)
+            state.revision += 1
+            result = {"success": True, "resource_id": self.person, "revision": state.revision}
+            if path.endswith("/client-pair"):
+                result = {"code_id": "one", "code": "PAIR-ONCE", "purpose": body["purpose"], "replay": False}
+            state.receipts[body["request_id"]] = (body, {**result, "code": None, "replay": True}
+                                                 if "code" in result else result)
+        if state.lose and path.endswith(state.lose):
+            state.lose = None
+            self.close_connection = True
+            return None
+        return self.answer(200, {"data": result})
+
+
+@contextlib.contextmanager
+def bot(token="fixture-secret-operator-credential-000000"):
+    with ThreadingHTTPServer(("127.0.0.1", 0), Bot) as server:
+        server.token, server.receipts, server.effects, server.revision, server.lose = token, {}, [], 0, None
+        server.health = {"status": "ok", "database": "ok", "version": "4.2.1"}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server, f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+
+
+def pairing_scene(work, setup, tree):
+    # install.sh derives the step ids from one recorded request id, in this way.
+    owner = uuid.UUID("0f0e0d0c-0b0a-4908-8706-050403020100")
+    body = {"display_name": "主人", **{key: str(uuid.UUID(bytes=uuid.uuid5(owner, key).bytes, version=4)) for key in (
+        "person_request_id", "superuser_request_id", "pair_request_id")}}
+    expected = ["persons", f"persons/{Bot.person}/superuser/grant", f"persons/{Bot.person}/client-pair"]
+    results = {}
+    for lost in (None, "persons", "grant", "client-pair"):
+        with bot() as (server, url):
+            env = {"ADMIN_API_URL": url, "YUKI_CONTROL_OPERATOR_TOKEN": server.token}
+            server.lose = lost
+            if lost:
+                assert "unconfirmed" in setup("desktop-pair", "--deployment-root", work, body=body, env=env, code=1).stderr
+            result = json.loads(setup("desktop-pair", "--deployment-root", work, body=body, env=env).stdout)
+            assert result["person_id"] == Bot.person and server.effects == expected
+            # A code is shown once. A reply lost there leaves the Person and right in place, and no code to show.
+            assert result["code"] == (None if lost == "client-pair" else "PAIR-ONCE")
+            results[lost or "complete"] = result
+    with bot() as (server, url):
+        env = {"ADMIN_API_URL": url, "YUKI_CONTROL_OPERATOR_TOKEN": "fixture-secret-wrong-credential-00000000"}
+        assert "401" in setup("desktop-pair", "--deployment-root", work, body=body, env=env, code=1).stderr
+        setup("desktop-pair", "--deployment-root", work, body={**body, "pair_request_id": "x"}, env=env, code=1)
+        assert not server.effects
+    return results
