@@ -225,6 +225,43 @@ def test_semantic_use_edits_the_document_the_host_returned(host, monkeypatch):
         main([*use, "--provider", "custom"])
 
 
+def test_a_refusal_prints_only_what_is_known_to_be_safe(host, capsys, monkeypatch):
+    monkeypatch.setenv("NEW_KEY", SECRET)
+    argv = ["admin", "model", "secret", "set", "LLM_API_KEY", "--revision", "1", "--from-env", "NEW_KEY"]
+    argv += ["--request-id", PERSON]
+    for code, message, seen in (
+        ("version_conflict", f"rejected {SECRET}", "HTTP 409）：version_conflict；request_id " + PERSON),
+        (SECRET, "", "HTTP 409）；request_id " + PERSON),
+        ([SECRET], None, "HTTP 409）；request_id " + PERSON),
+    ):
+        problem = {"code": code, "message": message}
+        host.reply("POST", "models/secrets", {"problem": problem}, status=409)
+        assert main(argv) == 1
+        output = capsys.readouterr()
+        assert SECRET not in output.out + output.err and output.err.strip().endswith(seen)
+    host.reply("GET", "models", {"problem": {"code": "forbidden", "message": SECRET}}, status=403)
+    assert main(["model", "routes"]) == 1
+    assert capsys.readouterr().err == "Host 拒绝了请求（HTTP 403）：forbidden\n"
+
+
+def test_an_error_of_the_core_is_not_repeated(core, capsys):
+    status = ("operator", "memory", "resident", "status")
+    quoted = f'TOML parse error at line 3, column 9\n  |\n3 | token = "{SECRET}\n  |         ^\ninvalid basic string'
+    for text in (quoted, f"data directory writer unavailable: {SECRET}", SECRET):
+        core.reply(*status, value=text, ok=False)
+        assert main(["memory", "resident", "status"]) == 1
+        output = capsys.readouterr()
+        assert SECRET not in output.out + output.err and output.err.startswith("yuki-core：")
+    for reason in (f'invalid type: string "{SECRET}"', f"unavailable_fact: {SECRET}"):
+        core.refuse("operator", "memory", "resident", "set", reason=reason)
+        assert main(["memory", "resident", "set", "--self", "--facts", "1"]) == 1
+        output = capsys.readouterr()
+        assert SECRET not in output.out + output.err and json.loads(output.out)["error"]
+    core.refuse("operator", "memory", "resident", "set", reason="facts not eligible for this owner: 3,4")
+    assert main(["memory", "resident", "set", "--self", "--facts", "3,4"]) == 1
+    assert shown(capsys)["error"] == "facts not eligible for this owner: 3,4"
+
+
 def test_refusals_and_lost_answers(host, capsys, monkeypatch):
     host.reply(
         "POST", "persons/a/enable", {"problem": {"code": "version_conflict", "message": "stale"}}, status=409

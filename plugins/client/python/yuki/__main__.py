@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 from collections.abc import Sequence
+from uuid import UUID
 
 import httpx
 
@@ -21,6 +23,7 @@ from yuki.deployment_cli import (
 from yuki.http_environment import load_http_environment
 from yuki.memory_cli import add_memory_parser, memory_command
 from yuki.plugin_cli import add_model_parser, add_plugin_parser, model_command, plugin_command
+from yuki.safe_errors import HTTP_CODES
 from yuki.secret_cli import add_secret_parser, secret_command
 
 
@@ -59,13 +62,20 @@ def manage(args: argparse.Namespace) -> int:
 
 
 def refusal(error: httpx.HTTPStatusError) -> str:
-    """The Host's own refusal code. Nothing else of the exchange is shown: a body may hold a secret."""
+    """The status, a code that is known, and the request ID this command sent. Nothing else of the exchange is
+    shown: a message may repeat what was submitted."""
     text = f"Host 拒绝了请求（HTTP {error.response.status_code}）"
     try:
-        problem = error.response.json()["problem"]
-        return f"{text}：{problem['code']} {problem.get('message') or ''}".rstrip()
+        code = error.response.json()["problem"]["code"]
     except (ValueError, KeyError, TypeError):
-        return text
+        code = None
+    if isinstance(code, str) and code in HTTP_CODES:
+        text += f"：{code}"
+    try:
+        text += f"；request_id {UUID(json.loads(error.request.content)['request_id'])}"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass  # A read has none.
+    return text
 
 
 def main(argv: Sequence[str] | None = None) -> int:

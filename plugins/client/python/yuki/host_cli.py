@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from yuki.config import Settings
+from yuki.safe_errors import HIDDEN, core_text
 
 # What yuki-core reads after --arguments-stdin.
 MAX_ARGUMENTS = 16 * 1024 * 1024
@@ -70,10 +71,11 @@ def _failure(stderr: str, code: int) -> RuntimeError:
             prefix, found, reason = error.partition("operator: ")
             if found and not prefix:
                 try:
-                    return HostRefused(str(json.loads(reason)))
+                    reason = str(json.loads(reason))
                 except ValueError:
-                    return HostRefused(reason)
-            return CoreFailed(error)
+                    pass
+                return HostRefused(core_text(reason) or f"refused: {HIDDEN}")
+            return CoreFailed(core_text(error) or HIDDEN)
     return CoreFailed(f"以状态 {code} 退出")
 
 
