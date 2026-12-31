@@ -1836,11 +1836,15 @@ class PersistentManager:
                     if wait_seconds
                     else self.get(identity)
                 )
-                if completion.get("error"):
+                if "run_id" not in completion:
+                    return completion
+                page = self.output(identity, args.get("cursor", 0))
+                if completion.get("error") and not page["output_offset"]:
+                    # Its files went with an earlier environment: the stored end is what is left of it.
                     return completion
                 return {
                     **completion,
-                    **self.output(identity, args.get("cursor", 0)),
+                    **page,
                     **({"completion": completion} if completion.get("status") in TERMINAL else {}),
                 }
             if method == "terminal_control":

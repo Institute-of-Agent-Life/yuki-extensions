@@ -129,6 +129,8 @@ def run(root, output):
         terminal + "native_pty_keeps_shell_state_and_arbitrary_stdin",
         terminal + "native_shell_file_operations_and_detached_child",
         terminal + "native_explicit_timeout_keeps_written_file_and_real_exit",
+        terminal + "a_timed_out_command_is_read_whole_page_by_page_and_keeps_its_reason",
+        bridge + "a_failed_look_at_a_command_does_not_say_that_it_never_ran",
         bridge + "command_is_sent_once_under_its_handle_and_bound_to_its_work",
         bridge + "command_outside_its_work_is_refused_before_the_manager",
         bridge + "lost_command_answer_is_looked_up_and_never_sent_again",
