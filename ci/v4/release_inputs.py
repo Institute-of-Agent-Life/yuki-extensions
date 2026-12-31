@@ -3,7 +3,7 @@ import hashlib
 import json
 import zipfile
 
-PINS = {'handbook': 'cfaf8371d0c321d4271f15af93cfa48c9e8f6c9ec9c1906901b8292663644a44', 'yuki-agent-connector': '63141c1b19a9f460560b080bee41ff9c2e57c42839d32a5c7b341d043b91faa8'}
+PINS = {'handbook': 'cfaf8371d0c321d4271f15af93cfa48c9e8f6c9ec9c1906901b8292663644a44', 'yuki-agent-connector': '154792af20993f9053d9bd3c6b5f1672173f398b95f9ba886d38208282bb744d'}
 REVISION = "704dd0bb48d25cd2997aa7cb1deb61aa456221d8"
 
 

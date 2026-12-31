@@ -65,15 +65,14 @@ async def test_no_agent_needed_and_every_use_is_checked(tmp_path):
         devices.db.close()
 
 
-async def test_a_command_tells_a_start_under_way_from_a_run_and_from_a_lost_one(tmp_path, monkeypatch):
-    """The journal has the command before there is a process, and still has it when nothing owns one any more."""
-    journal = Journal(tmp_path / "journal.db", namespace="phases")
-    reported = []
+async def test_the_words_the_host_reads_of_a_slow_start_and_a_lost_observation(tmp_path, monkeypatch):
+    """The released Connector's own answers; the Host's scenes (CORE-063) repeat them word for word."""
+    journal = Journal(tmp_path / "journal.db", namespace="words")
 
-    async def emit(kind, event):
-        reported.append((kind, event["run_id"]))
+    async def broken(kind, event):
+        raise RuntimeError("the end could not be stored")
 
-    terminal = local.LocalTerminal(tmp_path / "runs", journal, emit)
+    terminal = local.LocalTerminal(tmp_path / "runs", journal, broken)
     prepare, held = local.process_arguments, threading.Event()
 
     def slowly(args):
@@ -82,31 +81,23 @@ async def test_a_command_tells_a_start_under_way_from_a_run_and_from_a_lost_one(
 
     monkeypatch.setattr(local, "process_arguments", slowly)
     command = dict(type="command", id="run", run_id="run", resource="terminal", action="exec",
-                   arguments=dict(command="sleep 30"))
+                   arguments=dict(command="exit 0"))
 
-    def phases():
-        return terminal.original("run")["phase"], terminal.read("run")["phase"]
+    def words(receipt):
+        return receipt["status"], receipt.get("reason"), receipt["pending"]
 
     assert journal.begin(command) is None
     launch = asyncio.create_task(terminal.execute(command))
     try:
         await asyncio.sleep(0.1)
-        assert phases() == ("starting", "starting") and terminal.read("run")["reason"] != "process_owner_lost"
+        assert words(journal.operation("run")) == ("unknown", "original_dispatch_not_confirmed", True)
+        assert words(terminal.read("run", 0)) == ("unknown", "process_owner_lost", True)
         held.set()
-        await launch
-        assert phases() == ("running", "running")
-        assert terminal.original("other") == {"status": "not_found"}
-        # The same journal under a Connector that owns no process.
-        after = local.LocalTerminal(tmp_path / "runs", journal, emit)
-        lost = after.read("run")
-        assert (after.original("run")["phase"], lost["phase"], lost["reason"]) == ("lost", "lost", "process_owner_lost")
+        journal.complete("run", dict(type="response", id="run", result=await launch))
+        await asyncio.wait_for(terminal.runs["run"].done.wait(), 20)
+        await asyncio.sleep(0.1)
+        lost = ("unknown", "terminal_observation_lost", True)
+        assert words(journal.operation("run")) == words(terminal.read("run", 0)) == lost
     finally:
         held.set()
-        run = terminal.runs.get("run")
-        if run is not None:
-            await terminal.execute(dict(command, id="stop", action="cancel", arguments={}))
-    assert reported == [("completed", "run")]
-    # Its end is reported and not in the journal here: nothing observes it any more.
-    assert terminal.original("run")["phase"] == "lost"
-    journal.annotate("run", dict(status="cancelled", pending=False))
-    assert phases() == ("ended", "ended")
+        await asyncio.gather(launch, return_exceptions=True)
