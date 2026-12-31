@@ -737,6 +737,14 @@ fn web_mode(draft: &Draft) -> &str {
     }
 }
 
+/// Whether the Host searches by these settings, by its own rule: an old Tavily mode is off.
+fn web_on(draft: &Draft) -> bool {
+    match draft.values.get("WEB_MODE").trim().to_lowercase().as_str() {
+        "" => draft.on("WEB_ENABLED", false),
+        mode => ["native", "both"].contains(&mode),
+    }
+}
+
 fn summary(ui: &mut Terminal, draft: &Draft) {
     let value = |name| match draft.values.get(name) {
         "" => "未配置",
@@ -748,7 +756,7 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
         .own_vision
         .unwrap_or(draft.on("VISION_ENABLED", false));
     let web = web_mode(draft);
-    let web_on = draft.own_search.unwrap_or(web != "disabled");
+    let web_on = draft.own_search.unwrap_or_else(|| web_on(draft));
     let (model, key) = match &draft.saved {
         Some(saved) => (saved.model.as_str(), saved.key),
         None => (value("LLM_MODEL"), true),
@@ -1768,6 +1776,18 @@ mod tests {
             assert_eq!(done.output.contains("✓ Web：开启"), on, "{provider}");
             assert_eq!(done.output.contains(NO_SEARCH), !on, "{provider}");
         }
+    }
+
+    #[test]
+    fn a_retired_search_mode_is_shown_as_off() {
+        let work = set_up();
+        let root = work.path();
+        let env = read(root, ".env").replace("WEB_MODE=disabled", "WEB_MODE=tavily");
+        assert!(env.contains("WEB_MODE=tavily"));
+        fs::write(root.join(".env"), env).unwrap();
+        let done = told(root, &["plugin", "y", "n"]);
+        assert_eq!(done.code, 2, "{}", done.output);
+        assert!(done.output.contains("○ Web：关闭"), "{}", done.output);
     }
 
     #[test]
