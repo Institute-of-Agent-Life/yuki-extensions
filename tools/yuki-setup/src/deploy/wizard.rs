@@ -4,13 +4,12 @@
 //! to a deployment that is set up.
 //!
 //! It differs from the original in two places. Tavily is retired, so the web page does not offer it. And the one
-//! text request to the main model is a question of its own, after the files are written: nothing is called by
-//! itself.
+//! text request to the main model is a question of its own: nothing is called by itself.
 use super::{
     PRESETS, RELEASE, change,
     desktop::{self, Answers, Verify},
     environment::{Document, Values},
-    lock, platforms, plugins, replace, taken,
+    lock, platforms, plugins, taken,
     terminal::{Stop, Terminal},
     unfinished,
 };
@@ -18,7 +17,6 @@ use crate::Error;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -234,7 +232,7 @@ fn basic(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     draft.protocol = text(row, "protocol");
     draft.set("LLM_PROVIDER", &provider);
     ui.info("主模型需支持 Function Calling。新建配置时会声明主模型使用工具。");
-    ui.info("写入后可以发一次可能计费的纯文字请求，须你同意。其他能力可在模型管理里配置。");
+    ui.info("写入前可以发一次可能计费的纯文字请求，须你同意。其他能力可在模型管理里配置。");
     let known = draft.configured("LLM_BASE_URL");
     let base = if !known.is_empty() && existing == provider {
         known
@@ -753,7 +751,7 @@ fn try_model(place: &Place, ui: &mut Terminal, connection: &Value) {
         let named = |name: &&str| name.bytes().all(|b| b.is_ascii_alphanumeric());
         let reason = facts["error"].as_str().filter(named);
         let reason = reason.map_or_else(String::new, |name| format!("（{name}）"));
-        ui.warning(&format!("未收到主模型的文字回复{reason}，配置已经保存。"));
+        ui.warning(&format!("未收到主模型的文字回复{reason}，仍可保存配置。"));
     }
     let used = facts["total_tokens"].as_u64();
     let used = used.map_or_else(|| "未知".to_owned(), |used| used.to_string());
@@ -821,6 +819,17 @@ const CONTRACT: &str = "Settings、模型路由和本地配置合同有效";
 const PERSONA: &str =
     "人格原件：character/SOUL.md；已存在则保留，缺失时在确认后从 config/SOUL.md 初始化。";
 
+/// The choice of plugins as `apply-pending` finds it.
+fn chosen(root: &Path, selected: &[String]) -> Result<change::File, Error> {
+    Ok(change::File {
+        name: plugins::PENDING.into(),
+        before: change::now(root, plugins::PENDING)?,
+        after: plugins::pending(selected)?.into_bytes(),
+        mode: 0o644,
+        backed: true,
+    })
+}
+
 /// The last page of a change. Up to its last yes nothing is written, and after it either all of it is, or the
 /// next setup finishes it.
 fn amend(
@@ -831,7 +840,7 @@ fn amend(
 ) -> Result<i32, Stop> {
     let root = place.root;
     let _held = lock(root)?;
-    if !document.current(&root.join(".env")) {
+    if change::left(root)? || !document.current(&root.join(".env")) {
         return Err(Stop::Failed(
             ".env 已被其他入口修改，本次没有写入任何配置；请重新运行向导".into(),
         ));
@@ -853,13 +862,7 @@ fn amend(
         check_gateway(&revision.values)?;
     }
     if let Some(selected) = &draft.plugins {
-        files.push(change::File {
-            name: plugins::PENDING.into(),
-            before: change::now(root, plugins::PENDING)?,
-            after: plugins::pending(selected)?.into_bytes(),
-            mode: 0o644,
-            backed: true,
-        });
+        files.push(chosen(root, selected)?);
     }
     if revision.restarts() {
         files.push(change::File {
@@ -887,10 +890,11 @@ fn amend(
         revision.operators(),
         revision.values.get("CONTROL_OPERATORS_FILE").to_owned(),
     );
-    for name in PERSISTENT {
-        fs::create_dir_all(root.join(name))
-            .map_err(|_| Stop::Failed(format!("无法建立 {name} 目录，未写入任何配置")))?;
+    if revision.made {
+        try_model(place, ui, &revision.connection);
     }
+    let failed = |error: Error| Stop::Failed(error.to_string());
+    change::directories(root, &PERSISTENT).map_err(failed)?;
     files.extend(revision.files);
     let backup = change::commit(root, &files).map_err(|trouble| match trouble {
         change::Trouble::Failed(reason) => Stop::Failed(reason),
@@ -910,9 +914,6 @@ fn amend(
         ui.info(&format!("原配置已备份到 {backup}"));
     }
     ui.success("配置写入完成");
-    if revision.made {
-        try_model(place, ui, &revision.connection);
-    }
     ui.info("Bot 正在运行时，改动在重启后生效：docker compose up -d --force-recreate bot");
     next_steps(ui, &policy, operators, draft.plugins.is_some());
     Ok(0)
@@ -926,6 +927,12 @@ fn review(
 ) -> Result<i32, Stop> {
     let root = place.root;
     let _held = lock(root)?;
+    // The questions were asked without the lock.
+    if change::left(root)? || taken(&root.join(".env"))? {
+        return Err(Stop::Failed(
+            "这个目录刚被另一次 yuki setup 配置过，本次没有写入任何配置；请重新运行向导".into(),
+        ));
+    }
     let answers = answers(draft)?;
     let models = answers.models(draft.auxiliary);
     let connection = answers.connection();
@@ -942,7 +949,11 @@ fn review(
     for (name, change) in &draft.platforms {
         platforms.change(name, change)?;
     }
-    let pending = draft.plugins.as_deref().map(plugins::pending).transpose()?;
+    let mut more = platforms.files(root)?;
+    // Without a choice an earlier one stays, as upstream leaves it.
+    if let Some(selected) = &draft.plugins {
+        more.push(chosen(root, selected)?);
+    }
     ui.success(CONTRACT);
     ui.info(PERSONA);
     if let Some(name) = installation.models_kept() {
@@ -956,29 +967,19 @@ fn review(
         ui.disabled("用户取消，未写入任何配置");
         return Ok(2);
     }
-    let write = || -> Result<(), Error> {
-        for name in PERSISTENT {
-            fs::create_dir_all(root.join(name))?;
-        }
-        installation.write(root, &|| {
-            platforms.save(root)?;
-            let path = root.join(plugins::PENDING);
-            match &pending {
-                Some(choice) => {
-                    replace(&path, choice.as_bytes(), 0o644, None, &|| true)?;
-                }
-                // Left by a setup that did not come to its end.
-                None if taken(&path)? => fs::remove_file(&path)?,
-                None => {}
-            }
-            Ok(())
-        })
-    };
-    write().map_err(|error| Stop::Failed(error.to_string()))?;
-    ui.success("配置写入完成");
+    // Before anything is written: a setup that is stopped while it waits for the model is one that never was.
     try_model(place, ui, &connection);
+    change::directories(root, &PERSISTENT)
+        .and_then(|()| installation.write(root, more))
+        .map_err(|error| Stop::Failed(error.to_string()))?;
+    ui.success("配置写入完成");
     let policy = installation.values.get("CONTROL_OPERATORS_FILE");
-    next_steps(ui, policy, installation.operators(), pending.is_some());
+    next_steps(
+        ui,
+        policy,
+        installation.operators(),
+        draft.plugins.is_some(),
+    );
     Ok(0)
 }
 
@@ -1099,11 +1100,10 @@ fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
         return Err("发现旧 config/model_profiles.toml，但新 webui-config/model_profiles.toml 不存在；先按 Model-Profile-Path-Migration.md 核对并迁移模型文件及同目录 secrets，再运行 setup。".into());
     }
     ui.success("部署目录可写，配置模板存在");
-    let left = if change::used(root)? {
+    let new = !taken(&root.join(".env"))?;
+    let left = {
         let _held = lock(root)?;
         change::finish(root)?
-    } else {
-        None
     };
     if let Some(theirs) = left {
         ui.success("上一次确认过、但被中断的修改已经写完");
@@ -1111,6 +1111,11 @@ fn configure(place: &Place, ui: &mut Terminal) -> Result<i32, Stop> {
             ui.warning(&format!(
                 "{name} 在中断后又被改动过，已保留现在的内容；请核对"
             ));
+        }
+        // That was the first installation, which is what an installer waits for.
+        if new && taken(&root.join(".env"))? {
+            ui.info("首次安装已完成。要修改设置，请再运行一次 yuki setup。");
+            return Ok(0);
         }
     }
     let first = !taken(&root.join(".env"))?;
@@ -1239,7 +1244,7 @@ mod tests {
     use super::super::terminal::tests::Script;
     use super::*;
     use serde_json::json;
-    use std::cell::Cell;
+    use std::{cell::Cell, fs};
 
     const TEMPLATE: &str = "# note\nCOMPOSE_PROFILES=external\nONEBOT_ACCESS_TOKEN=replace-with-a-token\nLLM_PROVIDER=openai\nLLM_BASE_URL=\nLLM_API_KEY=replace-with-api-key\nLLM_MODEL=replace-with-model-name\nMEMORY_EMBEDDING_ENABLED=true\nPLUGIN_SYSTEM_ENABLED=false\nAUTOMATION_ENABLED=true\nWEB_MODE=native\n";
     /// Up to the platforms: everything that can be off is off.
@@ -1552,6 +1557,104 @@ mod tests {
                 BTreeSet::from([".env.example", "config"].map(String::from))
             );
         }
+    }
+
+    /// Run the setup with something that happens after its last yes, while the model is asked.
+    fn meanwhile(root: &Path, act: &dyn Fn()) -> Told {
+        let mut script = Script {
+            answers: with(&["y", "", "", "y", "y"]).into_iter().collect(),
+            ..Script::default()
+        };
+        let mut output = Vec::new();
+        let place = Place {
+            root,
+            check: &|_| {
+                act();
+                Value::Null
+            },
+            verify: &|_, _, _| Ok(json!({"ok":true})),
+            plugins: &|| Err("not asked".into()),
+        };
+        let code = run(&place, &mut Terminal::new(false, &mut script, &mut output));
+        Told {
+            code,
+            output: String::from_utf8(output).unwrap(),
+            prompts: script.prompts,
+            requests: 0,
+        }
+    }
+
+    #[test]
+    fn what_another_setup_wrote_meanwhile_is_not_overwritten() {
+        for name in [".env", "data/platforms.secrets.json"] {
+            let work = deployment();
+            let root = work.path();
+            let done = meanwhile(root, &|| {
+                fs::create_dir_all(root.join("data")).unwrap();
+                fs::write(root.join(name), "{}").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let private = fs::Permissions::from_mode(0o600);
+                    fs::set_permissions(root.join(name), private).unwrap();
+                }
+            });
+            assert_eq!(done.code, 1, "{}", done.output);
+            assert_eq!(read(root, name), "{}");
+            // Nothing of the pair, the persona or the model file without .env.
+            for other in ["data/platforms.toml", "character/SOUL.md", desktop::MODELS] {
+                assert!(!root.join(other).exists(), "{name}: {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_installation_that_was_stopped_is_finished_without_a_question() {
+        let work = deployment();
+        let root = work.path();
+        let new = |name: &str, after: &str| change::File {
+            name: name.into(),
+            before: None,
+            after: after.into(),
+            mode: 0o600,
+            backed: false,
+        };
+        let files = [new(desktop::MODELS, "models"), new(".env", "KEY=new\n")];
+        change::stopped(root, &files);
+        let done = told(root, &[]);
+        assert_eq!((done.code, done.prompts.len()), (0, 0), "{}", done.output);
+        assert_eq!(read(root, ".env"), "KEY=new\n");
+        assert_eq!(read(root, desktop::MODELS), "models");
+    }
+
+    #[test]
+    fn a_choice_of_plugins_that_is_there_stays_when_none_is_made() {
+        let work = deployment();
+        let root = work.path();
+        fs::create_dir_all(root.join("data/setup")).unwrap();
+        fs::write(root.join(plugins::PENDING), "theirs").unwrap();
+        let done = told(root, &with(&["", "", "", "y"]));
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert_eq!(read(root, plugins::PENDING), "theirs");
+    }
+
+    // The original's Compose file names this pair, and the Host reads no other while it is there.
+    #[test]
+    fn a_first_installation_changes_the_platform_pair_its_host_reads() {
+        let work = deployment();
+        let root = work.path();
+        fs::write(root.join("docker-compose.yml"), "services: {}\n").unwrap();
+        fs::create_dir(root.join("webui-config")).unwrap();
+        fs::write(
+            root.join("webui-config/platforms.toml"),
+            "[telegram]\nenabled = true\n",
+        )
+        .unwrap();
+        let done = told(root, &with(&["n", "", "", "y"]));
+        assert_eq!(done.code, 0, "{}", done.output);
+        let saved: Value = toml::from_str(&read(root, "webui-config/platforms.toml")).unwrap();
+        assert_eq!(saved, json!({"telegram":{"enabled":false}}));
+        assert!(!root.join("data/platforms.toml").exists());
     }
 
     #[test]

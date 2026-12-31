@@ -845,38 +845,43 @@ impl Installation {
         self.planned[1].operators()
     }
 
-    /// Write it. `more` writes what else belongs to it, before the .env that completes it.
-    pub(super) fn write(
-        &self,
-        root: &Path,
-        more: &dyn Fn() -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        for name in [
-            "data",
-            "character",
-            "config",
-            "webui-config",
-            "workspace",
-            "plugins",
-        ] {
-            fs::create_dir_all(root.join(name))?;
+    /// Write it, and `more` that belongs to it, as one change: a setup that is stopped has written nothing, or
+    /// the next one finishes it. .env comes last and completes the installation.
+    pub(super) fn write(&self, root: &Path, more: Vec<change::File>) -> Result<(), Error> {
+        let new = |name: &str, after: &[u8], mode: u32| change::File {
+            name: name.to_owned(),
+            before: None,
+            after: after.to_vec(),
+            mode,
+            backed: false,
+        };
+        let mut files = Vec::new();
+        if !exists(&root.join(SOUL))? {
+            files.push(new(SOUL, &self.soul, 0o640));
         }
-        add(&root.join(SOUL), &self.soul, 0o640, None)?;
         for file in &self.planned {
+            let read = file.content.as_deref().filter(|_| file.kept);
+            if current(root, &file.name)?.as_deref() != read {
+                return Err(change::Trouble::Moved(file.name.clone()).error());
+            }
             if let (Some(content), false) = (&file.content, file.kept) {
-                add(&root.join(&file.name), content, file.mode, None)?;
+                files.push(new(&file.name, content, file.mode));
             }
         }
-        more()?;
-        // .env completes the installation, so it is written only over the very files the core has read.
-        for file in &self.planned {
-            if current(root, &file.name)? != file.content {
-                return Err(format!("{} 刚被另一个程序改动，已保留；请重跑", file.name).into());
-            }
-        }
-        if !add(&root.join(".env"), self.env.as_bytes(), 0o600, None)? {
-            return Err(".env 刚被另一个程序写入，已保留；请重跑".into());
-        }
+        files.extend(more);
+        files.push(new(".env", self.env.as_bytes(), 0o600));
+        change::directories(
+            root,
+            &[
+                "data",
+                "character",
+                "config",
+                "webui-config",
+                "workspace",
+                "plugins",
+            ],
+        )?;
+        change::commit(root, &files).map_err(change::Trouble::error)?;
         Ok(())
     }
 }
@@ -1185,7 +1190,7 @@ pub(super) fn configure(
     let connection = answers.connection();
     let models = (answers.models(false), connection.clone());
     let installation = prepare(root, &document, &values, &fixed, models, verify)?;
-    installation.write(root, &|| Ok(()))?;
+    installation.write(root, Vec::new())?;
     // As upstream: a model file that was there before is not tried.
     let connection = if installation.models_kept().is_some() {
         Value::Null

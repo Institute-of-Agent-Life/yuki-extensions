@@ -45,6 +45,15 @@ impl From<Error> for Trouble {
     }
 }
 
+impl Trouble {
+    pub(super) fn error(self) -> Error {
+        match self {
+            Self::Moved(name) => format!("{name} 刚被另一个程序改动，已保留；请重跑").into(),
+            Self::Failed(reason) => reason.into(),
+        }
+    }
+}
+
 /// A file of the change as it is written down. The contents stand beside it, under its number.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +108,16 @@ pub(super) fn direct(root: &Path, name: &str) -> Result<(), Error> {
             Ok(_) => {}
             Err(_) => break,
         }
+    }
+    Ok(())
+}
+
+/// Make the directories of a deployment that are not there yet, none of them behind a link.
+pub(super) fn directories(root: &Path, names: &[&str]) -> Result<(), Error> {
+    for name in names {
+        direct(root, &format!("{name}/file"))?;
+        fs::create_dir_all(root.join(name))
+            .map_err(|_| format!("无法建立 {name} 目录，未写入任何配置"))?;
     }
     Ok(())
 }
@@ -437,6 +456,13 @@ pub(super) fn finish(root: &Path) -> Result<Option<Vec<String>>, Error> {
     forget(root)?;
     prune(root);
     Ok(Some(theirs))
+}
+
+/// A change as a setup leaves it that is stopped right after it was confirmed.
+#[cfg(test)]
+pub(super) fn stopped(root: &Path, files: &[File]) {
+    prepare(root).unwrap();
+    write_down(root, files).unwrap();
 }
 
 #[cfg(test)]

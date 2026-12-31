@@ -384,20 +384,6 @@ impl Pair {
         });
         Ok(files.collect())
     }
-
-    /// Write them for a first installation.
-    pub(super) fn save(&self, root: &Path) -> Result<(), Error> {
-        let host = root.join(&self.folder);
-        let account = owner(if host.is_dir() { &host } else { root })?;
-        for file in self.files(root)? {
-            let path = root.join(&file.name);
-            let unchanged = || read(&path).is_ok_and(|now| now == file.before);
-            if !replace(&path, &file.after, file.mode, account, &unchanged)? {
-                return Err(format!("{} 刚被另一个程序写入，已保留；请重跑", file.name).into());
-            }
-        }
-        Ok(())
-    }
 }
 
 fn uses_snowluma(values: &Values) -> bool {
