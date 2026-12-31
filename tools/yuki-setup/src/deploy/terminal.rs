@@ -59,8 +59,8 @@ fn read_line(input: &mut dyn Read) -> io::Result<Option<String>> {
         .map_err(|_| io::Error::other("输入不是 UTF-8 文本"))
 }
 
-/// The terminal of this process, or whatever standard input is. A secret is asked on the terminal itself, as
-/// upstream's getpass does, and is not shown while it is typed.
+/// Standard input, for every answer: a secret taken from anywhere else would leave its own line behind as the
+/// answer to the next question. A terminal does not show a secret while it is typed.
 pub(super) struct Console;
 
 #[cfg(unix)]
@@ -71,11 +71,22 @@ mod mode {
     };
     use std::{io, os::fd::BorrowedFd};
 
+    /// Around a secret whatever else was typed or pasted goes, as with upstream's getpass: it may be the rest of
+    /// it.
+    fn when(secret: bool) -> OptionalActions {
+        if secret {
+            OptionalActions::Flush
+        } else {
+            OptionalActions::Drain
+        }
+    }
+
     /// How a terminal takes one answer. Ctrl-C ends the line instead of this program, so that the mode it had
     /// before always comes back.
     pub(super) struct Mode<'a> {
         terminal: BorrowedFd<'a>,
-        before: Termios,
+        before: Option<Termios>,
+        secret: bool,
     }
 
     impl<'a> Mode<'a> {
@@ -84,20 +95,33 @@ mod mode {
             let mut asked = before.clone();
             asked.local_modes.remove(LocalModes::ISIG);
             asked.special_codes[SpecialCodeIndex::VEOL] = INTERRUPT;
-            let when = if secret {
+            if secret {
                 asked.local_modes.remove(LocalModes::ECHO);
-                OptionalActions::Flush
-            } else {
-                OptionalActions::Drain
-            };
-            tcsetattr(terminal, when, &asked)?;
-            Ok(Self { terminal, before })
+            }
+            tcsetattr(terminal, when(secret), &asked)?;
+            Ok(Self {
+                terminal,
+                before: Some(before),
+                secret,
+            })
+        }
+
+        pub(super) fn end(mut self) -> io::Result<()> {
+            self.restore()
+        }
+
+        fn restore(&mut self) -> io::Result<()> {
+            if let Some(before) = &self.before {
+                tcsetattr(self.terminal, when(self.secret), before)?;
+            }
+            self.before = None;
+            Ok(())
         }
     }
 
     impl Drop for Mode<'_> {
         fn drop(&mut self) {
-            let _ = tcsetattr(self.terminal, OptionalActions::Drain, &self.before);
+            let _ = self.restore();
         }
     }
 }
@@ -112,25 +136,16 @@ fn show(prompt: &str) -> io::Result<()> {
 impl Keyboard for Console {
     fn line(&mut self, prompt: &str, secret: bool) -> io::Result<Option<String>> {
         use std::os::fd::AsFd;
-        if secret
-            && let Ok(terminal) = std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-        {
-            let _hidden = mode::Mode::new(terminal.as_fd(), true)?;
-            (&terminal).write_all(prompt.as_bytes())?;
-            let answer = read_line(&mut &terminal);
-            (&terminal).write_all(b"\n")?;
-            return answer;
-        }
         let input = io::stdin();
         let typed = input.is_terminal();
-        let _mode = typed
+        let mode = typed
             .then(|| mode::Mode::new(input.as_fd(), secret))
             .transpose()?;
         show(prompt)?;
         let answer = read_line(&mut input.lock());
+        if let Some(mode) = mode {
+            mode.end()?;
+        }
         if secret && typed {
             show("\n")?;
         }

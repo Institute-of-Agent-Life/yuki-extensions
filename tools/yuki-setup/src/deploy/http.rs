@@ -58,6 +58,11 @@ fn local(address: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
+/// Whether requests to this address stay on this machine.
+pub(super) fn here(url: &str) -> bool {
+    target(url).is_ok_and(|(address, _)| local(&address))
+}
+
 fn through(core: &Core, request: &Request, limit: Duration) -> io::Result<(u16, Vec<u8>)> {
     let wanted = json!({"method":request.method,"url":request.url,"bearer":request.bearer,
         "body":request.body,"timeout_seconds":limit.as_secs_f64()});

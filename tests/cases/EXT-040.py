@@ -476,16 +476,23 @@ TYPED = (("请选择 [", "openai_compatible"), ("主模型 Base URL", "https://a
          ("QQ 官方 Bot AppSecret", "fixture-secret-official"), ("沙箱环境", "y"), ("确认写入以上配置", "y"))
 
 
-def typed(command, env, answers):
-    """Run a command on a terminal of its own and type each answer when its question is there."""
+def typed(command, env, answers, piped=None):
+    """Run a command on a terminal of its own and type each answer when its question is there. `piped` is its
+    standard input instead, while it keeps the terminal."""
     import pty
 
+    source, sink = os.pipe()
     child, terminal = pty.fork()
     if not child:
         try:
+            if piped is not None:
+                os.dup2(source, 0)
             os.execve(command[0], command, env)
         finally:
             os._exit(127)
+    os.close(source)
+    os.write(sink, (piped or "").encode())
+    os.close(sink)
     seen, at, done = b"", 0, None
 
     def read(wanted):
@@ -568,7 +575,11 @@ def wizard_scene(work, setup, tree):
     # The chosen plugin is switched on by the running Host, and the choice is then done with.
     with bot() as (server, url):
         server.token = token
-        done = setup("apply-pending", "--deployment-root", place, env={"ADMIN_API_URL": url}).stdout
+        named = {"ADMIN_API_URL": url, "YUKI_CONTROL_CREDENTIAL": token}
+        # As upstream's client: the operator's own token of .env is not taken for it.
+        refused = setup("apply-pending", "--deployment-root", place, env={"ADMIN_API_URL": url}, code=1).stderr
+        assert "YUKI_CONTROL_CREDENTIAL" in refused and not server.effects
+        done = setup("apply-pending", "--deployment-root", place, env=named).stdout
         assert "已应用 1 个插件" in done and token not in done
         assert server.effects == ["plugins/yuki/actions/discover", "plugins/monitor/actions/approve",
                                   "plugins/monitor/actions/enable"]
@@ -583,9 +594,19 @@ def wizard_scene(work, setup, tree):
     assert piped.returncode == 0, piped.stdout[-600:]
     assert "fixture-secret" not in piped.stdout + piped.stderr and not calls.exists()
     assert tree(place)["data/platforms.secrets.json"] == saved["data/platforms.secrets.json"]
+    # The same with a terminal there: a key is not asked on it, which would leave the piped one to the next question.
+    place, command = bundle("wizard-piped-on-a-terminal")
+    code, seen = typed(command, env, [], answers)
+    assert code == 0 and "fixture-secret" not in seen and not calls.exists()
+    text = tree(place)[".env"].decode()
+    assert "LLM_MODEL=test-model\n" in text and "LLM_API_KEY=fixture-secret-model\n" in text
+    # A key that is pasted with a second line: the rest is no answer to the next question, and is not shown.
     place, command = bundle("wizard-asked")
-    code, seen = typed(command, env, [*TYPED, ("现在向主模型发送一次纯文字请求", "y")])
-    assert code == 0 and "本次总用量（token）：7" in seen
+    pasted = [(question, answer + "\nfixture-secret-rest" if "主模型 API Key" in question else answer)
+              for question, answer in TYPED]
+    code, seen = typed(command, env, [*pasted, ("现在向主模型发送一次纯文字请求", "y")])
+    assert code == 0 and "本次总用量（token）：7" in seen and "fixture-secret" not in seen
+    assert "fixture-secret-rest" not in tree(place)[".env"].decode()
     assert calls.read_text(encoding="utf-8") == "asked\n"
     changed = change_scene(work, setup, tree, env, bundle)
     return {"written": sorted(set(saved) - set(before)), "requests_without_a_yes": 0, "changed": changed}

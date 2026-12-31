@@ -82,6 +82,27 @@ pub(super) fn now(root: &Path, name: &str) -> Result<Option<Vec<u8>>, Error> {
     Ok(Some(fs::read(&path).map_err(unreadable)?))
 }
 
+/// Refuse a file that a link on its way takes out of the deployment, perhaps into another one.
+pub(super) fn direct(root: &Path, name: &str) -> Result<(), Error> {
+    let path = root.join(name);
+    let below = path.strip_prefix(root).ok().and_then(Path::parent);
+    let mut place = root.to_path_buf();
+    for part in below.into_iter().flat_map(Path::components) {
+        place.push(part);
+        match fs::symlink_metadata(&place) {
+            Ok(found) if found.is_symlink() => {
+                return Err(format!(
+                    "{name} 所在的目录是链接，写入会落到部署目录之外；未做任何修改。先把它换成真正的目录"
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 /// The mode a file has, or the one a new file gets.
 pub(super) fn mode(path: &Path, new: u32) -> u32 {
     #[cfg(unix)]
@@ -250,6 +271,7 @@ fn write_down(root: &Path, files: &[File]) -> Result<Vec<Step>, Error> {
 fn step(root: &Path, number: usize, step: &Step) -> Result<bool, Error> {
     let name = &step.name;
     let path = root.join(name);
+    direct(root, name)?;
     let found = now(root, name)?.as_deref().map(digest);
     if found.as_ref() == Some(&step.after) {
         return Ok(true);
@@ -266,7 +288,16 @@ fn step(root: &Path, number: usize, step: &Step) -> Result<bool, Error> {
     let account = owner(like.unwrap_or(root))?;
     let unchanged =
         || now(root, name).is_ok_and(|found| found.as_deref().map(digest) == step.before);
-    replace(&path, &content, step.mode, account, &unchanged)
+    let put = |account| replace(&path, &content, step.mode, account, &unchanged);
+    put(account)
+        .or_else(|error| {
+            // Only root can give a new file away; it then belongs to whom writes it.
+            if step.before.is_none() && error.kind() == io::ErrorKind::PermissionDenied {
+                put(None)
+            } else {
+                Err(error)
+            }
+        })
         .map_err(|_| format!("无法写入 {name}；请以它的属主运行").into())
 }
 
@@ -304,6 +335,9 @@ pub(super) fn commit(root: &Path, files: &[File]) -> Result<Option<String>, Trou
         }
     }
     prepare(root)?;
+    for file in files {
+        direct(root, &file.name)?;
+    }
     let backup = back_up(root, files)?;
     let discard = || {
         if let Some(name) = &backup {
@@ -337,6 +371,10 @@ pub(super) fn commit(root: &Path, files: &[File]) -> Result<Option<String>, Trou
     // All of it is written; a journal that stays only makes the next setup look.
     let _ = forget(root);
     prune(root);
+    // A first installation has nothing to back up and leaves nothing here.
+    for name in [BACKUPS, PRIVATE] {
+        let _ = fs::remove_dir(root.join(name));
+    }
     Ok(backup)
 }
 
@@ -352,9 +390,29 @@ fn sweep(path: &Path) {
     }
 }
 
+/// The same in every directory setup writes to, whoever was stopped there. Asked under the lock, so that no
+/// other setup is about to name one.
+fn tidy(root: &Path) {
+    for place in [
+        "",
+        "data/",
+        "data/setup/",
+        "webui-config/",
+        "webui-config/yuki-core/",
+        "config/",
+        "character/",
+    ] {
+        let name = format!("{place}file");
+        if direct(root, &name).is_ok() {
+            sweep(&root.join(name));
+        }
+    }
+}
+
 /// Finish what a stopped setup had confirmed: the files that somebody has changed since then, which keep
 /// their content, or None when nothing was left.
 pub(super) fn finish(root: &Path) -> Result<Option<Vec<String>>, Error> {
+    tidy(root);
     if !used(root)? {
         return Ok(None);
     }
@@ -514,6 +572,42 @@ mod tests {
         assert_eq!(held(root), old);
         assert!(!left(root).unwrap());
         assert_eq!(fs::read_dir(root.join(BACKUPS)).unwrap().count(), 0);
+        assert!(!root.join("nowhere").exists());
+        // One that is there by the time it is its turn.
+        files.pop();
+        files.push(file("data/setup/pending", None, "other"));
+        assert!(matches!(commit(root, &files), Err(Trouble::Failed(_))));
+        assert_eq!(held(root), old);
+        assert!(!left(root).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_is_a_link_is_not_written_through() {
+        let (work, other) = (deployment(), tempfile::tempdir().unwrap());
+        let root = work.path();
+        fs::rename(root.join("data"), other.path().join("data")).unwrap();
+        std::os::unix::fs::symlink(other.path().join("data"), root.join("data")).unwrap();
+        fs::write(other.path().join("data/.yuki-setup-theirs"), "").unwrap();
+        assert!(matches!(commit(root, &wanted()), Err(Trouble::Failed(_))));
+        finish(root).unwrap();
+        assert_eq!(text(other.path(), "data/models").unwrap(), "old models");
+        assert_eq!(text(root, ".env").unwrap(), "KEY=old\n");
+        assert!(!other.path().join("data/setup").exists());
+        assert!(other.path().join("data/.yuki-setup-theirs").exists());
+    }
+
+    #[test]
+    fn a_new_file_without_its_name_is_removed_by_the_next_setup() {
+        let work = deployment();
+        let root = work.path();
+        for name in [".yuki-setup-a", "data/.yuki-setup-b"] {
+            fs::write(root.join(name), "KEY=secret\n").unwrap();
+        }
+        fs::create_dir(root.join(".yuki-setup-check")).unwrap();
+        assert_eq!(finish(root).unwrap(), None);
+        assert!(!root.join(".yuki-setup-a").exists() && !root.join("data/.yuki-setup-b").exists());
+        assert!(root.join(".yuki-setup-check").is_dir() && root.join("data/models").exists());
     }
 
     #[cfg(unix)]

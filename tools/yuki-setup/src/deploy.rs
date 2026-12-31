@@ -202,13 +202,24 @@ fn provider_presets(json: bool) -> Result<String, Error> {
 
 /// The running Bot's own Admin interface, with one operator credential. Neither the credential nor a reply's
 /// content enters an error message.
+/// Whose credential a request carries. The operator's own token governs everything here and goes no further
+/// than this machine; one that was given for the address goes there.
+#[derive(Clone, Copy, PartialEq)]
+enum Credential {
+    Own,
+    Given,
+}
+
 fn administrate<T>(
     root: &Path,
-    credential: &str,
+    (credential, whose): (&str, Credential),
     work: impl FnOnce(pairing::Admin) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let base = setting(root, "ADMIN_API_URL", "http://127.0.0.1:8080")?;
     let base = base.trim_end_matches('/');
+    if whose == Credential::Own && !http::here(base) {
+        return Err("ADMIN_API_URL 不是本机地址，YUKI_CONTROL_OPERATOR_TOKEN 不会发往其他机器；请在运行 Bot 的机器上执行".into());
+    }
     work(&|method, path, body| {
         let request = http::Request {
             method,
@@ -228,17 +239,28 @@ fn desktop_pair(root: &Path) -> Result<Value, Error> {
         return Err("缺少 YUKI_CONTROL_OPERATOR_TOKEN".into());
     }
     let input = stdin()?;
-    administrate(root, &credential, |admin| pairing::pair(&input, admin))
+    let own = (credential.as_str(), Credential::Own);
+    administrate(root, own, |admin| pairing::pair(&input, admin))
 }
 
-/// The credential the caller of the management command uses, or else the one setup created.
-fn operator_credential(root: &Path) -> Result<String, Error> {
-    let own = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
-    let credential = setting(root, "YUKI_CONTROL_CREDENTIAL", &own)?;
+/// The credential the caller of a management command names for it.
+fn given_credential() -> Option<String> {
+    process("YUKI_CONTROL_CREDENTIAL").filter(|value| !value.trim().is_empty())
+}
+
+/// The plugins the running Bot knows, asked with the credential given for it, else with the operator's own.
+fn known_plugins(root: &Path) -> Result<plugins::States, Error> {
+    let (credential, whose) = match given_credential() {
+        Some(given) => (given, Credential::Given),
+        None => {
+            let own = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
+            (own, Credential::Own)
+        }
+    };
     if credential.is_empty() {
         return Err("缺少 YUKI_CONTROL_CREDENTIAL".into());
     }
-    Ok(credential)
+    administrate(root, (credential.trim(), whose), plugins::known)
 }
 
 /// Carry out the plugin choice of the guided setup.
@@ -251,8 +273,10 @@ fn apply_pending(root: &Path) -> Result<String, Error> {
     if !taken(&root.join(plugins::PENDING))? {
         return Ok(none.into());
     }
-    let credential = operator_credential(root)?;
-    let changed = administrate(root, &credential, |admin| plugins::apply(root, admin))?;
+    // As upstream's client: named for this run, never taken from the deployment.
+    let credential = given_credential().ok_or("缺少 YUKI_CONTROL_CREDENTIAL")?;
+    let given = (credential.trim(), Credential::Given);
+    let changed = administrate(root, given, |admin| plugins::apply(root, admin))?;
     let Some(changed) = changed.filter(|changed| *changed > 0) else {
         return Ok(none.into());
     };
@@ -271,10 +295,7 @@ fn guided(options: &Options) -> i32 {
                 .unwrap_or_default()
         },
         verify: &|stage, settings, connection| core.examine(stage, settings, connection),
-        plugins: &|| {
-            let credential = operator_credential(&options.root)?;
-            administrate(&options.root, &credential, plugins::known)
-        },
+        plugins: &|| known_plugins(&options.root),
     };
     let (mut keyboard, mut output) = (terminal::Console, io::stdout());
     let color = terminal::colored(options.no_color);
@@ -701,6 +722,29 @@ mod tests {
         drop(held);
         drop(lock(work.path()).unwrap());
         assert_eq!(fs::read_dir(work.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_operators_own_token_stays_on_this_machine() {
+        let work = tempfile::tempdir().unwrap();
+        for elsewhere in [
+            "https://yuki.example",
+            "http://192.0.2.7:8080",
+            "https://127.0.0.1:8443",
+        ] {
+            let env = format!("ADMIN_API_URL={elsewhere}\nYUKI_CONTROL_OPERATOR_TOKEN=own-token\n");
+            fs::write(work.path().join(".env"), env).unwrap();
+            let own = ("own-token", Credential::Own);
+            let sent = administrate(work.path(), own, |_| Ok(()));
+            assert!(sent.is_err(), "{elsewhere}");
+        }
+        for (address, here) in [
+            ("http://127.0.0.1:8080", true),
+            ("http://[::1]:1/x", true),
+            ("http://localhost.example", false),
+        ] {
+            assert_eq!(http::here(address), here, "{address}");
+        }
     }
 
     #[cfg(unix)]

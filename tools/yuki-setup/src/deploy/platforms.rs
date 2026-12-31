@@ -28,10 +28,25 @@ struct Bundle {
     secrets: Option<Vec<u8>>,
 }
 
+/// The Host reads neither file of the pair when it has another name.
+fn single(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::nlink(meta) == 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
 fn read(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() <= LIMIT => Ok(Some(fs::read(path)?)),
-        Ok(_) => Err("平台文档不是普通文件或过大".into()),
+        Ok(meta) if meta.is_file() && meta.len() <= LIMIT && single(&meta) => {
+            Ok(Some(fs::read(path)?))
+        }
+        Ok(_) => Err("平台文档不是普通文件、还有别的硬链接或过大".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -47,11 +62,11 @@ fn check_private(root: &Path, folder: &str) -> Result<(), Error> {
     #[cfg(unix)]
     let private = {
         use std::os::unix::fs::MetadataExt;
-        meta.nlink() == 1 && meta.mode() & 0o077 == 0
+        meta.mode() & 0o077 == 0
     };
     #[cfg(not(unix))]
     let private = true;
-    if meta.is_file() && private {
+    if meta.is_file() && single(&meta) && private {
         Ok(())
     } else {
         Err(format!("{folder}/{SECRETS} 必须是只有所有者能读写（0600）且没有其他链接的普通文件；未做任何修改").into())
@@ -176,7 +191,9 @@ fn move_document(root: &Path, process: &dyn Fn(&str) -> Option<String>) -> Resul
     let saved = root.join("webui-config");
     let copied = present(&saved.join(DOCUMENT)) || present(&saved.join(SECRETS));
     let source = if copied {
-        Bundle::saved(&saved).map(|bundle| (bundle, Vec::new()))
+        check_private(root, "webui-config")
+            .and_then(|()| Bundle::saved(&saved))
+            .map(|bundle| (bundle, Vec::new()))
     } else {
         let file = if root.join(".env").is_file() {
             Document::load(root)?.settings()
@@ -267,6 +284,7 @@ impl Pair {
         let saved = |directory: &Path| Bundle::saved(directory).map_err(|_| refused);
         let found = saved(&host)?;
         let source = if found.document.is_none() && found.secrets.is_none() {
+            check_private(root, "webui-config")?;
             saved(&root.join("webui-config"))?
         } else {
             saved(&host)?
@@ -529,6 +547,32 @@ mod tests {
         fs::write(saved.join(DOCUMENT), "[telegram]\nenabled = false\n").unwrap();
         let secrets = r#"{"version": 1, "keys": {"TELEGRAM_BOT_TOKEN": "saved"}}"#;
         fs::write(saved.join(SECRETS), secrets).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| {
+                let mode = fs::Permissions::from_mode(mode);
+                fs::set_permissions(saved.join(SECRETS), mode).unwrap();
+            };
+            // As the original, which reads no credentials that others can read or that have another name.
+            let refused = || {
+                for error in [
+                    migrate(work.path(), &none).map(|_| ()),
+                    Pair::load(work.path()).map(|_| ()),
+                ] {
+                    let error = error.unwrap_err().to_string();
+                    assert!(error.contains("webui-config/platforms.secrets.json"));
+                }
+                assert_eq!(fs::read_dir(work.path().join("data")).unwrap().count(), 0);
+            };
+            set(0o644);
+            refused();
+            set(0o600);
+            let other = work.path().join("other");
+            fs::hard_link(saved.join(SECRETS), &other).unwrap();
+            refused();
+            fs::remove_file(other).unwrap();
+        }
         let result = migrate(work.path(), &none).unwrap();
         assert_eq!(result["copied_from"], "webui-config");
         let host = work.path().join("data");
