@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -1154,12 +1154,28 @@ def test_the_pairing_link_install_sh_prints(monkeypatch):
 
 
 LEGACY_CORE = """#!{python}
-import json, os, pathlib, sqlite3, stat, sys, time
+import hashlib, json, pathlib, sqlite3, stat, sys, time
 assert sys.argv[1:] == ["--arguments-stdin"]
 argv = json.load(sys.stdin)
+sys.dont_write_bytecode = True
+sys.path.insert(0, {tests!r})
+import core_commands
+if refused := core_commands.problem(argv):
+    print(json.dumps({{"error": refused}}), file=sys.stderr)
+    sys.exit(2)
+def refuse(code):
+    print(json.dumps({{"error": code}}), file=sys.stderr)
+    sys.exit(1)
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+def revision(folder):
+    keys = folder / "model_profiles.secrets.json"
+    content = (folder / "model_profiles.toml").read_bytes() + (keys.read_bytes() if keys.exists() else b"")
+    return int(hashlib.sha256(content).hexdigest()[:12], 16)
 here, data = pathlib.Path({here!r}), pathlib.Path(argv[1])
+assert argv[0] == "--data" and argv[2] == "import-models" and "--stopped-copy" in argv
 options = dict(item.split("=", 1) for item in argv[3:] if "=" in item)
-capture = pathlib.Path(options["--environment"])
+capture, profile = pathlib.Path(options["--environment"]), pathlib.Path(options["--profile"])
 with open(here / "legacy.jsonl", "a") as log:
     log.write(json.dumps({{
         "argv": argv,
@@ -1168,25 +1184,81 @@ with open(here / "legacy.jsonl", "a") as log:
         "marked": (capture.parent / "operation.json").is_file(),
         "names": sorted(json.loads(capture.read_text())),
     }}) + "\\n")
-if "--inspect" in argv:
-    print(json.dumps({{"ok": True, "revision": 7}}))
-    sys.exit()
+found = revision(profile.parent)
+files = {{"profile": digest(profile), "environment": digest(capture)}}
+keys = profile.with_name("model_profiles.secrets.json")
+if keys.exists():
+    files["sidecar"] = digest(keys)
+if "--dotenv" in options:
+    files["dotenv"] = digest(pathlib.Path(options["--dotenv"]))
+if "--inspect" not in argv and options.get("--revision") != str(found):
+    refuse("source_revision_changed")
 with sqlite3.connect(options["--database"]) as used:
-    used.execute("DELETE FROM overrides")
-data.mkdir()
+    if used.execute("SELECT version_num FROM alembic_version").fetchall() != [("0187",)]:
+        refuse("unsupported_legacy_schema")
+    rows = used.execute(
+        "SELECT id,version,config_key,scope_type,value_json,apply_mode,canonical_person_id,canonical_space_id"
+        " FROM runtime_config_overrides ORDER BY id"
+    ).fetchall()
+    report = {{
+        "ok": True, "source_revision": found, "source_profile": str(profile),
+        "source_database": options["--database"], "source_files": files,
+    }}
+    if "--inspect" in argv:
+        print(json.dumps({{**report, "status": "inspected", "revision": found}}))
+        sys.exit()
+    used.execute("DELETE FROM runtime_config_overrides")
+if data.exists():
+    refuse("destination_exists_use_original_resume")
+data.mkdir(0o700)
 if (here / "stop").exists():
     (here / "stop").unlink()
     (here / "stopped").touch()
-    time.sleep(30)
+    deadline = time.monotonic() + 30
+    while not (here / "go").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
 (data / "import-intent.json").write_text("{{}}")
 if (here / "fail").exists():
     (here / "fail").unlink()
-    print(json.dumps({{"ok": False, "partial": True, "error_category": "write_unconfirmed"}}))
+    print(json.dumps({{**report, "ok": False, "partial": True, "error_category": "legacy_changed"}}))
     sys.exit(1)
-(data / "model_profiles.toml").write_text("")
-result = {{"ok": True, "status": "reconciled"}}
+(data / "model_profiles.toml").write_text(profile.read_text() + "imported = " + rows[0][4] + "\\n")
+(data / "model_profiles.secrets.json").write_text(keys.read_text() if keys.exists() else "{{}}")
+if (here / "edit").exists():
+    profile.write_text(profile.read_text() + "# edited\\n")
+    report["source_files"]["profile"] = digest(profile)
+result = {{
+    **report, "partial": False, "status": "reconciled", "error_category": None, "revision": revision(data),
+    "apply_mode": "restart", "output": str(data), "migrated": ["asr"], "consumed_env_fields": ["LLM_TEMPERATURE"],
+    "files": {{name: digest(data / name) for name in ("model_profiles.toml", "model_profiles.secrets.json")}},
+}}
 (data / "reconciliation.json").write_text(json.dumps(result))
+if (here / "lose").exists():
+    (data / "model_profiles.secrets.json").unlink()
 print(json.dumps(result))
+"""
+LEGACY_SCHEMA = """
+CREATE TABLE alembic_version(version_num VARCHAR(32) NOT NULL PRIMARY KEY);
+INSERT INTO alembic_version VALUES('0187');
+CREATE TABLE runtime_config_overrides(id INTEGER PRIMARY KEY, version INTEGER NOT NULL, config_key TEXT NOT NULL,
+    scope_type TEXT NOT NULL, value_json TEXT NOT NULL, apply_mode TEXT NOT NULL, canonical_person_id TEXT,
+    canonical_space_id TEXT);
+INSERT INTO runtime_config_overrides VALUES(1, 1, 'llm.max_output_tokens', 'global', '771', 'hot', NULL, NULL);
+"""
+LEGACY_MODELS = """schema_version = 3
+[profiles.main]
+provider = "openai_compatible"
+protocol = "chat_completions"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "MY_PROVIDER_KEY"
+model = "main"
+timeout_seconds = 600.0
+max_retries = 2
+default_temperature = 0.7
+default_max_output_tokens = 32768
+capabilities = ["tools"]
+[routes]
+chat_agent = "main"
 """
 MIGRATE = ["admin", "model", "migrate-legacy"]
 
@@ -1195,13 +1267,13 @@ MIGRATE = ["admin", "model", "migrate-legacy"]
 def legacy(tmp_path, monkeypatch):
     """A stopped old installation, and a stand-in importer that retires a row of the database it is given."""
     binary = tmp_path / "legacy-core"
-    binary.write_text(LEGACY_CORE.format(python=sys.executable, here=str(tmp_path)))
+    binary.write_text(LEGACY_CORE.format(python=sys.executable, here=str(tmp_path), tests=TESTS))
     binary.chmod(0o755)
     folder, database = tmp_path / "webui-config", tmp_path / "old.db"
     folder.mkdir()
-    (folder / "model_profiles.toml").write_text('[profiles.main]\napi_key_env = "MY_PROVIDER_KEY"\n')
+    (folder / "model_profiles.toml").write_text(LEGACY_MODELS)
     with closing(sqlite3.connect(database)) as db:
-        db.executescript("CREATE TABLE overrides(id INTEGER); INSERT INTO overrides VALUES(1);")
+        db.executescript(LEGACY_SCHEMA)
     monkeypatch.setenv("YUKI_CORE_BIN", str(binary))
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{database}")
     monkeypatch.setenv("YUKI_CONTROL_CREDENTIAL", CREDENTIAL)
@@ -1220,6 +1292,15 @@ def left(folder):
     return sorted(path.name for path in folder.iterdir())
 
 
+def in_use(folder):
+    """What the next start of the Host reads."""
+    return {path.name: path.read_bytes() for path in (folder / "yuki-core").iterdir()}
+
+
+def reported(capfd):
+    return json.loads(capfd.readouterr().out)
+
+
 def test_migrate_legacy_starts_again_after_a_failure_and_leaves_no_captured_environment(legacy, capfd):
     (legacy.parent / "fail").touch()
     assert main(MIGRATE) == 1
@@ -1229,12 +1310,14 @@ def test_migrate_legacy_starts_again_after_a_failure_and_leaves_no_captured_envi
     assert main(MIGRATE) == 0
     output = capfd.readouterr()
     destination = legacy / "yuki-core-models"
-    assert json.loads(output.out) == {"ok": True, "status": "reconciled", "destination": str(destination)}
-    assert left(legacy) == ["model_profiles.toml", "yuki-core-models"]
+    first = json.loads(output.out)
+    assert (first["ok"], first["status"], first["destination"]) == (True, "reconciled", str(destination))
+    assert left(legacy) == ["model_profiles.toml", "yuki-core", "yuki-core-models"]
     runs = legacy_runs(legacy)
-    assert [[item for item in run["argv"] if item in ("--inspect", "--revision=7")] for run in runs] == [
+    asked = f"--revision={first['source_revision']}"
+    assert [[item for item in run["argv"] if item in ("--inspect", asked)] for run in runs] == [
         ["--inspect"],
-        ["--revision=7"],
+        [asked],
     ] * 2
     for run in runs:
         assert (run["mode"], run["folder"], run["marked"]) == (0o600, 0o700, True)
@@ -1274,7 +1357,145 @@ def test_migrate_legacy_continues_after_it_was_killed(legacy, capfd):
         process.wait()
     assert ".yuki-core-models.import" in left(legacy)
     assert main(MIGRATE) == 0
-    assert left(legacy) == ["model_profiles.toml", "yuki-core-models"]
+    assert left(legacy) == ["model_profiles.toml", "yuki-core", "yuki-core-models"]
+
+
+def test_migrate_legacy_gives_the_next_start_what_it_imported(legacy, capfd):
+    original = (legacy / "model_profiles.toml").read_bytes()
+    assert main(MIGRATE) == 0
+    first, imported = reported(capfd), legacy / "yuki-core-models"
+    written = in_use(legacy)
+    assert written == {
+        name: (imported / name).read_bytes() for name in ("model_profiles.toml", "model_profiles.secrets.json")
+    }
+    assert b"imported = 771" in written["model_profiles.toml"]
+    assert first["in_use"] == str(legacy / "yuki-core/model_profiles.toml")
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in (legacy / "yuki-core").iterdir())
+    # The previous image reads the file it always read.
+    assert (legacy / "model_profiles.toml").read_bytes() == original
+
+    # Stopped before both files were there: the next run finishes it, and needs no second import.
+    source = json.loads((imported / "source.json").read_text())
+    assert source.pop("in_use") is True
+    (imported / "source.json").write_text(json.dumps(source))
+    (legacy / "yuki-core/model_profiles.toml").unlink()
+    assert main(MIGRATE) == 0
+    assert reported(capfd)["replayed"] is True and in_use(legacy) == written
+
+    # Upstream: a repeat with the new revision does not undo what was changed since.
+    (legacy / "yuki-core/model_profiles.toml").write_text("later = 1\n")
+    assert main([*MIGRATE, "--revision", str(first["revision"])]) == 0
+    assert reported(capfd)["replayed"] is True
+    assert in_use(legacy)["model_profiles.toml"] == b"later = 1\n"
+    assert len(legacy_runs(legacy)) == 2
+
+
+@pytest.mark.parametrize("name", ["model_profiles.toml", "model_profiles.secrets.json", ".python-upgrade-models.json"])
+def test_migrate_legacy_replaces_no_model_file_of_the_host(legacy, capfd, name):
+    (legacy / "yuki-core").mkdir()
+    (legacy / "yuki-core" / name).write_text("theirs")
+    assert main(MIGRATE) == 1
+    assert reported(capfd)["error_category"] == "host_models_exist"
+    assert in_use(legacy) == {name: b"theirs"} and left(legacy) == ["model_profiles.toml", "yuki-core"]
+
+
+def test_migrate_legacy_repeats_only_the_import_it_made(legacy, monkeypatch, capfd):
+    assert main([*MIGRATE, "--revision", "1"]) == 1
+    assert reported(capfd)["error_category"] == "source_revision_changed"
+    assert left(legacy) == ["model_profiles.toml"]
+    assert main(MIGRATE) == 0
+    first, runs = reported(capfd), len(legacy_runs(legacy))
+    assert main([*MIGRATE, "--revision", "1"]) == 1
+    assert reported(capfd)["error_category"] == "source_revision_changed"
+    # The settings an import took over are to be removed from the environment. That is no other source.
+    monkeypatch.setenv("LLM_MODEL", "other")
+    assert main([*MIGRATE, "--revision", str(first["source_revision"])]) == 0
+    assert reported(capfd)["replayed"] is True
+
+    keys = legacy / "model_profiles.secrets.json"
+    keys.write_text('{"version":1,"keys":{}}')
+    assert main(MIGRATE) == 1
+    assert reported(capfd)["error_category"] == "import_source_changed"
+    keys.unlink()
+    other = legacy.parent / "other.db"
+    with closing(sqlite3.connect(other)) as db:
+        db.executescript(LEGACY_SCHEMA.replace("771", "772"))
+    with monkeypatch.context() as patched:
+        patched.setenv("DATABASE_URL", f"sqlite:///{other}")
+        assert main(MIGRATE) == 1
+    assert reported(capfd)["error_category"] == "import_source_changed"
+
+    # A file that is gone or not as it was written is no complete import.
+    written = legacy / "yuki-core-models/model_profiles.secrets.json"
+    content = written.read_bytes()
+    for change in (written.unlink, lambda: written.write_bytes(b"{ }")):
+        change()
+        assert main(MIGRATE) == 1
+        assert reported(capfd)["error_category"] == "destination_exists"
+    written.write_bytes(content)
+    assert main(MIGRATE) == 0
+    assert reported(capfd)["replayed"] is True and len(legacy_runs(legacy)) == runs
+
+
+@pytest.mark.parametrize(
+    ("happens", "category"), [("lose", "destination_unconfirmed"), ("edit", "import_source_changed")]
+)
+def test_migrate_legacy_uses_no_import_that_is_not_what_it_says(legacy, capfd, happens, category):
+    (legacy.parent / happens).touch()
+    assert main(MIGRATE) == 1
+    assert reported(capfd)["error_category"] == category
+    assert left(legacy) == ["model_profiles.toml"]
+
+
+def test_migrate_legacy_holds_the_lock_of_the_database_itself(legacy, monkeypatch, capfd):
+    link = legacy.parent / "link.db"
+    link.symlink_to(legacy.parent / "old.db")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{link}")
+    with open(legacy.parent / "old.db.application.lock", "ab") as running:
+        fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert main(MIGRATE) == 1
+    assert reported(capfd)["error_category"] == "application_active"
+
+
+def test_migrate_legacy_stays_locked_while_the_program_works(legacy, capfd):
+    # Only the command is killed. The yuki-core it started goes on reading the originals.
+    (legacy.parent / "stop").touch()
+    code = "import sys; from yuki.__main__ import main; sys.exit(main(sys.argv[1:]))"
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, *MIGRATE],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
+        stdout=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    def free():
+        with open(legacy.parent / "old.db.application.lock", "ab") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
+
+    try:
+        deadline = time.monotonic() + 20
+        while not (legacy.parent / "stopped").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        process.kill()
+        process.wait()
+        assert not free()
+        assert main(MIGRATE) == 1
+        assert reported(capfd)["error_category"] == "import_active"
+        (legacy.parent / "go").touch()
+        while not free():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+    assert main(MIGRATE) == 0
+    assert left(legacy) == ["model_profiles.toml", "yuki-core", "yuki-core-models"]
 
 
 def test_migrate_legacy_finishes_a_cleanup_that_was_interrupted(legacy, capfd):
@@ -1289,7 +1510,7 @@ def test_migrate_legacy_finishes_a_cleanup_that_was_interrupted(legacy, capfd):
     capfd.readouterr()
     assert main(MIGRATE) == 0
     assert json.loads(capfd.readouterr().out)["replayed"] is True
-    assert left(legacy) == ["model_profiles.toml", "yuki-core-models"]
+    assert left(legacy) == ["model_profiles.toml", "yuki-core", "yuki-core-models"]
 
 
 def test_migrate_legacy_removes_nothing_it_did_not_make(legacy, capfd):
