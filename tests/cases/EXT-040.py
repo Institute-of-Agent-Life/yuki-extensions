@@ -1,4 +1,5 @@
 """Run the installer against independently pinned, signed, clean producer packages."""
+import contextlib
 import hashlib
 import json
 import os
@@ -6,8 +7,13 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import socket
 import subprocess
+import threading
 import time
+import tomllib
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import build_opener, ProxyHandler
 
 from package import build
@@ -144,9 +150,13 @@ def run(root, output):
     else:
         native = {"status": "not_run", "reason": "Requires YUKI_STABLE_BASE_ZIP for this platform"}
 
+    built = compose_out / "packages/yuki-setup"
+    _, upstream = deployment(root, output / "deployment", built if built.is_file() else None)
+
     return "setup-install.json", {
         "status": "BLOCKED",
         "card_status": "AWAITING_OPTIONAL_SERVICE_RUNTIME",
+        "deployment": upstream,
         "compose": compose,
         "native": native,
         "snowluma": {
@@ -162,3 +172,264 @@ def managed(root, output, binary=None):
     sys.path.insert(0, str(root / "ci/v4"))
     from manager_check import verify
     return "managed-updates.json", verify(root, output, ["040"], binary)
+
+
+def deployment(root, output, binary=None):
+    """Hand `yuki setup` the arguments upstream's install.sh and install.ps1 send it, on local directories only."""
+    output.mkdir(parents=True, exist_ok=True)
+    if binary is None:
+        package = output / "packages"
+        build(root, "yuki-setup", package)
+        binary = package / ("yuki-setup.exe" if os.name == "nt" else "yuki-setup")
+    binary = Path(binary).resolve()
+    work = output / "work"
+    work.mkdir()
+    # Nothing of this process's own settings may reach the actions.
+    clean = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR") if key in os.environ}
+
+    def setup(*args, body=None, env=None, code=0):
+        r = subprocess.run([binary, *map(str, args)], input=None if body is None else json.dumps(body), text=True,
+                           encoding="utf-8", capture_output=True, timeout=120, cwd=work, env={**clean, **(env or {})})
+        assert r.returncode == code, (args, r.returncode, r.stderr)
+        assert "fixture-secret" not in r.stdout + r.stderr, f"{args[0]} printed a credential"
+        return r
+
+    def tree(folder):
+        return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+    scenes = {}
+    for scene in (platforms_scene, configure_scene, environment_scene, pairing_scene,
+                  verify_scene):
+        scenes[scene.__name__.removesuffix("_scene")] = scene(work, setup, tree)
+    return "setup-deployment.json", {"status": "PASS", "scenes": scenes}
+
+
+def platforms_scene(work, setup, tree):
+    place = work / "platforms"
+    (place / "data").mkdir(parents=True)
+    env = place / ".env"
+    env.write_text("# mine\nFEISHU_APP_ID=cli_lark\nFEISHU_APP_SECRET=fixture-secret-lark\n"
+                   "FEISHU_DOMAIN=https://open.larksuite.com\nCOMPOSE_PROFILES=snowluma\nUNKNOWN=kept\n", encoding="utf-8")
+    first = json.loads(setup("platforms-migrate", "--deployment-root", place).stdout)
+    assert first == {"migrated": ["lark"], "preserved": False, "snowluma_vnc_host": "snowluma"}
+    saved = tree(place)
+    assert json.loads(saved["data/platforms.secrets.json"]) == {
+        "version": 1, "keys": {"LARK_APP_SECRET": "fixture-secret-lark"}}
+    assert b"fixture-secret" not in saved["data/platforms.toml"]
+    assert b"# mine\n" in saved[".env"] and b"UNKNOWN=kept\n" in saved[".env"]
+    if os.name != "nt":
+        assert all((place / name).stat().st_mode & 0o777 == 0o600
+                   for name in (".env", "data/platforms.toml", "data/platforms.secrets.json"))
+    again = json.loads(setup("platforms-migrate", "--deployment-root", place).stdout)
+    assert again == {"migrated": [], "preserved": True} and tree(place) == saved
+    half = work / "platforms-half"
+    half.mkdir()
+    (half / ".env").write_text("FEISHU_APP_ID=cli_half\n", encoding="utf-8")
+    setup("platforms-migrate", "--deployment-root", half, code=1)
+    assert set(tree(half)) == {".env"}
+    return {"first": first, "again": again, "unpaired": "refused, nothing written"}
+
+
+def configure_scene(work, setup, tree):
+    place = work / "configure"
+    (place / "config").mkdir(parents=True)
+    template = "# note\nYUKI_CHARACTER_NAME=Yuki\nLLM_MODEL=replace-with-model-name\nAUTOMATION_ENABLED=true\n"
+    (place / ".env.example").write_text(template, encoding="utf-8")
+    (place / "config/SOUL.md").write_text("{{name}}\n", encoding="utf-8")
+    bundle = tree(place)
+    answers = {"protocol": "chat_completions", "base_url": "https://api.example/v1", "api_key": "fixture-secret-key",
+               "model": "local-test-model"}
+
+    def configure(body, code=0):
+        return setup("desktop-configure", "--deployment-root", place, body=body, code=code)
+
+    # The Host opens no plain http endpoint but its own loopback, so the installer must refuse one.
+    for wrong in ({"base_url": "http://host.docker.internal:12345/v1"}, {"protocol": "fixture-secret"}, {"extra": 1}):
+        configure({**answers, **wrong}, code=1)
+        assert tree(place) == bundle
+    first = json.loads(configure(answers).stdout)
+    assert first == {"configured": True, "version": "4.2.1", "connection_check": None}
+    saved = tree(place)
+    assert set(saved) - set(bundle) == {".env", "character/SOUL.md", "data/SOUL.md", "data/yuki.toml",
+                                        "webui-config/model_profiles.toml", "config/control-operators.toml"}
+    assert [name for name, content in saved.items() if b"fixture-secret" in content] == [".env"]
+    host = tomllib.loads(saved["data/yuki.toml"].decode())
+    for key, name in (("model_profiles_file", "webui-config/model_profiles.toml"),
+                      ("operator_registry_file", "config/control-operators.toml")):
+        assert (place / "data" / host[key]).resolve() == (place / name).resolve()
+    # What the user changes afterwards stays, whatever a second run is told.
+    (place / ".env").write_bytes(saved[".env"].replace(b"NAME=Yuki", b"NAME=Mine"))
+    (place / "data/SOUL.md").write_text("mine\n", encoding="utf-8")
+    edited = tree(place)
+    again = json.loads(configure({**answers, "model": "must-not-replace-existing"}).stdout)
+    assert again["preserved"] is True and tree(place) == edited
+    return {"first": first, "again": again, "written": sorted(set(saved) - set(bundle))}
+
+
+def environment_scene(work, setup, tree):
+    if os.name == "nt":
+        assert json.loads(setup("environment-check", code=1).stdout) == {"ok": False, "error": "linux_host_required"}
+        return {"status": "not_run", "reason": "The Manager's Unix socket is on Linux"}
+    place = work / "environment"
+    (place / "workspace").mkdir(parents=True)
+    env = {"SANDBOX_SOCKET": "m.sock", "YUKI_RUNTIME_UID": str(os.geteuid())}
+
+    def ask(*args, reply=None, code=0, **more):
+        """One check, and what the Manager's socket received."""
+        seen = []
+        if reply is None:
+            return json.loads(setup("environment-check", "--deployment-root", place, *args, env={**env, **more},
+                                    code=code).stdout), seen
+        with socket.socket(socket.AF_UNIX) as server:
+            with contextlib.chdir(place):  # A socket's path is limited to about 100 bytes.
+                Path("m.sock").unlink(missing_ok=True)
+                server.bind("m.sock")
+            server.listen()
+            server.settimeout(60)
+
+            def serve():
+                connection, _ = server.accept()
+                with connection, connection.makefile("rwb") as stream:
+                    seen.append(json.loads(stream.readline()))
+                    stream.write(json.dumps(reply).encode() + b"\n")
+
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            result, _ = ask(*args, code=code, **more)
+            worker.join(60)
+        return result, seen
+
+    assert ask(code=1, YUKI_RUNTIME_UID=str(os.geteuid() + 1))[0]["error"] == "bot_uid_required"
+    assert ask(code=1)[0]["error"] == "artifact_lock_not_writable"
+    (place / "workspace/.artifact.lock").touch()
+    ready, seen = ask(reply={"ready": True, "workspace": "/workspace", "private_task": "not-public"})
+    assert ready == {"ok": True, "uid": os.geteuid(), "manager": "connected", "workspace": "/workspace"}
+    assert seen == [{"method": "environment_status", "args": {}, "request_id": "deployment-environment_status"}]
+    assert ask(code=1)[0] == {"ok": False, "error": "manager_connection_failed"}  # the socket file is stale now
+    waiting, _ = ask(reply={"ready": False, "workspace": "/workspace"}, code=1)
+    assert waiting["error"] == "persistent_environment_not_ready"
+    network, seen = ask("--network", "--url", "https://example.org/", reply={"stage": "ok", "status": 200})
+    assert network["stage"] == "ok" and seen[0]["args"] == {"url": "https://example.org/"}
+    ask("--network", reply={"stage": "dns"}, code=1)
+    return {"ready": ready, "waiting": waiting, "network": network}
+
+
+class Bot(BaseHTTPRequestHandler):
+    """The Admin routes pairing uses, with one receipt for each request id as the Host keeps them."""
+    protocol_version = "HTTP/1.1"
+    person = "11111111-1111-4111-8111-111111111111"
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body):
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def allowed(self):
+        if self.headers["Authorization"] == "Bearer " + self.server.token:
+            return True
+        self.answer(401, {"problem": {"code": "unauthorized"}})
+        return False
+
+    def do_GET(self):
+        state = self.server
+        if self.path == "/healthz":
+            return self.answer(200, state.health)
+        if not self.allowed():
+            return None
+        if self.path.startswith("/admin/v1/operations/"):
+            kept = state.receipts.get(self.path.rsplit("/", 1)[1])
+            if kept is None:
+                return self.answer(404, {"problem": {"code": "not_found"}})
+            return self.answer(200, {"data": {"expected_revision": kept[0].get("expected_revision")}})
+        assert self.path == "/admin/v1/persons/" + self.person
+        return self.answer(200, {"data": {"id": self.person, "revision": state.revision}})
+
+    def do_POST(self):
+        state = self.server
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if not self.allowed():
+            return None
+        path = self.path.removeprefix("/admin/v1/")
+        first, result = state.receipts.get(body["request_id"], (body, None))
+        if first != body:
+            return self.answer(409, {"problem": {"code": "request_conflict"}})
+        if result is None:
+            state.effects.append(path)
+            state.revision += 1
+            result = {"success": True, "resource_id": self.person, "revision": state.revision}
+            if path.endswith("/client-pair"):
+                result = {"code_id": "one", "code": "PAIR-ONCE", "purpose": body["purpose"], "replay": False}
+            state.receipts[body["request_id"]] = (body, {**result, "code": None, "replay": True}
+                                                 if "code" in result else result)
+        if state.lose and path.endswith(state.lose):
+            state.lose = None
+            self.close_connection = True
+            return None
+        return self.answer(200, {"data": result})
+
+
+@contextlib.contextmanager
+def bot(token="fixture-secret-operator-credential-000000"):
+    with ThreadingHTTPServer(("127.0.0.1", 0), Bot) as server:
+        server.token, server.receipts, server.effects, server.revision, server.lose = token, {}, [], 0, None
+        server.health = {"status": "ok", "database": "ok", "version": "4.2.1"}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server, f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+
+
+def pairing_scene(work, setup, tree):
+    # install.sh derives the step ids from one recorded request id, in this way.
+    owner = uuid.UUID("0f0e0d0c-0b0a-4908-8706-050403020100")
+    body = {"display_name": "主人", **{key: str(uuid.UUID(bytes=uuid.uuid5(owner, key).bytes, version=4)) for key in (
+        "person_request_id", "superuser_request_id", "pair_request_id")}}
+    expected = ["persons", f"persons/{Bot.person}/superuser/grant", f"persons/{Bot.person}/client-pair"]
+    results = {}
+    for lost in (None, "persons", "grant", "client-pair"):
+        with bot() as (server, url):
+            env = {"ADMIN_API_URL": url, "YUKI_CONTROL_OPERATOR_TOKEN": server.token}
+            server.lose = lost
+            if lost:
+                assert "unconfirmed" in setup("desktop-pair", "--deployment-root", work, body=body, env=env, code=1).stderr
+            result = json.loads(setup("desktop-pair", "--deployment-root", work, body=body, env=env).stdout)
+            assert result["person_id"] == Bot.person and server.effects == expected
+            # A code is shown once. A reply lost there leaves the Person and right in place, and no code to show.
+            assert result["code"] == (None if lost == "client-pair" else "PAIR-ONCE")
+            results[lost or "complete"] = result
+    with bot() as (server, url):
+        env = {"ADMIN_API_URL": url, "YUKI_CONTROL_OPERATOR_TOKEN": "fixture-secret-wrong-credential-00000000"}
+        assert "401" in setup("desktop-pair", "--deployment-root", work, body=body, env=env, code=1).stderr
+        setup("desktop-pair", "--deployment-root", work, body={**body, "pair_request_id": "x"}, env=env, code=1)
+        assert not server.effects
+    return results
+
+
+def verify_scene(work, setup, tree):
+    presets = json.loads(setup("provider-presets", "--json").stdout)
+    rows = [line.split("\t") for line in setup("provider-presets").stdout.splitlines()]
+    assert rows == [[p["display_name"], p["protocol"], p["default_base_url"]] for p in presets] and len(rows) == 25
+    with bot() as (server, url):
+        args = ("--deployment-root", work, "--timeout", "3", "--health-url", url + "/healthz")
+        assert "4.2.1" in setup("verify", *args).stdout
+        for wrong in ({"status": "degraded"}, {"version": "4.2.0"}, {"database": "unavailable"}):
+            healthy, server.health = server.health, {**server.health, **wrong}
+            setup("verify", *args, code=1)
+            server.health = healthy
+        del server.health["version"]  # The Rust Host names no version yet, so its release cannot be confirmed.
+        assert "version" in setup("verify", *args, code=1).stderr
+    before = tree(work)
+    refused = {}
+    for action in ("configure", "validate", "apply-pending", "snowluma"):
+        refused[action] = setup(action, "--deployment-root", work, code=1).stderr.strip()
+        assert action in refused[action]
+    assert setup("--deployment-root", work, code=1).stderr.strip() == refused["configure"]
+    assert tree(work) == before
+    return {"presets": len(rows), "refused": refused}

@@ -1,6 +1,7 @@
 mod archive;
 mod authority;
 mod config;
+mod deploy;
 mod install;
 mod oci;
 mod upgrade;
@@ -206,6 +207,10 @@ fn run() -> Result<(), Error> {
     Ok(())
 }
 fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if deploy::claims(&args) {
+        std::process::exit(deploy::run(&args));
+    }
     if let Err(err) = run() {
         eprintln!("{err}");
         std::process::exit(1);
