@@ -118,9 +118,8 @@ class Bridge:
     async def call(self, params: dict[str, Any]) -> dict[str, Any]:
         name, args, handle = params["name"], params["arguments"], params["handle"]
         if "device_id" in args or "to_device" in args:
-            # A person's own computer is connected to the Host, not to this Manager.
-            return failed("device_not_supported", "这里还不能使用本人的电脑，本次没有执行；"
-                          "省略 device 使用 Yuki 自己的环境")
+            # The Host itself runs a call on a computer connected to it; one that comes here has none.
+            return failed("device_offline", "这台电脑不在线，本次没有执行")
         if name in {"terminal_exec", "terminal_read", "terminal_control"}:
             return await self.terminal(name, args, handle)
         if name in {"computer_action", "browser_action"}:

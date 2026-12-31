@@ -58,3 +58,11 @@ description = "Copy a file into the environment or within it."
 parallel_read = false
 cacheable = false
 schema = { type = "object" }
+
+# Only for a file on a person's own computer; the Host reads a file of the environment itself.
+[[plugins.tools]]
+name = "workspace_media_read"
+description = "Look at a file on the person's own computer."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }

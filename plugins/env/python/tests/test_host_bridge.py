@@ -110,9 +110,10 @@ async def test_command_outside_its_work_is_refused_before_the_manager():
     async with recorded({}, Host(denied=["terminal.scope"])) as (bridge, seen, _):
         for name in ("terminal_exec", "terminal_read", "terminal_control"):
             assert (await bridge.call(call(name, run_id="run-1")))["error"] == "permission_denied"
-        for argument in ("device_id", "to_device"):
-            refused = await bridge.call(call("terminal_exec", command="true", **{argument: "mine"}))
-            assert (refused["ok"], refused["error"]) == (False, "device_not_supported")
+        for name, argument in (("terminal_exec", "device_id"), ("workspace_copy", "to_device"),
+                               ("workspace_media_read", "device_id")):
+            refused = await bridge.call(call(name, **{argument: "mine"}))
+            assert (refused["ok"], refused["error"]) == (False, "device_offline")
     assert seen == []
 
 
