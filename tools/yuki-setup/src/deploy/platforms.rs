@@ -5,7 +5,7 @@
 use super::{
     add,
     environment::{Document, Values},
-    owner, write,
+    owner, replace,
 };
 use crate::Error;
 use serde::{Deserialize, Serialize};
@@ -245,12 +245,12 @@ pub(super) fn migrate(
         let values = document.values();
         // Desktop's "QQ 登入" follows this setting; an upgrade must not make it disappear.
         if uses_snowluma(&values) && values.get("SNOWLUMA_VNC_HOST").trim().is_empty() {
-            let changed = document.with("SNOWLUMA_VNC_HOST", "snowluma");
+            let changed = document.with("SNOWLUMA_VNC_HOST", "snowluma")?;
             let account = owner(&path)?;
-            if !document.current(&path) {
+            let unchanged = || document.current(&path);
+            if !replace(&path, changed.as_bytes(), 0o600, account, &unchanged)? {
                 return Err(".env 刚被另一个程序修改，已保留；请重跑".into());
             }
-            write(&path, changed.as_bytes(), 0o600, account)?;
             result["snowluma_vnc_host"] = json!("snowluma");
         }
     }
@@ -398,6 +398,13 @@ mod tests {
             fs::read_to_string(work.path().join(".env")).unwrap(),
             format!("{env}\nSNOWLUMA_VNC_HOST=snowluma\n")
         );
+    }
+
+    #[test]
+    fn a_credential_with_blanks_around_its_equals_sign_is_moved() {
+        let work = deployment("export TELEGRAM_BOT_TOKEN = '123:token'  # mine\n");
+        let result = migrate(work.path(), &none).unwrap();
+        assert_eq!(result["migrated"], json!(["telegram"]));
     }
 
     // Upstream: test_platform_migration_keeps_qq_login_of_the_bundled_snowluma.

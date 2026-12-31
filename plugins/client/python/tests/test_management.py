@@ -1,10 +1,15 @@
 """The management half of the `yuki` command, against a loopback HTTP Host and a recording `yuki-core`."""
 
+import errno
 import fcntl
 import json
+import os
+import signal
 import sqlite3
+import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,7 +30,7 @@ class Host:
     """Answers each (method, path) with a prepared (status, body) and records what it was sent."""
 
     def __init__(self):
-        self.answers, self.requests = {}, []
+        self.answers, self.requests, self.redirect = {}, [], None
         host = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -45,7 +50,9 @@ class Host:
                     (self.command, url.path), (404, {"problem": {"code": "not_found", "message": "missing"}})
                 )
                 data = json.dumps(body).encode()
-                self.send_response(status)
+                self.send_response(302 if host.redirect else status)
+                if host.redirect:
+                    self.send_header("Location", host.redirect)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -255,7 +262,18 @@ def test_an_error_of_the_core_is_not_repeated(core, capsys):
         assert main(["memory", "resident", "status"]) == 1
         output = capsys.readouterr()
         assert SECRET not in output.out + output.err and output.err.startswith("yuki-core：")
-    for reason in (f'invalid type: string "{SECRET}"', f"unavailable_fact: {SECRET}"):
+    # Words that look like the system's are not: only the number is used.
+    core.reply(*status, value=f"Private Customer Notes (os error {errno.EIO})", ok=False)
+    assert main(["memory", "resident", "status"]) == 1
+    output = capsys.readouterr().err
+    assert "Customer" not in output and os.strerror(errno.EIO) in output
+    for reason in (
+        f'invalid type: string "{SECRET}"',
+        f"unavailable_fact: {SECRET}",
+        f"owner_invalid: space:{SECRET}",
+        f"not_in_run: private:{SECRET}",
+        f"{SECRET} (os error 5)",
+    ):
         core.refuse("operator", "memory", "resident", "set", reason=reason)
         assert main(["memory", "resident", "set", "--self", "--facts", "1"]) == 1
         output = capsys.readouterr()
@@ -371,7 +389,7 @@ def test_runtime_diagnostics_name_what_is_missing(capsys):
         assert not output.out and f"yuki runtime {command} 不可用：Host 没有" in output.err
 
 
-def test_model_views(host, core, capsys):
+def test_model_views(host, capsys):
     used = {"base_url": "http://model", "model": "m2", "reasoning_effort": "high"}
     profiles = {
         "main": {"model_env": "MODEL", "max_retries": 1, "reasoning_effort_env": "EFFORT"},
@@ -402,7 +420,7 @@ def test_model_views(host, core, capsys):
         },
     )
     chain = {"chain": ["main", "spare", "last"], "healthy": None, "state": "unknown", "durable": True}
-    core.reply("operator", "profiles", "fallbacks", value={"model_fallback:chat_agent": chain})
+    host.reply("GET", "models/fallbacks", {"model_fallback:chat_agent": chain})
     stats = {"invocations": 2, "total_tokens": 30, "sources": "extra"}
     host.reply("GET", "models/stats", {"summary": stats, "groups": [{"task": "chat_agent", "stats": stats}]})
     assert main(["model", "routes"]) == 0
@@ -415,7 +433,7 @@ def test_model_views(host, core, capsys):
         "memory_dream": {"profile_id": "quiet", "fallback_profile_ids": [], "required_capabilities": []},
     }
     chain["chain"] = ["before", "spare"]
-    core.reply("operator", "profiles", "fallbacks", value={"model_fallback:chat_agent": chain})
+    host.reply("GET", "models/fallbacks", {"model_fallback:chat_agent": chain})
     assert main(["model", "routes"]) == 0
     assert shown(capsys)["chat_agent"]["fallback_profile_ids"] is None
     assert main(["model", "profiles"]) == 0
@@ -491,6 +509,13 @@ class Core:
         (directory / "answers.json").write_text("[]")
 
     def reply(self, *prefix, value, ok=True):
+        # A reply under a path the core does not have would never be asked for, or hide a stale command.
+        node = core_commands.TREE
+        for word in prefix:
+            if "commands" not in node:
+                break
+            assert word in node["commands"], f"yuki-core has no command {prefix}"
+            node = node["commands"][word]
         self.answers = [row for row in self.answers if row[0] != list(prefix)]
         self.answers.append([list(prefix), ok, value])
         self.answers.sort(key=lambda row: -len(row[0]))
@@ -536,7 +561,7 @@ def test_resident_commands(core, capsys):
     assert main([*resident, "show", "--self"]) == 0
     assert shown(capsys) == {"owner": "self:self", "explicit_fact_ids": [7], "core_set": SHOWN_SET}
     core.reply(
-        "operator", "resident", "render", value={"text": "常驻记忆", "fact_ids": [3], "omitted_explicit": 1}
+        "operator", "memory", "resident", "render", value={"text": "常驻记忆", "fact_ids": [3], "omitted_explicit": 1}
     )
     assert main([*resident, "render", "--conversation", "-c; rm"]) == 0
     assert capsys.readouterr().out == '常驻记忆\n{\n  "fact_ids": [\n    3\n  ],\n  "omitted_explicit": 1\n}\n'
@@ -692,7 +717,7 @@ def test_episode_commands(core, capsys, tmp_path):
     core.refuse("operator", "memory", "episodes", "set", reason="unavailable_fact: [1, 2]")
     assert main([*episodes, "set", "--conversation", "e", "--facts", "1,2"]) == 1
     assert shown(capsys) == {"error": "unavailable_fact", "fact_ids": [1, 2]}
-    core.refuse("operator", "memory", "episodes", "lock", reason="no_index_row: space:g")
+    core.refuse("operator", "memory", "episodes", "lock", reason=f"no_index_row: space:{SECRET}")
     assert main([*episodes, "lock", "--conversation", "e"]) == 1
     assert shown(capsys) == {"error": "no_index_row", "owner": "space:g"}
     core.reply("operator", "memory", "episodes", "set-title", value={"fact_id": 5, "title": "--新題"})
@@ -916,7 +941,7 @@ def test_statistics_refuse_a_window_upstream_refuses(core, capsys):
 
 
 def test_a_stopped_host_is_an_error(core, capsys):
-    core.reply("operator", "memory", "resident", "status", value="Connection refused (os error 111)", ok=False)
+    core.reply("operator", "memory", "resident", "status", value=f"Connection refused (os error {errno.ECONNREFUSED})", ok=False)
     assert main(["memory", "resident", "status"]) == 1
     output = capsys.readouterr()
     assert "Connection refused" in output.err and not output.out
@@ -927,49 +952,18 @@ def person(**more):
     return {**view, "root_enabled": True, **more}
 
 
-ERASURE = ("operator", "privacy", "command-secrets")
+STORE = ("operator", "privacy", "store-secret")
 
 
-def store_file(core, **more):
-    folder = core.directory / "models"
-    folder.mkdir(exist_ok=True)
-    path = folder / "command.secrets.json"
-    core.reply(*ERASURE, value={"file": str(path), "cleared": True, "pending": 0, **more})
-    return path
-
-
-def test_secret_set_keeps_the_value_in_one_private_file(core, capfd, monkeypatch):
-    path = store_file(core)
-    path.write_text(json.dumps({"older": {"TOKEN": {"value": "previous"}, "KEEP": {"value": "kept"}}}))
-    path.chmod(0o600)
+def test_secret_set_leaves_the_check_and_the_write_to_the_host(core, capfd, monkeypatch, tmp_path):
     monkeypatch.setenv("SOURCE", SECRET)
-    core.reply("operator", "person", "get", value=person())
+    core.reply(*STORE, value={"stored": True})
     assert main(["secret", "set", PERSON, "TOKEN", "--from-env", "SOURCE"]) == 0
-    assert json.loads(path.read_text()) == {
-        "older": {"KEEP": {"value": "kept"}},
-        PERSON: {"TOKEN": {"value": SECRET}},
-    }
-    assert path.stat().st_mode & 0o777 == 0o600
-    assert not list(path.parent.glob(".yuki-config-*"))
-    calls = core.calls()
-    # The Host names the file first, and looks at it again once the value is in it.
-    assert calls == [[*ERASURE], ["operator", "person", "get", "--", PERSON], [*ERASURE]]
+    # One operation: nothing is looked up first and written later. The value is on standard input only.
+    assert core.calls() == [[*STORE, "--", PERSON, "TOKEN", SECRET]]
     output = capfd.readouterr()
-    assert output.out == "密钥已保存。\n" and SECRET not in output.err
-
-
-def test_secret_set_does_not_succeed_while_forgotten_secrets_remain(core, capfd, monkeypatch):
-    path = store_file(core, cleared=False, pending=1)
-    monkeypatch.setenv("SOURCE", SECRET)
-    core.reply("operator", "person", "get", value=person())
-    argv = ["secret", "set", PERSON, "TOKEN", "--from-env", "SOURCE"]
-    assert main(argv) == 1
-    output = capfd.readouterr()
-    assert "继续重试" in output.err and not output.out and SECRET not in output.err
-    path.unlink()
-    core.refuse(*ERASURE, reason="command_secrets_unavailable")
-    assert main(argv) == 1
-    assert "command_secrets_unavailable" in capfd.readouterr().err and not path.exists()
+    assert output.out == "密钥已保存。\n" and not output.err
+    assert not list(tmp_path.rglob("command.secrets.json"))
 
 
 def test_files_root_makes_belong_to_the_folders_owner(tmp_path, monkeypatch):
@@ -993,37 +987,28 @@ def test_files_root_makes_belong_to_the_folders_owner(tmp_path, monkeypatch):
 
 
 def test_secret_set_refusals(core, capfd, monkeypatch):
-    path = store_file(core)
-    core.reply("operator", "person", "get", value=person())
-    argv = ["secret", "set", PERSON]
-    for name, value, message in (
-        ("lower", SECRET, "名称用大写"),
-        ("YUKI_JOB_ID", SECRET, "名称用大写"),
-        ("TOKEN", "abc", "密钥太短"),
-        ("TOKEN", SECRET + "\n", "单行"),
-    ):
-        monkeypatch.setenv("SOURCE", value)
-        with pytest.raises(SystemExit, match=message):
-            main([*argv, name, "--from-env", "SOURCE"])
-    with pytest.raises(SystemExit, match="指定的环境变量不存在"):
-        main([*argv, "TOKEN", "--from-env", "ABSENT"])
     monkeypatch.setenv("SOURCE", SECRET)
-    for view in (person(enabled=False), person(root_enabled=False)):
-        core.reply("operator", "person", "get", value=view)
-        with pytest.raises(SystemExit, match="需要当前可用的本人身份"):
-            main([*argv, "TOKEN", "--from-env", "SOURCE"])
-    core.refuse("operator", "person", "get", reason="no rows returned by a query")
-    with pytest.raises(SystemExit, match="需要当前可用的本人身份"):
-        main([*argv, "TOKEN", "--from-env", "SOURCE"])
-    assert not path.exists()
-    core.reply("operator", "person", "get", value=person())
-    path.write_text("{}")
-    path.chmod(0o644)
+    argv = ["secret", "set", PERSON, "TOKEN", "--from-env"]
+    for code, message in (
+        ("invalid_name", "名称用大写"),
+        ("short_secret", "密钥太短"),
+        ("invalid_value", "单行"),
+        ("secret_owner_required", "需要当前可用的本人身份"),
+        ("secret_file_full", "容量不足"),
+        ("secret_unavailable", "无法访问私有密钥文件"),
+    ):
+        core.refuse(*STORE, reason=code)
+        with pytest.raises(SystemExit, match=message):
+            main([*argv, "SOURCE"])
+    core.refuse(*STORE, reason=f"secret_unavailable: {SECRET}")
     with pytest.raises(SystemExit, match="无法访问私有密钥文件"):
-        main([*argv, "TOKEN", "--from-env", "SOURCE"])
-    assert path.read_text() == "{}"
+        main([*argv, "SOURCE"])
+    core.refuse(*STORE, reason="command_secrets_unavailable")
+    assert main([*argv, "SOURCE"]) == 1
+    with pytest.raises(SystemExit, match="指定的环境变量不存在"):
+        main([*argv, "ABSENT"])
     output = capfd.readouterr()
-    assert SECRET not in output.out + output.err
+    assert "command_secrets_unavailable" in output.err and not output.out and SECRET not in output.err
 
 
 async def test_command_secrets_use_and_forget(tmp_path):
@@ -1083,21 +1068,28 @@ def test_gateway_doctor_needs_no_host(capsys):
 
 def test_init_db(core, capsys):
     read = ("operator", "control", "read", "character.get")
+    character = {"id": "c", "display_name": "Yuki", "revision": 1, "avatar_revision": 0}
     core.reply(*read, value="No such file or directory (os error 2)", ok=False)
     core.reply("init", value={"status": "initialized", "schema_version": 1})
     core.reply("migrate", value={"status": "migrated", "schema_version": 1})
+    core.reply(
+        "migrate", "--character-name=Yuki", value={"status": "migrated", "character": {**character, "kind": "x"}}
+    )
     assert main(["init-db"]) == 0
-    assert [json.loads(line)["status"] for line in capsys.readouterr().out.splitlines()] == ["initialized", "migrated"]
+    assert not capsys.readouterr().out
+    # One object, the character, whether the directory is new, stopped or in use.
+    assert main(["init-db", "--character-name", "Yuki"]) == 0
+    assert shown(capsys) == character
     (core.data / "yuki.toml").write_text("format_version = 1\n")
     assert main(["init-db", "--character-name", "Yuki"]) == 0
-    assert shown(capsys)["status"] == "migrated"
-    first, init, migrate, again, named = core.calls()
-    assert (first[0], migrate, again[0]) == ("operator", ["migrate"], "operator")
+    assert shown(capsys) == character
+    first, init, migrate, _, again, named, *stopped = core.calls()
+    assert (first[0], migrate) == ("operator", ["migrate"])
     # A `hybrid` configuration without an embedding model is one the core cannot load again.
-    assert init == ["init", "--memory-mode", "lexical-only"]
+    assert init == again == ["init", "--memory-mode", "lexical-only"]
     assert named == ["migrate", "--character-name=Yuki"]
+    assert [call[0] for call in stopped] == ["operator", "migrate"]
 
-    character = {"id": "c", "display_name": "Yuki", "revision": 1, "avatar_revision": 0}
     core.reply(*read, value=character)
     assert main(["init-db"]) == 0
     assert not capsys.readouterr().out
@@ -1162,73 +1154,48 @@ def test_the_pairing_link_install_sh_prints(monkeypatch):
 
 
 LEGACY_CORE = """#!{python}
-import json, os, pathlib, stat, sys
+import json, os, pathlib, sqlite3, stat, sys, time
 assert sys.argv[1:] == ["--arguments-stdin"]
-sys.argv[1:] = json.load(sys.stdin)
-data = pathlib.Path(sys.argv[2])
-options = dict(item.split("=", 1) for item in sys.argv[4:] if "=" in item)
+argv = json.load(sys.stdin)
+here, data = pathlib.Path({here!r}), pathlib.Path(argv[1])
+options = dict(item.split("=", 1) for item in argv[3:] if "=" in item)
 capture = pathlib.Path(options["--environment"])
-with open({here!r} + "/legacy.jsonl", "a") as log:
+with open(here / "legacy.jsonl", "a") as log:
     log.write(json.dumps({{
-        "argv": sys.argv[1:],
+        "argv": argv,
         "mode": stat.S_IMODE(capture.stat().st_mode),
+        "folder": stat.S_IMODE(capture.parent.stat().st_mode),
+        "marked": (capture.parent / "operation.json").is_file(),
         "names": sorted(json.loads(capture.read_text())),
     }}) + "\\n")
-if "--inspect" in sys.argv:
+if "--inspect" in argv:
     print(json.dumps({{"ok": True, "revision": 7}}))
-elif "--resume" in sys.argv:
-    print(json.dumps({{"ok": True, "status": "reconciled"}}))
-else:
-    data.mkdir()
-    (data / "import-intent.json").write_text(json.dumps({{"source_revision": 7}}))
+    sys.exit()
+with sqlite3.connect(options["--database"]) as used:
+    used.execute("DELETE FROM overrides")
+data.mkdir()
+if (here / "stop").exists():
+    (here / "stop").unlink()
+    (here / "stopped").touch()
+    time.sleep(30)
+(data / "import-intent.json").write_text("{{}}")
+if (here / "fail").exists():
+    (here / "fail").unlink()
     print(json.dumps({{"ok": False, "partial": True, "error_category": "write_unconfirmed"}}))
     sys.exit(1)
+(data / "model_profiles.toml").write_text("")
+result = {{"ok": True, "status": "reconciled"}}
+(data / "reconciliation.json").write_text(json.dumps(result))
+print(json.dumps(result))
 """
+MIGRATE = ["admin", "model", "migrate-legacy"]
 
 
-def test_migrate_legacy_resumes_and_leaves_no_captured_environment(tmp_path, monkeypatch, capfd):
+@pytest.fixture
+def legacy(tmp_path, monkeypatch):
+    """A stopped old installation, and a stand-in importer that retires a row of the database it is given."""
     binary = tmp_path / "legacy-core"
     binary.write_text(LEGACY_CORE.format(python=sys.executable, here=str(tmp_path)))
-    binary.chmod(0o755)
-    folder = tmp_path / "webui-config"
-    folder.mkdir()
-    monkeypatch.setenv("YUKI_CORE_BIN", str(binary))
-    monkeypatch.setenv("LLM_API_KEY", SECRET)
-    monkeypatch.setenv("YUKI_CONTROL_CREDENTIAL", CREDENTIAL)
-    capture = folder / ".yuki-core-models.environment.json"
-    migrate = ["admin", "model", "migrate-legacy"]
-    assert main(migrate) == 1
-    assert json.loads(capfd.readouterr().out)["partial"] is True and capture.exists()
-    assert main(migrate) == 0
-    output = capfd.readouterr()
-    destination = folder / "yuki-core-models"
-    assert json.loads(output.out) == {"ok": True, "status": "reconciled", "destination": str(destination)}
-    assert not capture.exists()
-    runs = [json.loads(line) for line in (tmp_path / "legacy.jsonl").read_text().splitlines()]
-    assert [[item for item in run["argv"] if item in ("--inspect", "--resume", "--revision=7")] for run in runs] == [
-        ["--inspect"],
-        ["--revision=7"],
-        ["--revision=7", "--resume"],
-    ]
-    for run in runs:
-        assert run["mode"] == 0o600 and "LLM_API_KEY" in run["names"]
-        assert "YUKI_CONTROL_CREDENTIAL" not in run["names"] and SECRET not in " ".join(run["argv"])
-    assert SECRET not in output.out + output.err
-    assert main(migrate) == 1
-    assert json.loads(capfd.readouterr().out)["error_category"] == "destination_exists"
-
-
-def test_migrate_legacy_works_on_a_copy_and_captures_only_model_settings(tmp_path, monkeypatch, capfd):
-    binary = tmp_path / "legacy-core"
-    # This one also retires a row of the database it is given, and leaves the importer's final record.
-    retire = """import sqlite3
-used = sqlite3.connect(options["--database"])
-if "--resume" in sys.argv:
-    used.execute("DELETE FROM overrides"); used.commit()
-    (data / "reconciliation.json").write_text(json.dumps({{"ok": True, "status": "reconciled"}}))
-if "--inspect" in sys.argv:"""
-    body = LEGACY_CORE.replace('if "--inspect" in sys.argv:', retire, 1)
-    binary.write_text(body.format(python=sys.executable, here=str(tmp_path)))
     binary.chmod(0o755)
     folder, database = tmp_path / "webui-config", tmp_path / "old.db"
     folder.mkdir()
@@ -1237,47 +1204,154 @@ if "--inspect" in sys.argv:"""
         db.executescript("CREATE TABLE overrides(id INTEGER); INSERT INTO overrides VALUES(1);")
     monkeypatch.setenv("YUKI_CORE_BIN", str(binary))
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{database}")
+    monkeypatch.setenv("YUKI_CONTROL_CREDENTIAL", CREDENTIAL)
     for name in ("LLM_API_KEY", "MY_PROVIDER_KEY", "UNRELATED_SECRET"):
         monkeypatch.setenv(name, SECRET)
-    migrate = ["admin", "model", "migrate-legacy"]
-    capture = folder / ".yuki-core-models.environment.json"
-
-    # A file at that name that this command did not leave stays, and nothing is imported.
-    capture.write_text("someone else's")
-    capture.chmod(0o644)
-    assert main(migrate) == 1
-    assert json.loads(capfd.readouterr().out)["error_category"] == "foreign_import_file"
-    assert capture.read_text() == "someone else's"
-    capture.unlink()
-
-    with open(f"{database}.application.lock", "ab") as running:
-        fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert main(migrate) == 1
-    assert json.loads(capfd.readouterr().out)["error_category"] == "application_active"
-    assert not list(folder.glob(".yuki-core-models.*"))
-
     before = database.read_bytes()
-    assert main(migrate) == 1
-    assert main(migrate) == 0
-    capfd.readouterr()
-    runs = [json.loads(line) for line in (tmp_path / "legacy.jsonl").read_text().splitlines()]
-    assert len(runs) == 3
+    yield folder
+    assert database.read_bytes() == before, "the original database is never written"
+
+
+def legacy_runs(folder):
+    return [json.loads(line) for line in (folder.parent / "legacy.jsonl").read_text().splitlines()]
+
+
+def left(folder):
+    return sorted(path.name for path in folder.iterdir())
+
+
+def test_migrate_legacy_starts_again_after_a_failure_and_leaves_no_captured_environment(legacy, capfd):
+    (legacy.parent / "fail").touch()
+    assert main(MIGRATE) == 1
+    assert json.loads(capfd.readouterr().out)["partial"] is True
+    # Neither the keys nor half a result stay behind: the next run needs only the originals.
+    assert left(legacy) == ["model_profiles.toml"]
+    assert main(MIGRATE) == 0
+    output = capfd.readouterr()
+    destination = legacy / "yuki-core-models"
+    assert json.loads(output.out) == {"ok": True, "status": "reconciled", "destination": str(destination)}
+    assert left(legacy) == ["model_profiles.toml", "yuki-core-models"]
+    runs = legacy_runs(legacy)
+    assert [[item for item in run["argv"] if item in ("--inspect", "--revision=7")] for run in runs] == [
+        ["--inspect"],
+        ["--revision=7"],
+    ] * 2
     for run in runs:
-        assert {"LLM_API_KEY", "MY_PROVIDER_KEY"} <= set(run["names"]) and "UNRELATED_SECRET" not in run["names"]
-        assert f"--database={database}" not in run["argv"]
-    assert database.read_bytes() == before
-    assert not list(folder.glob(".yuki-core-models.*"))
-    assert main(migrate) == 0
+        assert (run["mode"], run["folder"], run["marked"]) == (0o600, 0o700, True)
+        assert {"LLM_API_KEY", "MY_PROVIDER_KEY"} <= set(run["names"])
+        assert not {"YUKI_CONTROL_CREDENTIAL", "UNRELATED_SECRET"} & set(run["names"])
+        assert SECRET not in " ".join(run["argv"])
+        assert f"--database={legacy.parent / 'old.db'}" not in run["argv"]
+    assert SECRET not in output.out + output.err
+    assert main(MIGRATE) == 0
     assert json.loads(capfd.readouterr().out)["replayed"] is True
+    (destination / "reconciliation.json").unlink()
+    assert main(MIGRATE) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "destination_exists"
 
 
-def test_migrate_legacy_leaves_no_capture_when_the_program_cannot_start(tmp_path, monkeypatch, capfd):
-    (tmp_path / "webui-config").mkdir()
-    monkeypatch.setenv("YUKI_CORE_BIN", str(tmp_path / "missing"))
-    monkeypatch.setenv("LLM_API_KEY", SECRET)
+def test_migrate_legacy_continues_after_it_was_killed(legacy, capfd):
+    # Killed after the destination was made and before anything was in it, which the program cannot resume.
+    (legacy.parent / "stop").touch()
+    code = "import sys; from yuki.__main__ import main; sys.exit(main(sys.argv[1:]))"
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, *MIGRATE],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
+        stdout=subprocess.DEVNULL,
+        start_new_session=True,
+    )
     try:
-        code = main(["admin", "model", "migrate-legacy"])
+        deadline = time.monotonic() + 20
+        while not (legacy.parent / "stopped").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        # A second one meanwhile changes nothing of the first.
+        assert main(MIGRATE) == 1
+        assert json.loads(capfd.readouterr().out)["error_category"] == "import_active"
+        assert (legacy / ".yuki-core-models.import" / "environment.json").is_file()
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+    assert ".yuki-core-models.import" in left(legacy)
+    assert main(MIGRATE) == 0
+    assert left(legacy) == ["model_profiles.toml", "yuki-core-models"]
+
+
+def test_migrate_legacy_finishes_a_cleanup_that_was_interrupted(legacy, capfd):
+    from yuki import deployment_cli
+
+    assert main(MIGRATE) == 0
+    work = legacy / ".yuki-core-models.import"
+    deployment_cli._begin(work)
+    (work / "environment.json").write_text(SECRET)
+    # One that was not named yet.
+    deployment_cli._begin(legacy / ".yuki-core-models.import-unused")
+    capfd.readouterr()
+    assert main(MIGRATE) == 0
+    assert json.loads(capfd.readouterr().out)["replayed"] is True
+    assert left(legacy) == ["model_profiles.toml", "yuki-core-models"]
+
+
+def test_migrate_legacy_removes_nothing_it_did_not_make(legacy, capfd):
+    work = legacy / ".yuki-core-models.import"
+    work.mkdir(0o700)
+    (work / "notes").write_text("someone else's")
+    assert main(MIGRATE) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "foreign_import_file"
+    assert left(work) == ["notes"] and "yuki-core-models" not in left(legacy)
+
+
+def test_migrate_legacy_needs_a_stopped_installation_and_a_copy_of_its_database(legacy, monkeypatch, capfd):
+    from yuki import deployment_cli
+
+    with open(legacy.parent / "old.db.application.lock", "ab") as running:
+        fcntl.flock(running, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert main(MIGRATE) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "application_active"
+
+    def unsupported(*_):
+        raise OSError(errno.ENOTSUP, "unsupported")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(fcntl, "flock", unsupported)
+        assert main(MIGRATE) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "import_active"
+
+    def full(*_):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(deployment_cli, "_copy_stopped", full)
+        assert main(MIGRATE) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "legacy_database_unreadable"
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///absent.db")
+    assert main(MIGRATE) == 1
+    assert json.loads(capfd.readouterr().out)["error_category"] == "legacy_database_missing"
+    assert left(legacy) == ["model_profiles.toml"] and not (legacy.parent / "legacy.jsonl").exists()
+
+
+def test_migrate_legacy_leaves_no_capture_when_the_program_cannot_start(legacy, monkeypatch, capfd):
+    monkeypatch.setenv("YUKI_CORE_BIN", str(legacy.parent / "missing"))
+    try:
+        code = main(MIGRATE)
     except (RuntimeError, SystemExit):
         code = 1
     assert code != 0 and SECRET not in capfd.readouterr().out
-    assert not list((tmp_path / "webui-config").iterdir())
+    assert left(legacy) == ["model_profiles.toml"]
+
+
+def test_the_credential_follows_no_redirect(host, monkeypatch, capsys):
+    other = Host()
+    try:
+        host.redirect = other.url + "/admin/v1/health"
+        assert main(["admin", "health"]) == 1
+        assert len(host.requests) == 1 and not other.requests
+        assert CREDENTIAL not in "".join(capsys.readouterr())
+    finally:
+        other.server.shutdown()
+        other.server.server_close()
+
+
+def test_a_reply_under_a_path_the_core_lacks_fails(core):
+    with pytest.raises(AssertionError, match="no command"):
+        core.reply("operator", "resident", "render", value={})

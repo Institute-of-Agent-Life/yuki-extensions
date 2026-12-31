@@ -240,13 +240,25 @@ def configure_scene(work, setup, tree):
     answers = {"protocol": "chat_completions", "base_url": "https://api.example/v1", "api_key": "fixture-secret-key",
                "model": "local-test-model"}
 
+    # yuki-core reads the files before they are written; this one says what `report` says and sends no request.
+    core, report = work / ("core.cmd" if os.name == "nt" else "core.sh"), work / "core-report.json"
+    core.write_text(f'@if not "%3"=="check-install" exit 1\n@type "{report}"\n' if os.name == "nt" else
+                    f'#!/bin/sh\n[ "$3" = check-install ] || exit 1\ncat > /dev/null\ncat "{report}"\n',
+                    encoding="utf-8")
+    core.chmod(0o700)
+
     def configure(body, code=0):
-        return setup("desktop-configure", "--deployment-root", place, body=body, code=code)
+        return setup("desktop-configure", "--deployment-root", place, body=body, code=code,
+                     env={"YUKI_CORE_BIN": str(core)})
 
     for wrong in ({"base_url": "http://user:fixture-secret@host.docker.internal:12345/v1"},
                   {"protocol": "fixture-secret"}, {"extra": 1}):
         configure({**answers, **wrong}, code=1)
         assert tree(place) == bundle
+    configure(answers, code=1)
+    report.write_text('{"ok":false,"file":"models","field":"api_key"}', encoding="utf-8")
+    assert "api_key" in configure(answers, code=1).stderr and tree(place) == bundle
+    report.write_text('{"ok":true}', encoding="utf-8")
     first = json.loads(configure(answers).stdout)
     assert first == {"configured": True, "version": "4.2.1", "connection_check": None}
     saved = tree(place)
