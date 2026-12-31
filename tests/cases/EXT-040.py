@@ -1,4 +1,5 @@
 """Run the installer against independently pinned, signed, clean producer packages."""
+import contextlib
 import hashlib
 import json
 import os
@@ -6,7 +7,9 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import socket
 import subprocess
+import threading
 import time
 import tomllib
 from urllib.request import build_opener, ProxyHandler
@@ -193,7 +196,7 @@ def deployment(root, output, binary=None):
         return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
     scenes = {}
-    for scene in (platforms_scene, configure_scene):
+    for scene in (platforms_scene, configure_scene, environment_scene):
         scenes[scene.__name__.removesuffix("_scene")] = scene(work, setup, tree)
     return "setup-deployment.json", {"status": "PASS", "scenes": scenes}
 
@@ -258,3 +261,51 @@ def configure_scene(work, setup, tree):
     again = json.loads(configure({**answers, "model": "must-not-replace-existing"}).stdout)
     assert again["preserved"] is True and tree(place) == edited
     return {"first": first, "again": again, "written": sorted(set(saved) - set(bundle))}
+
+
+def environment_scene(work, setup, tree):
+    if os.name == "nt":
+        assert json.loads(setup("environment-check", code=1).stdout) == {"ok": False, "error": "linux_host_required"}
+        return {"status": "not_run", "reason": "The Manager's Unix socket is on Linux"}
+    place = work / "environment"
+    (place / "workspace").mkdir(parents=True)
+    env = {"SANDBOX_SOCKET": "m.sock", "YUKI_RUNTIME_UID": str(os.geteuid())}
+
+    def ask(*args, reply=None, code=0, **more):
+        """One check, and what the Manager's socket received."""
+        seen = []
+        if reply is None:
+            return json.loads(setup("environment-check", "--deployment-root", place, *args, env={**env, **more},
+                                    code=code).stdout), seen
+        with socket.socket(socket.AF_UNIX) as server:
+            with contextlib.chdir(place):  # A socket's path is limited to about 100 bytes.
+                Path("m.sock").unlink(missing_ok=True)
+                server.bind("m.sock")
+            server.listen()
+            server.settimeout(60)
+
+            def serve():
+                connection, _ = server.accept()
+                with connection, connection.makefile("rwb") as stream:
+                    seen.append(json.loads(stream.readline()))
+                    stream.write(json.dumps(reply).encode() + b"\n")
+
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            result, _ = ask(*args, code=code, **more)
+            worker.join(60)
+        return result, seen
+
+    assert ask(code=1, YUKI_RUNTIME_UID=str(os.geteuid() + 1))[0]["error"] == "bot_uid_required"
+    assert ask(code=1)[0]["error"] == "artifact_lock_not_writable"
+    (place / "workspace/.artifact.lock").touch()
+    ready, seen = ask(reply={"ready": True, "workspace": "/workspace", "private_task": "not-public"})
+    assert ready == {"ok": True, "uid": os.geteuid(), "manager": "connected", "workspace": "/workspace"}
+    assert seen == [{"method": "environment_status", "args": {}, "request_id": "deployment-environment_status"}]
+    assert ask(code=1)[0] == {"ok": False, "error": "manager_connection_failed"}  # the socket file is stale now
+    waiting, _ = ask(reply={"ready": False, "workspace": "/workspace"}, code=1)
+    assert waiting["error"] == "persistent_environment_not_ready"
+    network, seen = ask("--network", "--url", "https://example.org/", reply={"stage": "ok", "status": 200})
+    assert network["stage"] == "ok" and seen[0]["args"] == {"url": "https://example.org/"}
+    ask("--network", reply={"stage": "dns"}, code=1)
+    return {"ready": ready, "waiting": waiting, "network": network}

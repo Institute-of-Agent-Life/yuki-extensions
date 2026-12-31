@@ -4,6 +4,8 @@
 //! No message carries a value from .env, stdin or a secret file.
 mod desktop;
 mod environment;
+#[cfg(unix)]
+mod manager;
 mod platforms;
 use crate::Error;
 use serde_json::Value;
@@ -40,6 +42,8 @@ const SWITCHES: [&str; 4] = ["--no-color", "--json", "--disable", "--network"];
 struct Options {
     action: String,
     root: PathBuf,
+    network: bool,
+    url: String,
 }
 
 /// Whether these arguments are upstream's `yuki setup` ones. Like upstream, no action means
@@ -85,6 +89,8 @@ fn parse(args: &[String]) -> Result<Options, Error> {
     Ok(Options {
         action: action.unwrap_or_else(|| "configure".into()),
         root,
+        network: switches.contains("--network"),
+        url: values.remove("--url").unwrap_or_default(),
     })
 }
 
@@ -101,6 +107,52 @@ fn stdin() -> Result<String, Error> {
     Ok(input)
 }
 
+/// A deployment setting: this process's environment first, then the root's own .env.
+fn setting(root: &Path, name: &str, fallback: &str) -> Result<String, Error> {
+    let mut value = process(name).unwrap_or_default();
+    if value.trim().is_empty() && root.join(".env").is_file() {
+        value = environment::Document::load(root)?
+            .values()
+            .get(name)
+            .to_owned();
+    }
+    Ok(match value.trim() {
+        "" => fallback.to_owned(),
+        value => value.to_owned(),
+    })
+}
+
+#[cfg(unix)]
+fn environment_check(options: &Options) -> Result<i32, Error> {
+    use std::time::Duration;
+    let root = &options.root;
+    let socket = setting(root, "SANDBOX_SOCKET", "/run/yuki-sandbox/manager.sock")?;
+    let store = setting(root, "WORKSPACE_DIRECTORY", "workspace")?;
+    let uid = setting(root, "YUKI_RUNTIME_UID", "10001")?
+        .parse::<u32>()
+        .map_err(|_| "YUKI_RUNTIME_UID is not a user id")?;
+    // Relative settings are relative to the deployment, as upstream reads them.
+    env::set_current_dir(root)?;
+    let (result, passed) = if options.network {
+        let result = manager::network(Path::new(&socket), &options.url, Duration::from_secs(90));
+        let passed = result["stage"] == "ok";
+        (result, passed)
+    } else {
+        let limit = Duration::from_secs(7);
+        let result = manager::check(Path::new(&socket), Path::new(&store), uid, limit);
+        let passed = result["ok"] == true;
+        (result, passed)
+    };
+    println!("{result}");
+    Ok(i32::from(!passed))
+}
+
+#[cfg(not(unix))]
+fn environment_check(_: &Options) -> Result<i32, Error> {
+    println!(r#"{{"ok":false,"error":"linux_host_required"}}"#);
+    Ok(1)
+}
+
 fn act(options: &Options) -> Result<i32, Error> {
     let done = |value: Value| {
         println!("{value}");
@@ -108,6 +160,7 @@ fn act(options: &Options) -> Result<i32, Error> {
     };
     match options.action.as_str() {
         "desktop-configure" => done(desktop::configure(&options.root, &stdin()?)?),
+        "environment-check" => environment_check(options),
         "platforms-migrate" => done(platforms::migrate(&options.root, &process)?),
         "snowluma" => Err("setup snowluma belongs to yuki-core; nothing was changed".into()),
         action => Err(format!(
