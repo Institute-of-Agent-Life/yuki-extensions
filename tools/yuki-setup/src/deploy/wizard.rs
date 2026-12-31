@@ -762,7 +762,7 @@ fn review(
         if names.is_empty() {
             "未启用"
         } else {
-            &names
+            names.as_str()
         }
     ));
     if !ui.confirm("确认写入以上配置？", false)? {

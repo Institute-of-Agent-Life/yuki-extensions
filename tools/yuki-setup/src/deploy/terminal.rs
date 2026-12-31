@@ -299,7 +299,11 @@ impl<'a> Terminal<'a> {
         }
         loop {
             let answer = self.read(&format!("请选择 [{default}]: "), false)?;
-            let wanted = if answer.is_empty() { default } else { &answer };
+            let wanted = if answer.is_empty() {
+                default
+            } else {
+                answer.as_str()
+            };
             let found = choices.iter().enumerate().position(|(index, (value, _))| {
                 *value == wanted || (index + 1).to_string() == wanted
             });
