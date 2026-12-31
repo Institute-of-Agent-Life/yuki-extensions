@@ -383,30 +383,39 @@ impl Document {
         values
     }
 
-    /// The first installation's file: every update, without the retired role settings.
-    pub(super) fn merge(&self, updates: &Values) -> Result<String, Error> {
-        self.render(updates, &RETIRED)
+    /// The first installation's file: every update, without the retired role settings. The `fixed` ones are
+    /// decided here, so none of them goes on being made of another setting, which may change with this.
+    pub(super) fn merge(&self, updates: &Values, fixed: &[&str]) -> Result<String, Error> {
+        self.render(updates, &RETIRED, fixed)
     }
 
     /// The same file with one setting given a value. Every other entry stays.
     pub(super) fn with(&self, name: &str, value: &str) -> Result<String, Error> {
         let mut updates = Values::default();
         updates.set(name, value);
-        self.render(&updates, &[])
+        self.render(&updates, &[], &[])
     }
 
     /// An entry whose name differs in case only is another setting, and stays. A file with an open quote
     /// is not edited: nobody knows what its writer meant to be the value.
-    fn render(&self, wanted: &Values, dropped: &[&str]) -> Result<String, Error> {
+    fn render(&self, wanted: &Values, dropped: &[&str], fixed: &[&str]) -> Result<String, Error> {
         if self.entries.iter().any(|entry| entry.open) {
             return Err(OPEN.into());
         }
         let current = self.values();
+        let made_of_another = |name: &str| {
+            let made = |value: &Option<String>| value.as_ref().is_some_and(|v| v.contains("${"));
+            let mut entries = self.entries.iter();
+            entries.any(|entry| entry.key.as_deref() == Some(name) && made(&entry.value))
+        };
         // A line that already says it stays as it is written.
         let updates: Vec<_> = wanted
             .iter()
             .filter(|(name, _)| !among(&RETIRED, name))
-            .filter(|update| !current.iter().any(|known| known == *update))
+            .filter(|update| {
+                !current.iter().any(|known| known == *update)
+                    || fixed.contains(&update.0) && made_of_another(update.0)
+            })
             .collect();
         let line = |name: &str, value: &str| {
             encode(value).ok_or_else(|| format!("{name} 的值无法写入 .env；未做任何修改"))
@@ -514,9 +523,24 @@ mod tests {
         updates.set("A", "two words");
         updates.set("NEW", "9");
         assert_eq!(
-            Document::new(source).merge(&updates).unwrap(),
+            Document::new(source).merge(&updates, &[]).unwrap(),
             "# note\nA=\"two words\"  # why\n export B=2\nUNKNOWN='x y'\n\nNEW=9\n"
         );
+    }
+
+    #[test]
+    fn a_fixed_setting_does_not_change_with_another() {
+        let document = Document::new(
+            "LLM_MODEL=old\nLLM_BASE_URL=https://a.test/${LLM_MODEL}\nMINE=${LLM_MODEL}!\n",
+        );
+        let mut values = document.values();
+        values.set("LLM_MODEL", "new");
+        let new = document.merge(&values, &["LLM_BASE_URL", "LLM_MODEL"]);
+        let new = Document::new(&new.unwrap()).values();
+        assert_eq!(new.get("LLM_MODEL"), "new");
+        assert_eq!(new.get("LLM_BASE_URL"), "https://a.test/old");
+        // The person's own line follows, as it is written.
+        assert_eq!(new.get("MINE"), "new!");
     }
 
     #[test]
@@ -534,7 +558,7 @@ mod tests {
         let mut updates = Values::default();
         updates.set("A", "2");
         assert_eq!(
-            document.merge(&updates).unwrap(),
+            document.merge(&updates, &[]).unwrap(),
             source
                 .replace("A=1\n", "A=2\n")
                 .replace("SYSTEM_PROMPT=mine\n", "")
@@ -552,7 +576,7 @@ mod tests {
         let mut values = document.values();
         values.set("SOUL_FILE", "character/SOUL.md");
         assert_eq!(
-            document.merge(&values).unwrap(),
+            document.merge(&values, &[]).unwrap(),
             "# operator notes\nCUSTOM_EXTENSION=keep\n\nSOUL_FILE=character/SOUL.md\n"
         );
     }
