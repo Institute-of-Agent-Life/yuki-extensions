@@ -82,7 +82,7 @@ struct Draft {
     decided: BTreeSet<&'static str>,
     protocol: String,
     auxiliary: bool,
-    plugins: Option<Vec<String>>,
+    plugins: Option<plugins::Choice>,
     platforms: BTreeMap<&'static str, platforms::Change>,
     /// None for a first installation.
     saved: Option<Saved>,
@@ -402,17 +402,23 @@ fn vision(ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     absolute("Vision Base URL", &base)
 }
 
-/// What is known of the plugins. A choice that is not applied yet counts before what the Host has.
-fn plugin_states(place: &Place) -> Result<plugins::States, Stop> {
-    if let Some(chosen) = plugins::chosen(place.root)? {
+/// What is known of the offered plugins. A choice that is not applied yet counts before what the Host has.
+fn plugin_states(
+    place: &Place,
+    offers: &[plugins::Offer],
+    saved: Option<&[u8]>,
+) -> Result<plugins::States, Stop> {
+    let chosen = plugins::chosen(saved)?;
+    if offers.iter().all(|offer| chosen.contains_key(&offer.id)) {
         return Ok(chosen);
     }
-    (place.plugins)().map_err(|error| {
-        let error = format!(
+    let mut states = (place.plugins)().map_err(|error| {
+        format!(
             "无法读取当前插件批准状态；未执行任何插件状态变更（{error}）。插件状态由运行中的 Bot 给出：先启动它，再在 Bot 容器里运行向导"
-        );
-        error.into()
-    })
+        )
+    })?;
+    states.extend(chosen);
+    Ok(states)
 }
 
 fn plugin(place: &Place, ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
@@ -424,38 +430,56 @@ fn plugin(place: &Place, ui: &mut Terminal, draft: &mut Draft) -> Result<(), Sto
     draft.switch("PLUGIN_SYSTEM_ENABLED", enabled);
     let first = draft.saved.is_none();
     draft.plugins = None;
+    let offers = plugins::offered(place.root)?;
+    let mut choice = plugins::Choice::from(change::now(place.root, plugins::PENDING)?);
     if !enabled {
-        // The plugins of a deployment that is set up are all switched off.
-        draft.plugins = (!first).then(Vec::new);
+        // The added plugins of a deployment that is set up are all switched off.
+        if !first && !offers.is_empty() {
+            for offer in offers {
+                choice.decide(offer, false);
+            }
+            draft.plugins = Some(choice);
+        }
         return Ok(());
     }
     let (valid, invalid) = plugins::found(place.root)?;
     for name in invalid {
         ui.warning(&format!("跳过无效插件目录：{name}"));
     }
-    if valid.is_empty() {
-        ui.disabled("没有发现可批准的插件");
+    for manifest in &valid {
+        if !offers.iter().any(|offer| offer.id == manifest.id) {
+            ui.info(&format!(
+                "Host 不会列出 plugins/{}：它只运行 data/yuki.toml 的 [[plugins]] 声明的插件",
+                manifest.id
+            ));
+        }
     }
-    let states = if first || valid.is_empty() {
+    if offers.is_empty() {
+        ui.disabled("没有发现可批准的插件");
+        return Ok(());
+    }
+    let states = if first {
         plugins::States::new()
     } else {
-        plugin_states(place)?
+        plugin_states(place, &offers, choice.before.as_deref())?
     };
-    let mut selected = Vec::new();
-    for manifest in valid {
-        let requested: BTreeSet<&str> = manifest.permissions.iter().map(String::as_str).collect();
-        let state = states.get(&manifest.id);
-        let holds = state.is_some_and(|state| state.holds(&requested));
-        let requested: Vec<&str> = requested.into_iter().collect();
+    for offer in offers {
+        let state = states.get(&offer.id);
+        let holds = state.is_some_and(|state| state.holds(&offer.permissions));
+        let requested: Vec<&str> = offer.permissions.iter().map(String::as_str).collect();
         let permissions = if requested.is_empty() {
             "无额外权限".to_owned()
         } else {
             requested.join(", ")
         };
-        ui.line(&format!(
-            "插件：{} {} ({})",
-            manifest.name, manifest.version, manifest.id
-        ));
+        let known = valid.iter().find(|manifest| manifest.id == offer.id);
+        ui.line(&match known {
+            Some(manifest) => format!(
+                "插件：{} {} ({})",
+                manifest.name, manifest.version, manifest.id
+            ),
+            None => format!("插件：{}", offer.id),
+        });
         ui.line(&format!("  请求权限：{permissions}"));
         ui.line(if holds {
             "  当前状态：已批准并启用"
@@ -471,11 +495,9 @@ fn plugin(place: &Place, ui: &mut Terminal, draft: &mut Draft) -> Result<(), Sto
             ("disable", "关闭"),
         ];
         let chosen = ui.choose("  本次处理", &choices, "keep")?;
-        if chosen == 1 || chosen == 0 && holds {
-            selected.push(manifest.id);
-        }
+        choice.decide(offer, chosen == 1 || chosen == 0 && holds);
     }
-    draft.plugins = Some(selected);
+    draft.plugins = Some(choice);
     Ok(())
 }
 
@@ -775,7 +797,8 @@ fn summary(ui: &mut Terminal, draft: &Draft) {
     if web_on && !draft.can_search() {
         ui.warning(NO_SEARCH);
     }
-    if let Some(selected) = &draft.plugins {
+    if let Some(choice) = &draft.plugins {
+        let selected = choice.selected();
         let selected = if selected.is_empty() {
             "全部关闭".to_owned()
         } else {
@@ -877,12 +900,12 @@ const CONTRACT: &str = "Settings、模型路由和本地配置合同有效";
 const PERSONA: &str =
     "人格原件：character/SOUL.md；已存在则保留，缺失时在确认后从 config/SOUL.md 初始化。";
 
-/// The choice of plugins as `apply-pending` finds it.
-fn chosen(root: &Path, selected: &[String]) -> Result<change::File, Error> {
+/// The choice of plugins as `apply-pending` finds it, in place of the one its page began with.
+fn chosen(choice: &plugins::Choice) -> Result<change::File, Error> {
     Ok(change::File {
         name: plugins::PENDING.into(),
-        before: change::now(root, plugins::PENDING)?,
-        after: plugins::pending(selected)?.into_bytes(),
+        before: choice.before.clone(),
+        after: choice.pending()?.into_bytes(),
         mode: 0o644,
         backed: true,
     })
@@ -919,8 +942,8 @@ fn amend(
     if profiles(&revision.values).contains("snowluma") {
         check_gateway(&revision.values)?;
     }
-    if let Some(selected) = &draft.plugins {
-        files.push(chosen(root, selected)?);
+    if let Some(choice) = &draft.plugins {
+        files.push(chosen(choice)?);
     }
     if revision.restarts() {
         files.push(change::File {
@@ -956,6 +979,10 @@ fn amend(
     files.extend(revision.files);
     let backup = change::commit(root, &files).map_err(|trouble| match trouble {
         change::Trouble::Failed(reason) => Stop::Failed(reason),
+        // Its page was answered from it.
+        change::Trouble::Moved(name) if name == plugins::PENDING => Stop::Failed(format!(
+            "{name} 已被其他入口修改，本次没有写入任何配置；请重新运行向导"
+        )),
         // Asked again, from what is there now.
         change::Trouble::Moved(name) => {
             let name = if name.ends_with("model_profiles.toml") {
@@ -1009,8 +1036,8 @@ fn review(
     }
     let mut more = platforms.files(root)?;
     // Without a choice an earlier one stays, as upstream leaves it.
-    if let Some(selected) = &draft.plugins {
-        more.push(chosen(root, selected)?);
+    if let Some(choice) = &draft.plugins {
+        more.push(chosen(choice)?);
     }
     ui.success(CONTRACT);
     ui.info(PERSONA);
@@ -1544,6 +1571,19 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         let manifest = "id = \"monitor\"\nname = \"Monitor\"\nversion = \"1.0.0\"\ndescription = \"d\"\nentrypoint = \"m:P\"\nplugin_api = \"10.0\"\nyuki_requires = \">=4.0.0,<5.0\"\npermissions = [\"web.read\"]\n";
         fs::write(folder.join("plugin.toml"), manifest).unwrap();
+        let settings = read(root, "data/yuki.toml");
+        let declare = |grants: &str| {
+            let declared = format!(
+                "{settings}\n[[plugins]]\nid = \"monitor\"\nnamespace = \"mine.monitor\"\nprogram = \"p\"\ngrants = {grants}\n"
+            );
+            fs::write(root.join("data/yuki.toml"), declared).unwrap();
+        };
+        // The Host runs no folder that its settings do not name, so there is nothing to approve.
+        let done = told(root, &["plugin", "y", "y"]);
+        assert_eq!(done.code, 0, "{}", done.output);
+        assert!(done.output.contains("Host 不会列出 plugins/monitor"));
+        assert!(!root.join(plugins::PENDING).exists());
+        declare("[\"web.read\"]");
         let pending = || -> Value { serde_json::from_str(&read(root, plugins::PENDING)).unwrap() };
         let done = told(root, &["plugin", "y", "", "y"]);
         assert_eq!(done.code, 0, "{}", done.output);
@@ -1556,11 +1596,7 @@ mod tests {
 
         // The Host approved less than the manifest asks for now.
         fs::remove_file(root.join(plugins::PENDING)).unwrap();
-        fs::write(
-            folder.join("plugin.toml"),
-            manifest.replace("[\"web.read\"]", "[\"web.read\", \"web.search\"]"),
-        )
-        .unwrap();
+        declare("[\"web.read\", \"web.search\"]");
         let done = told(root, &["plugin", "y", "", "y"]);
         assert!(done.output.contains("! 插件权限或 Manifest 已变化"));
         assert_eq!(pending()["selected_plugins"], json!([]));
@@ -1898,6 +1934,12 @@ mod tests {
             "id = \"monitor\"\nname = \"Monitor\"\nversion = \"1.0.0\"\ndescription = \"d\"\nentrypoint = \"m:P\"\nplugin_api = \"10.0\"\nyuki_requires = \">=4.0.0,<5.0\"\npermissions = [\"web.read\"]\n",
         )
         .unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        fs::write(
+            root.join("data/yuki.toml"),
+            "[[plugins]]\nid = \"monitor\"\nnamespace = \"mine.monitor\"\nprogram = \"p\"\ngrants = [\"web.read\"]\n",
+        )
+        .unwrap();
         let answers = [
             "qwen", "", "main", "y", "y", "small", "y", "", "", "native", "n", "y", "enable", "y",
             "UTC", "n", "", "", "", "y",
@@ -1908,10 +1950,11 @@ mod tests {
         assert!(done.output.contains("yuki setup apply-pending"));
         let pending: Value =
             serde_json::from_slice(&fs::read(root.join(plugins::PENDING)).unwrap()).unwrap();
-        assert_eq!(
-            pending,
-            json!({"schema_version":1,"selected_plugins":["monitor"]})
-        );
+        assert_eq!(pending["schema_version"], 1);
+        assert_eq!(pending["selected_plugins"], json!(["monitor"]));
+        let reviewed = &pending["reviewed"]["monitor"];
+        assert_eq!(reviewed["permissions"], json!(["web.read"]));
+        assert_eq!(reviewed["manifest"].as_str().map(str::len), Some(64));
         let env = Document::load(root).unwrap().values();
         for (name, value) in [
             (

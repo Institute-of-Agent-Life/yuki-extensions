@@ -280,8 +280,6 @@ fn apply_pending(root: &Path) -> Result<String, Error> {
     let Some(changed) = changed.filter(|changed| *changed > 0) else {
         return Ok(none.into());
     };
-    let mark = b"plugin-selection-changed\n";
-    replace(&root.join(plugins::RESTART), mark, 0o644, None, &|| true)?;
     Ok(format!("✓ 已应用 {changed} 个插件的批准与启用状态"))
 }
 
