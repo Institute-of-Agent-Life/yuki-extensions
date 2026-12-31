@@ -427,11 +427,67 @@ const BUSY: &str = "另一次 yuki setup 正在修改这个部署目录；等它
 const UNLOCKABLE: &str =
     "部署目录所在的文件系统不支持加锁；未做任何修改。请把部署目录放到本机磁盘后重跑";
 
+/// Whether a name is taken. Only "not found" says that it is free: a path that cannot be looked at may
+/// be the very thing that has to be taken over.
+fn taken(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("部署目录里有无法查看的文件；未做任何修改".into()),
+    }
+}
+
+/// The working directories of upgrades that did not come to their end.
+fn unfinished(data: &Path) -> Result<bool, Error> {
+    let hidden = "data 目录无法查看；未做任何修改";
+    let items = match fs::read_dir(data) {
+        Ok(items) => items,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(hidden.into()),
+    };
+    for item in items {
+        let name = item.map_err(|_| hidden)?.file_name();
+        if name.to_string_lossy().starts_with(".python-upgrade-") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether yuki-core has to look at this deployment: deploy/start.sh asks it for the same files.
+fn concerned(root: &Path) -> Result<bool, Error> {
+    let data = root.join("data");
+    let models = setting(
+        root,
+        "MODEL_PROFILES_FILE",
+        "webui-config/model_profiles.toml",
+    )?;
+    for path in [
+        data.join("yuki.db"),
+        data.join("yuki.db.application.lock"),
+        root.join(models),
+        data.join(".python-upgrade.json"),
+    ] {
+        if taken(&path)? {
+            return Ok(true);
+        }
+    }
+    unfinished(&data)
+}
+
+/// Whether a Host has this data directory and no upgrade is open in it. Whoever keeps it busy then is that
+/// Host, which an installer that is run again finds at work.
+fn in_use(data: &Path) -> Result<bool, Error> {
+    Ok(taken(&data.join("core.sqlite"))?
+        && !unfinished(data)?
+        && (!taken(&data.join("yuki.db"))? || taken(&data.join(".python-upgrade.json"))?))
+}
+
 /// Have yuki-core take over a Python Yuki's data, or name what it cannot carry over. Its answer
 /// comes before anything is written here, and any other than a finished takeover ends the setup.
 fn take_over(root: &Path, core: &host::Core) -> Result<Option<Value>, Error> {
     let data = root.join("data");
-    if fs::symlink_metadata(data.join("yuki.db")).is_err() {
+    if !concerned(root)? {
         return Ok(None);
     }
     let settings = if root.join(".env").is_file() {
@@ -453,6 +509,7 @@ fn take_over(root: &Path, core: &host::Core) -> Result<Option<Value>, Error> {
         Some("waiting_for_the_python_bot_to_stop") => {
             Err("旧的 Python Bot 还在运行；未做任何修改。停止它后重跑".into())
         }
+        Some("data_directory_busy") if in_use(&data)? => Ok(None),
         _ => Err("yuki-core 没有完成升级；未做任何修改".into()),
     }
 }
@@ -628,6 +685,67 @@ mod tests {
             serde_json::json!({"status":"complete","accepted":"yes",
                 "arguments":format!("--data {root}/data upgrade --deployment-root {root}")})
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_core_is_asked_about_everything_the_start_script_asks_it_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempfile::tempdir().unwrap();
+        let refusing = host::Core::script(
+            work.path(),
+            "echo '{\"error\":\"asked\",\"public\":true}' >&2\nexit 1\n",
+        );
+        let deployment = |name: &str| {
+            let root = work.path().join(name);
+            fs::create_dir_all(root.join("data")).unwrap();
+            fs::write(
+                root.join(".env"),
+                "TELEGRAM_BOT_TOKEN=token\nMODEL_PROFILES_FILE=mine/models.toml\n",
+            )
+            .unwrap();
+            root
+        };
+        for (index, left) in [
+            "data/yuki.db",
+            "data/yuki.db.application.lock",
+            "data/.python-upgrade.json",
+            "data/.python-upgrade-abc/operation.json",
+            "mine/models.toml",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = deployment(&format!("left-{index}"));
+            fs::create_dir_all(root.join(left).parent().unwrap()).unwrap();
+            fs::write(root.join(left), "{}").unwrap();
+            let error = migrate(&root, &refusing).unwrap_err().to_string();
+            assert_eq!(error, "asked", "{left}");
+            assert!(!root.join("data/platforms.toml").exists(), "{left}");
+        }
+
+        // What cannot be looked at is not absent. An account no mode stops has nothing to show here.
+        let root = deployment("hidden");
+        let data = root.join("data");
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).unwrap();
+        let stopped = fs::read_dir(&data).is_err();
+        let result = migrate(&root, &refusing);
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        if stopped {
+            assert!(result.unwrap_err().to_string().contains("无法查看"));
+        }
+
+        // A Host at work is no open upgrade; one beside an unfinished upgrade is not taken for that.
+        let busy = host::Core::script(work.path(), "echo '{\"status\":\"data_directory_busy\"}'\n");
+        let root = deployment("running");
+        fs::write(root.join("data/yuki.db.application.lock"), "").unwrap();
+        assert!(migrate(&root, &busy).is_err());
+        fs::write(root.join("data/core.sqlite"), "").unwrap();
+        fs::create_dir(root.join("data/.python-upgrade-abc")).unwrap();
+        assert!(migrate(&root, &busy).is_err());
+        fs::remove_dir(root.join("data/.python-upgrade-abc")).unwrap();
+        let result = migrate(&root, &busy).unwrap();
+        assert_eq!(result["migrated"], serde_json::json!(["telegram"]));
     }
 
     #[cfg(unix)]
