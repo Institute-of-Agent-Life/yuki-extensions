@@ -143,6 +143,34 @@ async def test_forgetting_leaves_the_sticker_and_its_words_byte_for_byte(tmp_pat
         assert {path: path.read_bytes() for name in ("files", "index") for path in (root / name).iterdir()} == before
 
 
+async def test_a_sticker_on_its_way_is_dropped_when_its_message_goes_and_a_stored_one_answers_again(tmp_path):
+    from yuki.emoji.host_bridge import StickerConnection
+
+    async with environment(tmp_path) as (manager, socket):
+        connection, content = StickerConnection(socket), noise()
+        connection.send = lambda frame: None
+        digest = sha256(content).hexdigest()
+
+        async def part(bridge, offset):
+            piece = content[offset:offset + PART]
+            return await bridge.call(call("collect", platform="qq", sha256=digest, size=len(content), offset=offset,
+                                          bytes=b64encode(piece).decode(), summary=""))
+
+        bridge, files = connection.bridge, manager.files.root / "stickers/qq/files"
+        for leave in (lambda: bridge.call(call("abandon")),
+                      lambda: connection.reply("h", "forget.request", {"key": "k", "watermark": 1, "sources": [1]})):
+            assert (await part(bridge, 0))["ok"]
+            await leave()
+            assert bridge.arriving is None
+            assert await part(bridge, PART) == {"ok": False, "error": "sticker_transfer_failed"}
+        assert not files.exists()
+        identity = await collect(bridge, content)
+        last = (len(content) - 1) // PART * PART
+        for again in (bridge, StickerBridge(socket)):
+            assert (await part(again, last))["data"] == {"received": len(content), "id": identity}
+        assert len(list(files.iterdir())) == 1
+
+
 async def test_only_what_really_opens_is_offered(tmp_path):
     async with environment(tmp_path) as (_, socket):
         bridge, whole = StickerBridge(socket), noise()

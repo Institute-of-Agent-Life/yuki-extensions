@@ -1,7 +1,7 @@
 //! Resolve only Telegram's original file_id, using the authenticated Bot API.
 //! The Host owns event/slot authorization. Files are fetched beside the gateway's loop, a few at a time, and each
 //! page is answered when it is there: a slow file holds up neither a message nor another file.
-use crate::{Error, result, transport};
+use crate::{Error, PATIENCE, result, touched, transport};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,8 +14,6 @@ const IDLE: Duration = Duration::from_secs(30);
 /// Files being fetched or read at once, and all that may be asked for.
 const ACTIVE: usize = 4;
 const ASKED: usize = 32;
-/// The Host counts a gateway that does not answer as lost, so every question is answered before it does.
-const PATIENCE: Duration = Duration::from_secs(50);
 const LOCATE_SECONDS: u32 = 10;
 const FETCH_SECONDS: u32 = 40;
 
@@ -37,6 +35,16 @@ struct Transfer {
     asked: Option<(Id, usize)>,
     touched: Instant,
 }
+
+/// Every place is taken, and nothing was asked of Telegram. The same question may be put again.
+#[derive(Debug)]
+pub struct Busy;
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("too many Telegram files at once")
+    }
+}
+impl std::error::Error for Busy {}
 
 /// What became of a question that was answered later.
 pub type Answered = (Id, Result<Value, Error>);
@@ -127,7 +135,10 @@ impl Transfer {
     /// One step without waiting. True when the file is there.
     fn step(&mut self, base: &str, token: &str) -> Result<bool, Error> {
         if self.asked.is_some() && self.touched.elapsed() >= PATIENCE {
-            return Err("Telegram file took too long".into());
+            return Err(match self.stage {
+                Stage::Queued => Busy.into(),
+                _ => "Telegram file took too long".into(),
+            });
         }
         let ready = match &mut self.stage {
             Stage::Queued => true,
@@ -153,10 +164,17 @@ impl Media {
             .retain(|v| v.asked.is_some() || v.touched.elapsed() < IDLE);
     }
 
-    /// Drops every file and transfer. The questions still open are the caller's to answer.
-    pub fn clear(&mut self) -> Vec<Id> {
-        let open = self.0.drain(..);
-        open.filter_map(|v| v.asked.map(|(id, _)| id)).collect()
+    /// Drops the files and transfers of forgotten messages. The questions still open are the caller's to answer.
+    pub fn forget(&mut self, forgotten: &Value) -> Vec<Id> {
+        let mut open = Vec::new();
+        self.0.retain_mut(|v| {
+            let goes = touched(&json!([v.key["source_event"]]), forgotten);
+            if goes {
+                open.extend(v.asked.take().map(|(id, _)| id));
+            }
+            !goes
+        });
+        open
     }
 
     /// Moves every fetch on and returns the questions that now have an answer.
@@ -243,7 +261,7 @@ impl Media {
                 return Err("no such transfer".into());
             }
             if self.0.len() >= ASKED {
-                return Err("too many Telegram files at once".into());
+                return Err(Busy.into());
             }
             self.0.push(Transfer {
                 key,
@@ -284,6 +302,23 @@ mod tests {
         ] {
             assert!(file_path(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn forgetting_takes_only_the_files_of_the_forgotten_messages() {
+        let mut media = Media::default();
+        for source in [1, 2, 3] {
+            media.0.push(Transfer {
+                key: json!({"source_event":source}),
+                stage: Stage::Queued,
+                asked: Some((Id::Number(source), 1)),
+                touched: Instant::now(),
+            });
+        }
+        assert_eq!(media.forget(&json!([2, 9])), [Id::Number(2)]);
+        assert_eq!(media.0.len(), 2);
+        // One that does not say which messages is every one of them.
+        assert_eq!(media.forget(&Value::Null).len(), 2);
     }
 
     #[test]

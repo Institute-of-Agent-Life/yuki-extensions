@@ -120,6 +120,60 @@ def busy(binary, directory):
         api.server_close()
 
 
+def forgetting(binary, directory):
+    """Forgetting a message ends the sends and files that depend on it, and no other."""
+    directory.mkdir()
+    begun, release = threading.Semaphore(0), threading.Event()
+
+    class API(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            method = self.path.removeprefix("/bot101:fixture/")
+            asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if method == "getMe":
+                result = {"id": 101, "is_bot": True, "username": "OriginalBot"}
+            elif method == "getUpdates":
+                time.sleep(.05)
+                result = []
+            else:
+                begun.release()
+                release.wait(20)
+                result = {"chat": {"id": -1001}, "message_id": 23, "text": asked["text"]}
+            body = json.dumps({"ok": True, "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except ConnectionError:
+                pass
+
+    api = ThreadingHTTPServer(("127.0.0.1", 0), API)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    try:
+        with bot_process(binary, directory, api, 101, ("media.open", "forget.owner")) as (send, read):
+            # Four are with Telegram at once and two wait for a turn; each depends on its own message.
+            for number in range(1, 7):
+                send(id=number, method="gateway.dispatch_part", params={"handle": f"part-{number}", "arguments": {
+                    "route": CHAT, "part_ordinal": 0, "part": {"text": "雪"}, "sources": [number, 100]}})
+            assert all(begun.acquire(timeout=8) for _ in range(4))
+            send(id=50, method="forget.request", params={"key": "one", "watermark": 1, "sources": [2, 6]})
+            gone = {frame["id"]: frame["result"] for frame in (read(), read(), read())}
+            release.set()
+            rest = {frame["id"]: frame["result"] for frame in (read(), read(), read(), read())}
+        name = "forgetting a message ends the send that depends on it, one under way and one waiting, and no other"
+        actual = (gone.pop(50)["key"], gone, rest)
+        expected = ("one", {2: {"state": "unknown"}, 6: {"state": "failed"}}, dict.fromkeys((1, 3, 4, 5), CONFIRMED[0]))
+        assert actual == expected, (name, actual, expected)
+        return [name]
+    finally:
+        release.set()
+        api.shutdown()
+        api.server_close()
+
+
 def exercise(binary, directory):
     """The assertions that passed, and the upstream nodes they answer."""
     directory.mkdir(parents=True)
@@ -215,6 +269,7 @@ def exercise(binary, directory):
             nodes[UPSTREAM + "test_telegram_explicit_gif_file_keeps_document_upload_semantics"] = [name]
             equal("each sticker or file asked for made one platform request", len(uploads), len(FORMATS) + 1)
         passed += busy(binary, directory / "busy")
+        passed += forgetting(binary, directory / "forgetting")
         return {"assertions": passed, "nodes": nodes}
     finally:
         api.shutdown()
