@@ -311,33 +311,128 @@ def test_plugin_commands(host, capsys, tmp_path):
         ("plugin-outbox/4/retry", {"expected_revision": 1}),
     ]
     assert {"scope_type": "user", "owner_id": PERSON} in [r["query"] for r in host.requests]
-    capsys.readouterr()
-    for action in ("validate", "test", "docs"):
-        assert main(["plugin", action, "."]) == 1
+
+
+MANIFEST = """id = "com.example.small"
+name = "Small"
+version = "0.1.0"
+description = "A plugin with nothing in it"
+entrypoint = "small:Small"
+plugin_api = "10.0"
+yuki_requires = ">=4.0.0,<5.0"
+permissions = []
+"""
+PLUGIN = """from yuki_plugin_sdk.plugin import Plugin
+
+
+class Small(Plugin):
+    async def register(self, registrar):
+        {body}
+"""
+
+
+def test_local_plugin_commands_need_no_host(capsys, monkeypatch, tmp_path):
+    folder = tmp_path / "com.example.small"
+    folder.mkdir()
+    (folder / "plugin.toml").write_text(MANIFEST)
+    (folder / "small.py").write_text(PLUGIN.format(body="pass"))
+    assert main(["plugin", "validate", str(folder)]) == 0
+    assert (manifest := shown(capsys))["id"] == "com.example.small" and manifest["plugin_api"] == "10.0"
+    assert main(["plugin", "test", str(folder)]) == 0
+    report = shown(capsys)
+    checks = ["manifest", "permissions", "entrypoint", "register", "start", "stop"]
+    assert (report["passed"], report["checks"], report["error_category"]) == (True, checks, None)
+    (folder / "small.py").write_text(PLUGIN.format(body="raise ValueError"))
+    assert main(["plugin", "test", str(folder)]) == 1
+    report = shown(capsys)
+    assert (report["passed"], report["checks"], report["error_category"]) == (False, checks[:3], "ValueError")
+    (folder / "plugin.toml").write_text(MANIFEST.replace("10.0", "9.0"))
+    assert main(["plugin", "validate", str(folder)]) == 1
+    output = capsys.readouterr()
+    assert output.err and not output.out
+    made = tmp_path / "new" / "docs"
+    assert main(["plugin", "docs", str(made)]) == 0
+    assert capsys.readouterr().out == f"{made}/plugin-api-reference.md\n"
+    assert (made / "plugin-api-reference.md").read_text(encoding="utf-8").startswith("# Yuki Plugin API 10.0\n\n由 ")
+    monkeypatch.setitem(sys.modules, "yuki.plugin_host.manifest", None)
+    for action in ("validate", "test"):
+        assert main(["plugin", action, str(folder)]) == 1
         output = capsys.readouterr()
-        assert not output.out and f"yuki plugin {action} 不可用" in output.err
+        assert not output.out and f"yuki plugin {action} 不可用：没有安装 Plugin API 10.0" in output.err
 
 
-def test_model_views(host, capsys):
+def test_runtime_diagnostics_name_what_is_missing(capsys):
+    for command in ("snapshot", "memory-session"):
+        assert main(["runtime", command]) == 1
+        output = capsys.readouterr()
+        assert not output.out and f"yuki runtime {command} 不可用：Host 没有" in output.err
+
+
+def test_model_views(host, core, capsys):
+    used = {"base_url": "http://model", "model": "m2", "reasoning_effort": "high"}
+    profiles = {
+        "main": {"model_env": "MODEL", "max_retries": 1, "reasoning_effort_env": "EFFORT"},
+        "quiet": {"thinking_mode": "disabled"},
+        "loud": {"thinking_mode": "enabled"},
+        "either": {"thinking_mode": "configurable"},
+        "direct": {"thinking_enabled": False},
+    }
     host.reply(
         "GET",
         "models",
         {
             "valid": True,
-            "document": {"profiles": {"main": {"model": "m", "max_retries": 1}}, "routes": {"chat_agent": "main"}},
+            "document": {"profiles": profiles, "routes": {"chat_agent": "main", "memory_dream": "quiet"}},
             "task_requirements": {"chat_agent": ["tools"]},
-            "profile_schema": {"properties": {"model": {}, "base_url": {"default": ""}}},
-            "resolved_profiles": {"main": {"base_url": "http://model", "model": "m2"}},
+            "profile_schema": {
+                "properties": {
+                    "id": {},
+                    "base_url": {"default": ""},
+                    "model": {},
+                    "max_retries": {},
+                    "thinking_enabled": {"default": True},
+                    "reasoning_effort": {"default": "medium"},
+                    "headers": {},
+                }
+            },
+            "resolved_profiles": {name: used for name in profiles},
         },
     )
+    chain = {"chain": ["main", "spare", "last"], "healthy": None, "state": "unknown", "durable": True}
+    core.reply("operator", "profiles", "fallbacks", value={"model_fallback:chat_agent": chain})
     stats = {"invocations": 2, "total_tokens": 30, "sources": "extra"}
     host.reply("GET", "models/stats", {"summary": stats, "groups": [{"task": "chat_agent", "stats": stats}]})
     assert main(["model", "routes"]) == 0
     assert shown(capsys) == {
-        "chat_agent": {"profile_id": "main", "fallback_profile_ids": None, "required_capabilities": ["tools"]}
+        "chat_agent": {
+            "profile_id": "main",
+            "fallback_profile_ids": ["spare", "last"],
+            "required_capabilities": ["tools"],
+        },
+        "memory_dream": {"profile_id": "quiet", "fallback_profile_ids": [], "required_capabilities": []},
     }
+    chain["chain"] = ["before", "spare"]
+    core.reply("operator", "profiles", "fallbacks", value={"model_fallback:chat_agent": chain})
+    assert main(["model", "routes"]) == 0
+    assert shown(capsys)["chat_agent"]["fallback_profile_ids"] is None
     assert main(["model", "profiles"]) == 0
-    assert shown(capsys) == {"main": {"id": "main", "base_url": "http://model", "model": "m2", "max_retries": 1}}
+    rows = shown(capsys)
+    assert rows["main"] == {
+        "id": "main",
+        "base_url": "http://model",
+        "model": "m2",
+        "max_retries": 1,
+        "thinking_enabled": True,
+        "reasoning_effort": "high",
+        "headers": {},
+    }
+    assert [rows[name]["thinking_enabled"] for name in ("quiet", "loud", "either", "direct")] == [
+        False,
+        True,
+        None,
+        False,
+    ]
+    assert not any("thinking_mode" in row for row in rows.values())
     assert main(["model", "stats"]) == 0
     rows = shown(capsys)
     assert list(rows) == [

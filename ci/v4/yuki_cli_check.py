@@ -1,7 +1,7 @@
 """The `yuki` management command: its unit tests in the locked environment, then the real command on a real Host.
 
-The client and env packages lie in separate folders, as two installed wheels may, so each run also imports one
-`yuki` out of both. The Host part needs the pinned candidate of YUKI_HOST_BINARY, _SHA256 and _COMMIT; without
+The client and env packages and the Plugin API 10 SDK lie in separate folders, as installed wheels may, so each run
+also imports one `yuki` out of all three. The Host part needs the pinned candidate of YUKI_HOST_BINARY, _SHA256 and _COMMIT; without
 one it is recorded as not run. No model is configured.
 """
 from contextlib import contextmanager
@@ -19,6 +19,7 @@ from uuid import uuid4
 import language_runner as lr
 
 CLIENT, ENV = "plugins/client/python", "plugins/env/python"
+API10, ECHO = "compat/plugin-api10", "com.example.echo"
 SUITE = "test_management.py"
 # The stand-in core of those tests parses with this table, which must be the pinned Host's own.
 TABLE, PARSER = "core_commands.json", "core_commands.py"
@@ -33,12 +34,12 @@ TESTS = (
     "def local(event, args):\n"
     "    if event == 'socket.connect' and args[1][0] != '127.0.0.1': raise RuntimeError('loopback only')\n"
     "sys.addaudithook(local)\n"
-    "sys.path[:0] = sys.argv[1:3]; del sys.argv[1:3]\n"
+    "sys.path[:0] = sys.argv[1:4]; del sys.argv[1:4]\n"
     "raise SystemExit(pytest.main(sys.argv[1:]))\n"
 )
 COMMAND = (
     "import sys\n"
-    "sys.path[:0] = sys.argv[1:3]; del sys.argv[1:3]\n"
+    "sys.path[:0] = sys.argv[1:4]; del sys.argv[1:4]\n"
     "from yuki.__main__ import main\n"
     "raise SystemExit(main())\n"
 )
@@ -158,8 +159,12 @@ def scene(host):
         check(status["due_owners"] == 0, "nothing is due")
         _, error = host.yuki("memory", "resident", "status", "--database-url", "sqlite:///other.db", code=1)
         check("只能有一个写入者" in error, "another database is refused")
-        shown, _ = host.yuki("memory", "resident", "show", "--self")
-        check(shown["owner"] == "self:self", "the SELF set is readable")
+        shown, _ = host.yuki("memory", "resident", "show", "--self", "--content")
+        check((shown["owner"], shown["explicit_fact_ids"], shown["content"]) == ("self:self", [], {}),
+              "the SELF set is readable")
+        for layer in ("resident", "episodes"):
+            rendered, _ = host.yuki("memory", layer, "check")
+            check(rendered["unstable"] == [], "every conversation renders the same twice")
         refused, _ = host.yuki("memory", "resident", "set", "--self", "--facts", "999", code=1)
         check(refused["error"], "an unknown fact is refused")
         plan = host.work / "episodes.json"
@@ -191,6 +196,11 @@ def scene(host):
         check(json.loads(stored.read_text()) == {}, "forgetting the person clears the stored secret")
 
         host.yuki("gateway", "doctor", "--provider", "snowluma")
+        plugin = str(host.work / ECHO)
+        check(host.yuki("plugin", "validate", plugin)[0]["id"] == ECHO, "a plugin's manifest is read")
+        check(host.yuki("plugin", "test", plugin)[0]["passed"], "upstream's example passes the plugin contract")
+        _, error = host.yuki("runtime", "snapshot", code=1)
+        check("不可用" in error, "the missing runtime settings are named")
         _, error = host.yuki("memory", "audit", "--database-url", own, code=1)
         check("不可用" in error, "a missing operation is named")
     return {"status": "passed", "commit": os.environ[HOST[2]], "runs": host.runs}
@@ -206,9 +216,10 @@ def verify(root, output):
         locked = root / CLIENT / "requirements-linux-amd64.txt"
         place.run(["uv", "pip", "install", "--python", python, "--require-hashes", "--only-binary", ":all:",
                    "-r", locked], place.work)
-        packages = [place.work / "client", place.work / "env"]
+        packages = [place.work / "client", place.work / "env", place.work / "api10"]
         shutil.copytree(root / CLIENT / "yuki", packages[0] / "yuki")
         shutil.copytree(root / ENV / "src/yuki", packages[1] / "yuki")
+        shutil.copytree(root / API10 / "src", packages[2])
         test, xml = place.work / SUITE, place.work / "tests.xml"
         for name in (SUITE, TABLE, PARSER):
             shutil.copyfile(root / CLIENT / "tests" / name, place.work / name)
@@ -223,6 +234,7 @@ def verify(root, output):
         else:
             host = Host(place.work / "host", python, packages)
             same_commands(host, place.work / TABLE)
+            shutil.copytree(root / API10 / "examples/plugins" / ECHO, host.work / ECHO)
             report["host"] = scene(host)
         (output / "yuki-command.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     finally:

@@ -22,7 +22,13 @@ from yuki.deployment_cli import (
 )
 from yuki.http_environment import load_http_environment
 from yuki.memory_cli import add_memory_parser, memory_command
-from yuki.plugin_cli import add_model_parser, add_plugin_parser, model_command, plugin_command
+from yuki.plugin_cli import (
+    add_model_parser,
+    add_plugin_parser,
+    model_command,
+    plugin_command,
+    runtime_command,
+)
 from yuki.safe_errors import HTTP_CODES
 from yuki.secret_cli import add_secret_parser, secret_command
 
@@ -52,6 +58,8 @@ def manage(args: argparse.Namespace) -> int:
         return asyncio.run(plugin_command(settings, args))
     if args.command == "model":
         return asyncio.run(model_command(settings, args))
+    if args.command == "runtime":
+        return runtime_command(args)
     if args.command == "memory":
         return memory_command(settings, args)
     if args.command == "admin":
