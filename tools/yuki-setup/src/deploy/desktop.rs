@@ -1086,7 +1086,7 @@ pub(super) fn standing(root: &Path, values: &Values) -> Result<Standing, Error> 
     let main = &table["profiles"][routes["chat_agent"].as_str().unwrap_or_default()];
     let named = main["search_connection"].is_string()
         || table["search_connection"].is_string()
-        || main["search_mode"] == "native";
+        || ["native", "both"].contains(&main["search_mode"].as_str().unwrap_or_default());
     let own = connection.as_ref().is_some_and(|main| {
         let text = |name: &str| main[name].as_str().unwrap_or_default();
         searchable(text("provider"), text("protocol"), text("base_url"))

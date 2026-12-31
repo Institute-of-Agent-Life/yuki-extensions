@@ -740,7 +740,7 @@ fn web_mode(draft: &Draft) -> &str {
 /// Whether the Host searches by these settings, by its own rule: an old Tavily mode is off.
 fn web_on(draft: &Draft) -> bool {
     match draft.values.get("WEB_MODE").trim().to_lowercase().as_str() {
-        "" => draft.on("WEB_ENABLED", false),
+        "" => draft.on("WEB_ENABLED", true),
         mode => ["native", "both"].contains(&mode),
     }
 }
@@ -1779,15 +1779,25 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_search_mode_is_shown_as_off() {
+    fn the_search_is_shown_as_the_host_has_it() {
         let work = set_up();
         let root = work.path();
-        let env = read(root, ".env").replace("WEB_MODE=disabled", "WEB_MODE=tavily");
-        assert!(env.contains("WEB_MODE=tavily"));
-        fs::write(root.join(".env"), env).unwrap();
-        let done = told(root, &["plugin", "y", "n"]);
-        assert_eq!(done.code, 2, "{}", done.output);
-        assert!(done.output.contains("○ Web：关闭"), "{}", done.output);
+        let env = read(root, ".env");
+        assert!(env.contains("WEB_MODE=disabled\n") && env.contains("WEB_ENABLED=false\n"));
+        // The Host searches where neither setting is there.
+        for (mode, enabled, shown) in [
+            ("WEB_MODE=tavily\n", "WEB_ENABLED=true\n", "○ Web：关闭"),
+            ("", "WEB_ENABLED=false\n", "○ Web：关闭"),
+            ("", "", "✓ Web：开启"),
+        ] {
+            let set = env
+                .replace("WEB_MODE=disabled\n", mode)
+                .replace("WEB_ENABLED=false\n", enabled);
+            fs::write(root.join(".env"), set).unwrap();
+            let done = told(root, &["plugin", "y", "n"]);
+            assert_eq!(done.code, 2, "{}", done.output);
+            assert!(done.output.contains(shown), "{}", done.output);
+        }
     }
 
     #[test]
