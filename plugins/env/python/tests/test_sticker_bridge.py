@@ -97,6 +97,35 @@ async def test_same_sticker_after_a_restart_is_neither_copied_nor_retagged(tmp_p
         assert kept.stat().st_mtime_ns == written
 
 
+async def describe(bridge, content, tags):
+    return await bridge.call(call("annotate", platform="qq", sha256=sha256(content).hexdigest(), description="一只猫在笑",
+                                  tags=tags, ocr_text="加油"))
+
+
+async def test_a_description_is_kept_with_the_sticker_and_found_by_its_words(tmp_path):
+    async with environment(tmp_path) as (manager, socket):
+        bridge, content = StickerBridge(socket), picture()
+        identity = await collect(bridge, content, summary="[图]")
+        assert await describe(bridge, content, ["得意", "庆祝"]) == {"ok": True, "data": {"annotated": True}}
+        record = json.loads((manager.files.root / f"stickers/qq/index/{identity}.json").read_text())
+        assert (record["description"], record["tags"], record["ocr_text"]) == ("一只猫在笑", ["得意", "庆祝"], "加油")
+        found = await bridge.call(call("select", platform="qq", goal="庆祝", emotion=""))
+        assert found["data"]["sticker"]["id"] == identity
+
+
+async def test_late_description_does_not_recreate_deleted_metadata(tmp_path):
+    """Upstream's tests/unit/test_sticker_deletion.py test: here the Host buys the description and hands it over."""
+    async with environment(tmp_path) as (manager, socket):
+        bridge, content = StickerBridge(socket), picture()
+        identity = await collect(bridge, content)
+        metadata = manager.files.root / f"stickers/qq/index/{identity}.json"
+        metadata.unlink()
+        assert await describe(bridge, content, ["迟到"]) == {"ok": True, "data": {"annotated": False}}
+        assert not metadata.exists()
+        kept, = (manager.files.root / "stickers/qq/files").iterdir()
+        assert kept.read_bytes() == content
+
+
 async def test_broken_transfer_keeps_nothing_and_starts_over(tmp_path):
     async with environment(tmp_path) as (manager, socket):
         bridge, content = StickerBridge(socket), noise()

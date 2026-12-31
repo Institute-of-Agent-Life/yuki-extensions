@@ -92,6 +92,10 @@ fn content(raw: &Value, bot: i64, username: &str) -> Result<Vec<Value>, &'static
                 Some(emoji) => json!({"summary":emoji}),
                 None => json!({}),
             };
+            // No model reads an animation as it is: Telegram's still picture of it goes along.
+            if kind != "image" && let Some(still) = file["thumbnail"]["file_id"].as_str() {
+                segment["sticker"]["preview"] = json!(still);
+            }
         }
         segments.push(segment);
     }
@@ -204,6 +208,12 @@ mod tests {
                 json!([{"type":"media","kind":kind,"reference":"original","sticker":{"summary":"笑"}},
                     {"type":"reply","native_id":"-1001:21"}])
             );
+        }
+        for (flag, still) in [("", None), ("is_animated", Some("still")), ("is_video", Some("still"))] {
+            let mut raw = json!({"sticker":{"file_id":"original","thumbnail":{"file_id":"still"}}});
+            raw["sticker"][flag] = json!(true);
+            let segments = content(&raw, 999, "yuki").unwrap();
+            assert_eq!(segments[0]["sticker"].get("preview").and_then(Value::as_str), still);
         }
         let plain = json!({"photo":[{"file_id":"p"}]});
         assert!(content(&plain, 999, "yuki").unwrap()[0].get("sticker").is_none());

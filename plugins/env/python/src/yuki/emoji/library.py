@@ -58,6 +58,18 @@ class EmojiLibrary:
             )
         return EmojiAsset.model_validate(previous["asset"])
 
+    async def annotate(
+        self, digest: str, *, platform: str, description: str, tags: tuple[str, ...], ocr_text: str
+    ) -> EmojiAsset | None:
+        """Write down what the Host's vision model saw. A sticker deleted meanwhile stays deleted."""
+        found = await self._index("lookup", platform=platform, digest=digest)
+        if found["asset"] is None:
+            return None
+        result = await self._index(
+            "annotate", asset=found["asset"], description=description, tags=list(tags), ocr_text=ocr_text
+        )
+        return EmojiAsset.model_validate(result["asset"])
+
     async def store(
         self, content: bytes, *, platform: str, is_sticker: bool = False, tags: tuple[str, ...] = ()
     ) -> EmojiAsset:

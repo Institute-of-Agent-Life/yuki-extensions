@@ -25,7 +25,8 @@ RECEIVED = (({}, "image"), ({"is_animated": True}, "file"), ({"is_video": True},
 
 def received(number, flags):
     return {"message_id": number, "date": 1792368000, "chat": {"id": -1001, "type": "supergroup"}, "from": {"id": 42},
-            "sticker": {"file_id": f"original-{number}", "width": 64, "height": 64, "emoji": "笑", **flags}}
+            "sticker": {"file_id": f"original-{number}", "width": 64, "height": 64, "emoji": "笑",
+                        "thumbnail": {"file_id": f"still-{number}", "width": 2, "height": 2}, **flags}}
 
 
 def uploaded(headers, raw):
@@ -88,10 +89,12 @@ def exercise(binary, directory):
             for index, (flags, kind) in enumerate(RECEIVED):
                 frame = read()
                 assert frame["method"] == "gateway.inbound", frame
-                equal(f"a Telegram sticker marked {sorted(flags)} is handed over as {kind} with its emoji",
+                equal(f"a Telegram sticker marked {sorted(flags)} is handed over as {kind} with its emoji"
+                      + (" and still picture" if flags else ""),
                       frame["params"]["segments"],
                       [{"type": "media", "kind": kind, "reference": f"original-{20 + index}",
-                        "sticker": {"summary": "笑"}}, {"type": "reply", "native_id": f"-1001:{20 + index}"}])
+                        "sticker": {"summary": "笑", **({"preview": f"still-{20 + index}"} if flags else {})}},
+                       {"type": "reply", "native_id": f"-1001:{20 + index}"}])
                 send(id=frame["id"], result={"event": index + 1, "accepted": True})
 
             def deliver(handle, data, mime, message):

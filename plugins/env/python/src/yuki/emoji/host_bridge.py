@@ -1,7 +1,7 @@
 """The sticker collection as a plugin of the Rust Host.
 
-The Host asks one private tool, ``sticker_catalog``: it hands over an original somebody sent, asks which sticker fits,
-and reads or rebuilds the index. It keeps the rest itself: who may read an original, the version of a chosen picture and
+The Host asks one private tool, ``sticker_catalog``: it hands over an original somebody sent and later what its vision
+model saw in it, asks which sticker fits, and reads or rebuilds the index. It keeps the rest itself: who may read an original, the version of a chosen picture and
 its one delivery. So every action here may be repeated, and none sends anything or asks a model.
 """
 
@@ -34,6 +34,7 @@ class StickerBridge:
         actions = {
             "lookup": self.lookup,
             "collect": self.collect,
+            "annotate": self.annotate,
             "select": self.select,
             "status": self.status,
             "rebuild": self.rebuild,
@@ -73,6 +74,16 @@ class StickerBridge:
             content, platform=args["platform"], is_sticker=True, tags=(summary,) if summary else ()
         )
         return {"received": received, "id": asset.id}
+
+    async def annotate(self, args: dict[str, Any]) -> dict[str, Any]:
+        asset = await self.library.annotate(
+            args["sha256"],
+            platform=args["platform"],
+            description=str(args["description"]),
+            tags=tuple(str(tag) for tag in args["tags"]),
+            ocr_text=str(args["ocr_text"]),
+        )
+        return {"annotated": asset is not None}
 
     async def select(self, args: dict[str, Any]) -> dict[str, Any]:
         asset = await self.library.select(
