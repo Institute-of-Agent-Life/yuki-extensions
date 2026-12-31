@@ -226,7 +226,11 @@ fn act(options: &Options) -> Result<i32, Error> {
                     .ask("check-model", &connection.to_string())
                     .unwrap_or_default()
             };
-            done(desktop::configure(&options.root, &input, &check)?)
+            let core = host::Core::installed();
+            let verify = |stage: &Path, settings: &environment::Values, connection: &Value| {
+                core.examine(stage, settings, connection)
+            };
+            done(desktop::configure(&options.root, &input, &check, &verify)?)
         }
         "desktop-pair" => done(desktop_pair(&options.root)?),
         "environment-check" => environment_check(options),
@@ -569,10 +573,19 @@ mod tests {
         fs::write(root.join("data/yuki.db"), "python").unwrap();
         let refusing = host::Core::script(
             work.path(),
-            "echo '{\"error\":\"persons 2\"}' >&2\nexit 1\n",
+            "echo '{\"error\":\"persons 2\",\"public\":true}' >&2\nexit 1\n",
         );
         let error = migrate(&root, &refusing).unwrap_err().to_string();
         assert_eq!(error, "persons 2");
+        let quoting = host::Core::script(
+            work.path(),
+            "echo '{\"error\":\"invalid type: string \\\"canary\\\"\"}' >&2\nexit 1\n",
+        );
+        let error = migrate(&root, &quoting).unwrap_err().to_string();
+        assert!(
+            error.contains("yuki-core") && !error.contains("canary"),
+            "{error}"
+        );
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
 
         let taking = host::Core::script(

@@ -12,10 +12,20 @@ use super::{
 use crate::Error;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
 
 const OPERATORS: &str = "config/control-operators.toml";
 const MODELS: &str = "webui-config/model_profiles.toml";
+const SETTINGS: &str = "data/yuki.toml";
+/// Keys saved beside the model file. They win over .env, and nothing here writes them.
+const SECRETS: &str = "webui-config/model_profiles.secrets.json";
+/// Where the files are put together for the core to check, and what marks that directory.
+const CHECK: &str = ".yuki-setup-check";
+const MARKER: &str = "operation.json";
+const KIND: &str = "yuki setup desktop-configure";
 /// The one persona file.
 const SOUL: &str = "character/SOUL.md";
 /// Where the Host kept it before SOUL_FILE counted. A copy there is kept and never merged.
@@ -330,40 +340,179 @@ fn host_settings(values: &Values) -> Result<String, Error> {
     ))
 }
 
-/// A file an earlier run or the user left decides what the Host does. One that says something else
-/// than these answers would win over them in silence, so the installation stops and names it.
-fn agrees(root: &Path, name: &str, wanted: &str, keys: &[&[&str]]) -> Result<bool, Error> {
+/// The regular file `name` holds now, or None.
+fn current(root: &Path, name: &str) -> Result<Option<Vec<u8>>, Error> {
     let path = root.join(name);
-    if !exists(&path)? {
-        return Ok(false);
-    }
-    // The parser's message may quote a value.
-    let found: toml::Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| toml::from_str(&text).ok())
-        .ok_or_else(|| format!("已有的 {name} 无法读取；未做任何修改"))?;
-    let wanted: toml::Value = toml::from_str(wanted)?;
-    let at = |document: &toml::Value, keys: &[&str]| {
-        keys.iter()
-            .try_fold(document.clone(), |value, key| value.get(*key).cloned())
+    let unreadable = |_| format!("已有的 {name} 无法读取；未做任何修改");
+    let found = match fs::symlink_metadata(&path) {
+        Ok(found) => found,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unreadable(error).into()),
     };
-    for keys in keys {
-        if at(&found, keys) != at(&wanted, keys) {
-            return Err(format!(
-                "已有的 {name} 与这次的答案不一致（{}）；未做任何修改。用原来的答案重跑，或移走这个文件",
-                keys.join(".")
-            )
-            .into());
+    if !found.is_file() {
+        return Err(format!("已有的 {name} 不是普通文件；未做任何修改").into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if name == SECRETS && found.permissions().mode() & 0o077 != 0 {
+            return Err(
+                format!("已有的 {name} 能被其他用户读取；未做任何修改。先把它改成 0600").into(),
+            );
         }
     }
-    Ok(true)
+    Ok(Some(fs::read(&path).map_err(unreadable)?))
 }
+
+/// One file the Host will read: what is there, or what this installation adds.
+struct Planned {
+    name: String,
+    content: Option<Vec<u8>>,
+    mode: u32,
+    kept: bool,
+}
+
+impl Planned {
+    fn new(root: &Path, name: &str, added: Option<String>, mode: u32) -> Result<Self, Error> {
+        let found = current(root, name)?;
+        Ok(Self {
+            name: name.to_owned(),
+            kept: found.is_some(),
+            content: found.or_else(|| added.map(String::into_bytes)),
+            mode,
+        })
+    }
+}
+
+/// A private directory of this program inside the deployment, for as long as it lives. It holds the
+/// marker before anything else, and only a directory with that marker is removed.
+struct Stage(PathBuf);
+
+impl Stage {
+    fn new(root: &Path) -> Result<Self, Error> {
+        let path = root.join(CHECK);
+        Self::clear(&path)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        let stage = Self(path);
+        let marker = json!({"kind":KIND,"operation":uuid4()?});
+        fs::write(stage.0.join(MARKER), marker.to_string())?;
+        Ok(stage)
+    }
+
+    fn clear(path: &Path) -> Result<(), Error> {
+        let foreign = || format!("{CHECK} 不是 yuki setup 建立的；未做任何修改。移走它后重跑");
+        match fs::symlink_metadata(path) {
+            Ok(found) if found.is_dir() => {}
+            Ok(_) => return Err(foreign().into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let mut names = Vec::new();
+        for item in fs::read_dir(path)? {
+            names.push(item?.file_name());
+        }
+        let marker = path.join(MARKER);
+        let marked = fs::read(&marker)
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Value>(&text).ok())
+            .is_some_and(|found| found["kind"] == KIND);
+        // Stopped before the marker was whole, it holds nothing else.
+        if !marked && names.iter().any(|name| name != MARKER) {
+            return Err(foreign().into());
+        }
+        for name in names.iter().filter(|name| *name != MARKER) {
+            let item = path.join(name);
+            if fs::symlink_metadata(&item)?.is_dir() {
+                fs::remove_dir_all(item)?;
+            } else {
+                fs::remove_file(item)?;
+            }
+        }
+        if names.iter().any(|name| name == MARKER) {
+            fs::remove_file(marker)?;
+        }
+        Ok(fs::remove_dir(path)?)
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        // One that stays has its marker, and the next run removes it.
+        let _ = Self::clear(&self.0);
+    }
+}
+
+/// A file an earlier run or the user left decides what the Host does. The core reads the whole set
+/// that will be in effect, as a start would, before any of it is written. One that says something
+/// else than these answers would win over them in silence, so the installation stops and names it.
+fn settle(
+    root: &Path,
+    planned: &[Planned],
+    values: &Values,
+    connection: &Value,
+    verify: &Verify,
+) -> Result<(), Error> {
+    let stage = Stage::new(root)?;
+    fs::create_dir(stage.0.join("data"))?;
+    for file in planned {
+        // An absolute path is read where it is.
+        let inside = Path::new(&file.name)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        if let (Some(content), true) = (&file.content, inside) {
+            let path = stage.0.join(&file.name);
+            fs::create_dir_all(path.parent().ok_or("invalid file name")?)?;
+            add(&path, content, 0o600, None)?;
+        }
+    }
+    let report = verify(&stage.0, values, connection)
+        .map_err(|_| "yuki-core 没能核对这次的设置；未做任何修改。用 YUKI_CORE_BIN 指定它后重跑")?;
+    if report["ok"] == true {
+        return Ok(());
+    }
+    // Both come from the core's fixed lists; a longer or stranger one is not repeated.
+    let field = report["field"]
+        .as_str()
+        .filter(|field| {
+            field.len() <= 64
+                && field
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_./".contains(&b))
+        })
+        .unwrap_or("content");
+    let name = match report["file"].as_str() {
+        Some("settings") => SETTINGS,
+        Some("models") => MODELS,
+        Some("secrets") => SECRETS,
+        Some("operators") => values.get("CONTROL_OPERATORS_FILE").trim(),
+        Some("environment") => return Err(format!("设置 {field} 的值不能用；未做任何修改").into()),
+        _ => return Err(format!("Host 不接受这次的答案（{field}）；未做任何修改").into()),
+    };
+    Err(if planned.iter().any(|file| file.kept && file.name == name) {
+        format!(
+            "已有的 {name} 与这次的答案不一致（{field}）；未做任何修改。用原来的答案重跑，或移走这个文件"
+        )
+    } else {
+        format!("Host 不接受将要写入的 {name}（{field}）；未做任何修改")
+    }
+    .into())
+}
+
+/// The core's report on a directory, the settings in .env and the connection chosen here.
+type Verify<'a> = dyn Fn(&Path, &Values, &Value) -> io::Result<Value> + 'a;
 
 /// `check` sends one text request to the model chosen here and gives upstream's report of it.
 pub(super) fn configure(
     root: &Path,
     input: &str,
     check: &dyn Fn(&Value) -> Value,
+    verify: &Verify,
 ) -> Result<Value, Error> {
     let answers = Answers::read(input)?;
     if root.join(".env").is_file() {
@@ -395,28 +544,18 @@ pub(super) fn configure(
         .find(|path| path.is_file())
         .ok_or("部署目录缺少 config/SOUL.md")?;
     let soul = fs::read(source).map_err(|_| "SOUL.md 无法读取")?;
-    let models = answers.models();
+    let operators = values.get("CONTROL_OPERATORS_FILE").trim().to_owned();
     let settings = host_settings(&values)?;
-    let profile = |field| ["profiles", "primary_agent", field];
-    let known_models = agrees(
-        root,
-        MODELS,
-        &models,
-        &[
-            &["routes", "chat_agent"],
-            &profile("provider"),
-            &profile("protocol"),
-            &profile("base_url_env"),
-            &profile("api_key_env"),
-            &profile("model_env"),
-        ],
-    )?;
-    agrees(
-        root,
-        "data/yuki.toml",
-        &settings,
-        &[&["model_profiles_file"], &["operator_registry_file"]],
-    )?;
+    let planned = [
+        Planned::new(root, MODELS, Some(answers.models()), 0o600)?,
+        Planned::new(root, &operators, policy, 0o644)?,
+        Planned::new(root, SETTINGS, Some(settings), 0o600)?,
+        Planned::new(root, SECRETS, None, 0o600)?,
+    ];
+    let connection = json!({"protocol":answers.protocol,"provider":answers.provider(),
+        "base_url":answers.base_url,"api_key":answers.api_key,"model":answers.model.trim()});
+    let env = document.merge(&values)?;
+    settle(root, &planned, &values, &connection, verify)?;
 
     for name in [
         "data",
@@ -429,28 +568,25 @@ pub(super) fn configure(
         fs::create_dir_all(root.join(name))?;
     }
     add(&character, &soul, 0o640, None)?;
-    add(&root.join(MODELS), models.as_bytes(), 0o600, None)?;
-    if let Some(policy) = policy {
-        add(&root.join(OPERATORS), policy.as_bytes(), 0o644, None)?;
+    for file in &planned {
+        if let (Some(content), false) = (&file.content, file.kept) {
+            add(&root.join(&file.name), content, file.mode, None)?;
+        }
     }
-    add(
-        &root.join("data/yuki.toml"),
-        settings.as_bytes(),
-        0o600,
-        None,
-    )?;
-    let env = document.merge(&values)?;
+    // .env completes the installation, so it is written only over the very files the core has read.
+    for file in &planned {
+        if current(root, &file.name)? != file.content {
+            return Err(format!("{} 刚被另一个程序改动，已保留；请重跑", file.name).into());
+        }
+    }
     if !add(&root.join(".env"), env.as_bytes(), 0o600, None)? {
         return Err(".env 刚被另一个程序写入，已保留；请重跑".into());
     }
     // As upstream: a model file that was there before is not tried.
-    let connection = if known_models {
+    let connection = if planned[0].kept {
         Value::Null
     } else {
-        check(
-            &json!({"protocol":answers.protocol,"provider":answers.provider(),
-            "base_url":answers.base_url,"api_key":answers.api_key,"model":answers.model.trim()}),
-        )
+        check(&connection)
     };
     let mut result = json!({"configured":true,"version":RELEASE,"connection_check":connection});
     if copy.is_file() && fs::read(&copy).ok() != fs::read(&character).ok() {
@@ -474,7 +610,38 @@ mod tests {
     const KEY: &str = "isolated-local-test";
 
     fn configure(root: &Path, input: &str) -> Result<Value, Error> {
-        super::configure(root, input, &|_| Value::Null)
+        super::configure(root, input, &|_| Value::Null, &core)
+    }
+
+    /// In the core's place: the parts of its check that these tests turn on.
+    fn core(stage: &Path, values: &Values, connection: &Value) -> io::Result<Value> {
+        let fault = |file: &str, field: &str| Ok(json!({"ok":false,"file":file,"field":field}));
+        let host = table(&stage.join(SETTINGS));
+        if host["model_profiles_file"].as_str() != Some("../webui-config/model_profiles.toml") {
+            return fault("settings", "model_profiles_file");
+        }
+        assert!(stage.join(values.get("CONTROL_OPERATORS_FILE")).is_file());
+        let models = table(&stage.join(MODELS));
+        let profile = &models["profiles"]["primary_agent"];
+        if profile["protocol"].as_str() != connection["protocol"].as_str() {
+            return fault("models", "protocol");
+        }
+        let name = profile["api_key_env"].as_str().unwrap_or_default();
+        let key = if name.is_empty() {
+            ""
+        } else {
+            values.get(name)
+        };
+        if name.is_empty() != key.is_empty() || connection["api_key"] != key {
+            return fault("models", "api_key");
+        }
+        if let Ok(saved) = fs::read(stage.join(SECRETS)) {
+            let saved: Value = serde_json::from_slice(&saved).unwrap();
+            if saved["keys"]["LLM_API_KEY"] != connection["api_key"] {
+                return fault("secrets", "api_key");
+            }
+        }
+        Ok(json!({"ok":true}))
     }
 
     fn bundle() -> tempfile::TempDir {
@@ -612,6 +779,113 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_key_that_would_win_over_the_answer_stops_the_installation() {
+        let work = bundle();
+        let root = work.path();
+        let answers = body("https://api.example/v1", "m");
+        fs::create_dir(root.join("webui-config")).unwrap();
+        let secrets = root.join(SECRETS);
+        let old = "{\"version\":1,\"keys\":{\"LLM_API_KEY\":\"earlier-canary\"}}";
+        add(&secrets, old.as_bytes(), 0o600, None).unwrap();
+        let error = configure(root, &answers).unwrap_err().to_string();
+        assert!(
+            error.contains(SECRETS) && error.contains("api_key"),
+            "{error}"
+        );
+        assert!(!error.contains("canary") && !error.contains(KEY), "{error}");
+        assert_eq!(fs::read_to_string(&secrets).unwrap(), old);
+        for name in [".env", MODELS, "data", CHECK] {
+            assert!(!root.join(name).exists(), "{name}");
+        }
+        fs::remove_file(&secrets).unwrap();
+        add(
+            &secrets,
+            old.replace("earlier-canary", KEY).as_bytes(),
+            0o600,
+            None,
+        )
+        .unwrap();
+        configure(root, &answers).unwrap();
+        assert!(!root.join(CHECK).exists());
+    }
+
+    #[test]
+    fn nothing_is_written_unless_the_core_has_checked_the_files() {
+        let work = bundle();
+        let root = work.path();
+        let answers = body("https://api.example/v1", "m");
+        let absent = |_: &Path, _: &Values, _: &Value| -> io::Result<Value> {
+            Err(io::ErrorKind::NotFound.into())
+        };
+        let unclear = |_: &Path, _: &Values, _: &Value| -> io::Result<Value> {
+            Ok(json!({"file":KEY,"field":"a b"}))
+        };
+        for verify in [&absent as &Verify, &unclear] {
+            let error = super::configure(root, &answers, &|_| Value::Null, verify)
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains(KEY) && !error.contains("a b"), "{error}");
+            for name in [".env", MODELS, "data", CHECK] {
+                assert!(!root.join(name).exists(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_changes_after_the_check_is_kept_and_does_not_take_effect() {
+        for (name, there) in [(MODELS, true), (MODELS, false), (SECRETS, false)] {
+            let work = bundle();
+            let root = work.path();
+            let answers = body("https://api.example/v1", "m");
+            if there {
+                configure(root, &answers).unwrap();
+                fs::remove_file(root.join(".env")).unwrap();
+            }
+            let raced = |stage: &Path, values: &Values, connection: &Value| {
+                let report = core(stage, values, connection);
+                let path = root.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let _ = fs::remove_file(&path);
+                add(&path, b"theirs = 1\n", 0o600, None).unwrap();
+                report
+            };
+            let error = super::configure(root, &answers, &|_| Value::Null, &raced)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name), "{error}");
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"theirs = 1\n");
+            assert!(!root.join(".env").exists());
+        }
+    }
+
+    #[test]
+    fn only_a_directory_with_the_marker_is_removed() {
+        let work = bundle();
+        let root = work.path();
+        let answers = body("https://api.example/v1", "m");
+        let place = root.join(CHECK);
+        fs::create_dir(&place).unwrap();
+        fs::write(place.join("notes"), "someone else's").unwrap();
+        let error = configure(root, &answers).unwrap_err().to_string();
+        assert!(error.contains(CHECK), "{error}");
+        assert_eq!(fs::read(place.join("notes")).unwrap(), b"someone else's");
+        assert!(!root.join(".env").exists());
+        fs::remove_dir_all(&place).unwrap();
+
+        // What a killed run left is removed: a full directory, and one with half a marker.
+        std::mem::forget(Stage::new(root).unwrap());
+        fs::create_dir(place.join("data")).unwrap();
+        fs::write(place.join("data/copy"), KEY).unwrap();
+        configure(root, &answers).unwrap();
+        assert!(!place.exists());
+        fs::create_dir(&place).unwrap();
+        fs::write(place.join(MARKER), "{").unwrap();
+        fs::remove_file(root.join(".env")).unwrap();
+        configure(root, &answers).unwrap();
+        assert!(!place.exists());
+    }
+
+    #[test]
     fn two_different_personas_are_both_kept_and_reported() {
         let work = bundle();
         let root = work.path();
@@ -643,8 +917,8 @@ mod tests {
             json!({"answered":false,"error":"LLMAuthenticationError"})
         };
         let answers = body("https://api.example/v1", "m");
-        assert!(super::configure(root, "{}", &check).is_err());
-        let result = super::configure(root, &answers, &check).unwrap();
+        assert!(super::configure(root, "{}", &check, &core).is_err());
+        let result = super::configure(root, &answers, &check, &core).unwrap();
         assert_eq!(result["configured"], true);
         assert_eq!(
             result["connection_check"]["error"],
@@ -658,11 +932,11 @@ mod tests {
             ]
         );
         // Neither a finished nor an interrupted installation pays for a second one.
-        super::configure(root, &answers, &check).unwrap();
+        super::configure(root, &answers, &check, &core).unwrap();
         fs::remove_file(root.join(".env")).unwrap();
-        super::configure(root, &answers, &check).unwrap();
+        super::configure(root, &answers, &check, &core).unwrap();
         assert_eq!(asked.borrow().len(), 1);
-        assert!(super::configure(root, "{}", &check).is_err());
+        assert!(super::configure(root, "{}", &check, &core).is_err());
     }
 
     #[test]
