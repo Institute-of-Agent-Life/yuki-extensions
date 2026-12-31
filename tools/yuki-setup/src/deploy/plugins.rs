@@ -1,5 +1,5 @@
-//! The plugins a deployment adds: what the guided setup lists, and `apply-pending`, which has the running Host
-//! approve and enable the chosen ones.
+//! The plugins a deployment adds: what the guided setup lists, and `apply-pending`, which has the Host
+//! approve and enable the chosen ones, through yuki-core while it is stopped.
 use super::{RELEASE, pairing};
 use crate::Error;
 use serde::{Deserialize, Serialize};
@@ -245,6 +245,7 @@ pub(super) struct Offer {
     pub(super) permissions: BTreeSet<String>,
     /// Changes with anything in the declaration.
     manifest: String,
+    declaration: Value,
 }
 
 pub(super) fn offered(root: &Path) -> Result<Vec<Offer>, Error> {
@@ -280,6 +281,7 @@ pub(super) fn offered(root: &Path) -> Result<Vec<Offer>, Error> {
             id: id.to_owned(),
             permissions,
             manifest: super::desktop::hex(&Sha256::digest(serde_json::to_vec(plugin)?)),
+            declaration: serde_json::to_value(plugin)?,
         });
     }
     Ok(offers)
@@ -464,13 +466,21 @@ fn bring(admin: pairing::Admin, id: &str, wanted: &Reviewed) -> Result<bool, Err
     Ok(changed)
 }
 
-/// Carry the saved choice out through the running Host. How many plugins were changed, or `None` when there was
-/// no choice. Only what was reviewed is touched, and as it was shown. The saved choice goes only when all of it is
-/// done, so a run that stopped can be repeated.
-pub(super) fn apply(root: &Path, admin: pairing::Admin) -> Result<Option<usize>, Error> {
-    let path = root.join(PENDING);
+const GONE: &str = "选择的插件已不存在或 Manifest 无效";
+
+fn differs(id: &str) -> Error {
+    format!(
+        "插件 {id} 的声明或权限在批准后变化了，没有应用任何选择；重跑 yuki setup，在 Plugin 页重新批准"
+    )
+    .into()
+}
+
+/// The saved choice as it is written, and what was reviewed in it.
+type Written = (Vec<u8>, BTreeMap<String, Reviewed>);
+
+fn saved(root: &Path) -> Result<Option<Written>, Error> {
     let invalid = "待应用插件配置无效";
-    let raw = match fs::read(&path) {
+    let raw = match fs::read(root.join(PENDING)) {
         Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(invalid.into()),
@@ -478,6 +488,72 @@ pub(super) fn apply(root: &Path, admin: pairing::Admin) -> Result<Option<usize>,
     let (_, reviewed) = parsed(&raw).ok_or(invalid)?;
     let reviewed = reviewed
         .ok_or("待应用插件配置没有写明批准了哪些权限；重跑 yuki setup，在 Plugin 页重新批准")?;
+    Ok(Some((raw, reviewed)))
+}
+
+/// The saved choice is done with, unless another was made meanwhile.
+fn applied(root: &Path, raw: &[u8]) -> Result<(), Error> {
+    let path = root.join(PENDING);
+    if fs::read(&path).is_ok_and(|now| now == raw) {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+fn restart(root: &Path) -> Result<(), Error> {
+    let mark = b"plugin-selection-changed\n";
+    super::replace(&root.join(RESTART), mark, 0o644, None, &|| true)?;
+    Ok(())
+}
+
+/// Carry the saved choice out in the data of a stopped Host. `decide` hands it to yuki-core, which checks it against
+/// the declarations and applies all of it or nothing. How many plugins were changed, or `None` when there was no
+/// choice, or when the Host runs and has to be asked itself.
+pub(super) fn apply_stopped(
+    root: &Path,
+    decide: &dyn Fn(&Value) -> Result<Option<Value>, Error>,
+) -> Result<Option<usize>, Error> {
+    let Some((raw, reviewed)) = saved(root)? else {
+        return Ok(None);
+    };
+    let offers = offered(root)?;
+    let decision = |(id, reviewed): (&String, &Reviewed)| {
+        // One that is not as it was shown goes without its declaration, which yuki-core refuses for a chosen one.
+        let same = |offer: &&Offer| offer.id == *id && offer.manifest == reviewed.manifest;
+        let declaration = offers.iter().find(same).map(|offer| &offer.declaration);
+        let decision = json!({"enabled":reviewed.enabled,"permissions":reviewed.permissions,
+            "declaration":declaration});
+        (id.clone(), decision)
+    };
+    let decisions: serde_json::Map<_, _> = reviewed.iter().map(decision).collect();
+    let body = json!({"request_id":super::desktop::uuid4()?,"plugins":decisions});
+    let Some(done) = decide(&body)? else {
+        return Ok(None);
+    };
+    if let Some(id) = done["refused"]["plugin"].as_str() {
+        return Err(if done["refused"]["reason"] == "missing" {
+            GONE.into()
+        } else {
+            differs(id)
+        });
+    }
+    let changed = done["changed"]
+        .as_u64()
+        .ok_or("yuki-core 没有给出可读的结果")? as usize;
+    if changed > 0 {
+        restart(root)?;
+    }
+    applied(root, &raw)?;
+    Ok(Some(changed))
+}
+
+/// Carry the saved choice out through the running Host. How many plugins were changed, or `None` when there was
+/// no choice. Only what was reviewed is touched, and as it was shown. The saved choice goes only when all of it is
+/// done, so a run that stopped can be repeated.
+pub(super) fn apply(root: &Path, admin: pairing::Admin) -> Result<Option<usize>, Error> {
+    let Some((raw, reviewed)) = saved(root)? else {
+        return Ok(None);
+    };
     act(admin, "yuki", "discover", json!({}))?;
     let listed = pairing::read(admin, "plugins")?;
     let rows = listed.as_array().ok_or("Bot 管理接口没有给出插件列表")?;
@@ -487,7 +563,7 @@ pub(super) fn apply(root: &Path, admin: pairing::Admin) -> Result<Option<usize>,
         let row = rows.iter().find(|row| row["plugin_id"] == id.as_str());
         let Some(row) = row else {
             if reviewed.enabled {
-                return Err("选择的插件已不存在或 Manifest 无效".into());
+                return Err(GONE.into());
             }
             continue;
         };
@@ -498,26 +574,19 @@ pub(super) fn apply(root: &Path, admin: pairing::Admin) -> Result<Option<usize>,
                 && names(&row["requested_permissions"]) == Some(shown)
         };
         if reviewed.enabled && !same() {
-            return Err(format!(
-                "插件 {id} 的声明或权限在批准后变化了，没有应用任何选择；重跑 yuki setup，在 Plugin 页重新批准"
-            )
-            .into());
+            return Err(differs(id));
         }
         wanted.push((id, reviewed));
     }
     // Before the first change, so that a run that stops has not lost it.
     if !wanted.is_empty() {
-        let mark = b"plugin-selection-changed\n";
-        super::replace(&root.join(RESTART), mark, 0o644, None, &|| true)?;
+        restart(root)?;
     }
     let mut changed = 0;
     for (id, reviewed) in wanted {
         changed += usize::from(bring(admin, id, reviewed)?);
     }
-    // A choice that was made meanwhile is still to be applied.
-    if fs::read(&path).is_ok_and(|now| now == raw) {
-        fs::remove_file(&path)?;
-    }
+    applied(root, &raw)?;
     Ok(Some(changed))
 }
 
@@ -694,6 +763,55 @@ mod tests {
             };
             (200, json!({"data":data}))
         }
+    }
+
+    #[test]
+    fn a_stopped_host_takes_the_choice_from_yuki_core() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let nobody = |_: &Value| -> Result<Option<Value>, Error> { panic!("nothing to ask") };
+        assert_eq!(apply_stopped(root, &nobody).unwrap(), None);
+        declare(root, DECLARED);
+        let path = root.join(PENDING);
+        let mut choice = Choice::default();
+        for offer in offered(root).unwrap() {
+            let enabled = offer.id == "chosen";
+            choice.decide(offer, enabled);
+        }
+        fs::write(&path, choice.pending().unwrap()).unwrap();
+        // A running Host is asked itself.
+        assert_eq!(apply_stopped(root, &|_| Ok(None)).unwrap(), None);
+        for (reason, said) in [("missing", "已不存在"), ("changed", "chosen")] {
+            let refused = json!({"refused":{"plugin":"chosen","reason":reason}});
+            let error = apply_stopped(root, &|_| Ok(Some(refused.clone()))).unwrap_err();
+            assert!(error.to_string().contains(said) && path.exists());
+        }
+        assert!(!root.join(RESTART).exists());
+        let asked = RefCell::new(Vec::new());
+        let decide = |body: &Value| {
+            asked.borrow_mut().push(body["plugins"].clone());
+            Ok(Some(json!({"changed":asked.borrow().len() - 1})))
+        };
+        // What was declared since is not what was shown.
+        let later = DECLARED.replacen("program = \"p\"", "program = \"other\"", 1);
+        declare(root, &later);
+        assert_eq!(apply_stopped(root, &decide).unwrap(), Some(0));
+        assert!(!path.exists() && !root.join(RESTART).exists());
+        declare(root, DECLARED);
+        fs::write(&path, choice.pending().unwrap()).unwrap();
+        assert_eq!(apply_stopped(root, &decide).unwrap(), Some(1));
+        assert!(!path.exists() && root.join(RESTART).exists());
+        let asked = asked.take();
+        assert!(asked[0]["chosen"]["declaration"].is_null());
+        assert_eq!(
+            asked[1],
+            json!({
+                "chosen":{"enabled":true,"permissions":["web.read"],"declaration":{"id":"chosen",
+                    "namespace":"mine.chosen","program":"p","grants":["web.read"]}},
+                "off":{"enabled":false,"permissions":[],"declaration":{"id":"off",
+                    "namespace":"mine.off","program":"p"}}
+            })
+        );
     }
 
     #[test]

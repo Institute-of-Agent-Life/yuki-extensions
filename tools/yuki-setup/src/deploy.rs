@@ -263,7 +263,7 @@ fn known_plugins(root: &Path) -> Result<plugins::States, Error> {
     administrate(root, (credential.trim(), whose), plugins::known)
 }
 
-/// Carry out the plugin choice of the guided setup.
+/// Carry out the plugin choice of the guided setup: in the data of a stopped Host, else through the running one.
 fn apply_pending(root: &Path) -> Result<String, Error> {
     let none = "○ 没有待应用的插件配置";
     if !change::left(root)? && !taken(&root.join(plugins::PENDING))? {
@@ -273,14 +273,27 @@ fn apply_pending(root: &Path) -> Result<String, Error> {
     if !taken(&root.join(plugins::PENDING))? {
         return Ok(none.into());
     }
+    let told = |changed: usize| match changed {
+        0 => none.to_owned(),
+        changed => format!("✓ 已应用 {changed} 个插件的批准与启用状态"),
+    };
+    if root.join("data/yuki.toml").is_file() {
+        let settings = if root.join(".env").is_file() {
+            environment::Document::load(root)?.settings()
+        } else {
+            environment::Values::default()
+        };
+        let core = host::Core::installed();
+        let decide = |body: &Value| core.decide(root, &settings, body);
+        if let Some(changed) = plugins::apply_stopped(root, &decide)? {
+            return Ok(told(changed));
+        }
+    }
     // As upstream's client: named for this run, never taken from the deployment.
     let credential = given_credential().ok_or("缺少 YUKI_CONTROL_CREDENTIAL")?;
     let given = (credential.trim(), Credential::Given);
     let changed = administrate(root, given, |admin| plugins::apply(root, admin))?;
-    let Some(changed) = changed.filter(|changed| *changed > 0) else {
-        return Ok(none.into());
-    };
-    Ok(format!("✓ 已应用 {changed} 个插件的批准与启用状态"))
+    Ok(told(changed.unwrap_or_default()))
 }
 
 /// The guided setup, on this terminal or on whatever standard input is.
@@ -305,13 +318,12 @@ fn guided(options: &Options) -> i32 {
 fn verify(options: &Options) -> Result<i32, Error> {
     let report = health::verify(&options.health_url, options.timeout)?;
     let root = &options.root;
-    let (mut auxiliary, mut values) = (false, environment::Values::default());
-    // Upstream refuses a directory without .env here. What the Bot says of itself needs none.
-    if root.join(".env").is_file() {
-        values = environment::Document::load(root)?.settings();
-        desktop::known_models(root, &values)?;
-        auxiliary = desktop::standing(root, &values)?.auxiliary;
+    let values = desktop::configured(root)?;
+    let standing = desktop::standing(root, &values)?;
+    if !standing.found {
+        return Err("无法读取 webui-config/model_profiles.toml".into());
     }
+    let auxiliary = standing.auxiliary;
     let (mut keyboard, mut output) = (terminal::Console, io::stdout());
     let color = terminal::colored(options.no_color);
     let mut ui = terminal::Terminal::new(color, &mut keyboard, &mut output);
