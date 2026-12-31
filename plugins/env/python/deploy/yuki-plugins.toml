@@ -66,3 +66,21 @@ description = "Look at a file on the person's own computer."
 parallel_read = false
 cacheable = false
 schema = { type = "object" }
+
+# Yuki's stickers: collected from the chats, kept in her environment and picked for a send that asks for one.
+[[plugins]]
+id = "stickers"
+namespace = "official.stickers"
+program = "/usr/local/bin/python3.12"
+args = ["-P", "-m", "yuki.emoji.host_bridge"]
+erasure_args = ["-P", "-m", "yuki.emoji.host_bridge"]
+env = ["YUKI_ENV_MANAGER_SOCKET"]
+grants = ["tool.call", "forget.owner"]
+
+# The Host's own question to the collection; a model is never offered it.
+[[plugins.tools]]
+name = "sticker_catalog"
+description = "Collect a sticker, pick one or read the index."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
