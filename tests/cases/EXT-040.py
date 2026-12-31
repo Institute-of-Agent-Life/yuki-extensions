@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import re
 import runpy
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -194,12 +196,14 @@ def deployment(root, output, binary=None):
         assert "fixture-secret" not in r.stdout + r.stderr, f"{args[0]} printed a credential"
         return r
 
+    setup.binary = binary
+
     def tree(folder):
         return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
     scenes = {}
     for scene in (platforms_scene, configure_scene, environment_scene, pairing_scene,
-                  verify_scene):
+                  verify_scene, wizard_scene):
         scenes[scene.__name__.removesuffix("_scene")] = scene(work, setup, tree)
     return "setup-deployment.json", {"status": "PASS", "scenes": scenes}
 
@@ -359,6 +363,10 @@ class Bot(BaseHTTPRequestHandler):
             if kept is None:
                 return self.answer(404, {"problem": {"code": "not_found"}})
             return self.answer(200, {"data": {"expected_revision": kept[0].get("expected_revision")}})
+        if self.path.startswith("/admin/v1/plugins"):
+            row = {"plugin_id": "monitor", "status": "discovered", "enabled": False, "revision": 1,
+                   "requested_permissions": ["web.read"], "approved_permissions": []}
+            return self.answer(200, {"data": [row] if self.path.endswith("/plugins") else row})
         assert self.path == "/admin/v1/persons/" + self.person
         return self.answer(200, {"data": {"id": self.person, "revision": state.revision}})
 
@@ -439,10 +447,144 @@ def verify_scene(work, setup, tree):
         del server.health["version"]  # The Rust Host names no version yet, so its release cannot be confirmed.
         assert "version" in setup("verify", *args, code=1).stderr
     before = tree(work)
-    refused = {}
-    for action in ("configure", "validate", "apply-pending", "snowluma"):
-        refused[action] = setup(action, "--deployment-root", work, code=1).stderr.strip()
-        assert action in refused[action]
-    assert setup("--deployment-root", work, code=1).stderr.strip() == refused["configure"]
+    refused = {"snowluma": setup("snowluma", "--deployment-root", work, code=1).stderr.strip()}
+    assert "snowluma" in refused["snowluma"]
+    # As upstream answers for a directory that holds no deployment.
+    refused["configure"] = setup("configure", "--deployment-root", work, code=1).stdout.splitlines()[-1]
+    assert refused["configure"] == "× 部署目录不是完整的 Yuki Release 部署包"
+    assert setup("--deployment-root", work, code=1).stdout.splitlines()[-1] == refused["configure"]
+    refused["validate"] = setup("validate", "--deployment-root", work, code=1).stderr.strip()
+    assert "尚未生成 .env" in refused["validate"]
+    assert "没有待应用的插件配置" in setup("apply-pending", "--deployment-root", work).stdout
     assert tree(work) == before
     return {"presets": len(rows), "refused": refused}
+
+
+WIZARD_CORE = """#!/bin/sh
+cat > /dev/null
+[ "$1" = check-model ] && { echo asked >> "$CALLS"; echo '{"answered":true,"total_tokens":7,"error":null}'; exit; }
+[ "$3" = check-install ] && echo '{"ok":true}'
+"""
+# What is typed, line by line, each after the question that has this in it. Upstream's test answers the same way in
+# test_new_setup_writes_platform_credentials_to_the_platform_document.
+TYPED = (("请选择 [", "openai_compatible"), ("主模型 Base URL", "https://api.example.com/v1"),
+         ("主模型 API Key", "fixture-secret-model"), ("主模型名称", "test-model"), ("启用辅助任务模型", "n"),
+         ("单独配置 Embedding", "n"), ("请选择 [", "disabled"), ("单独配置 Vision", "n"), ("启用 Plugin 系统", "y"),
+         ("请选择 [", "enable"), ("启用 Automation", "n"), ("SnowLuma QQ Gateway", "n"), ("启用 Telegram Bot", "y"),
+         ("Telegram Bot Token", "fixture-secret-telegram"), ("请选择 [", "lark"), ("Lark App ID", "cli_lark_setup"),
+         ("Lark App Secret", "fixture-secret-lark"), ("启用 QQ 官方 Bot", "y"), ("QQ 官方 Bot AppID", "102000002"),
+         ("QQ 官方 Bot AppSecret", "fixture-secret-official"), ("沙箱环境", "y"), ("确认写入以上配置", "y"))
+
+
+def typed(command, env, answers):
+    """Run a command on a terminal of its own and type each answer when its question is there."""
+    import pty
+
+    child, terminal = pty.fork()
+    if not child:
+        try:
+            os.execve(command[0], command, env)
+        finally:
+            os._exit(127)
+    seen, at, done = b"", 0, None
+
+    def read(wanted):
+        nonlocal seen, at
+        while wanted is None or (found := seen.find(wanted.encode(), at)) < 0:
+            assert select.select([terminal], [], [], 30)[0], (wanted, seen[-400:].decode(errors="replace"))
+            try:
+                more = os.read(terminal, 4096)
+            except OSError:  # Linux says so when the other side is closed.
+                more = b""
+            if not more:
+                assert wanted is None, (wanted, seen[-400:].decode(errors="replace"))
+                return
+            seen += more
+        at = found + len(wanted.encode())
+
+    try:
+        for question, answer in answers:
+            read(question)
+            os.write(terminal, answer.encode() + (b"" if answer == "\x03" else b"\n"))
+        read(None)
+        done = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    finally:
+        if done is None:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+        os.close(terminal)
+    return done, seen.decode()
+
+
+def wizard_scene(work, setup, tree):
+    if os.name == "nt":
+        return {"status": "not_run", "reason": "The guided setup runs on the terminal of the Linux image"}
+    core, calls = work / "wizard-core.sh", work / "wizard-calls"
+    core.write_text(WIZARD_CORE, encoding="utf-8")
+    core.chmod(0o700)
+    env = {"PATH": os.environ["PATH"], "TERM": "dumb", "YUKI_CORE_BIN": str(core), "CALLS": str(calls)}
+
+    def bundle(name):
+        place = work / name
+        (place / "config").mkdir(parents=True)
+        (place / "plugins/monitor").mkdir(parents=True)
+        (place / ".env.example").write_text("# note\nCOMPOSE_PROFILES=external\nLLM_MODEL=replace-with-model-name\n"
+                                            "UNKNOWN=kept\n", encoding="utf-8")
+        (place / "config/SOUL.md").write_text("persona\n", encoding="utf-8")
+        (place / "plugins/monitor/plugin.toml").write_text(
+            'id = "monitor"\nname = "Monitor"\nversion = "1.0.0"\ndescription = "d"\nentrypoint = "m:P"\n'
+            'plugin_api = "10.0"\nyuki_requires = ">=4.0.0,<5.0"\npermissions = ["web.read"]\n', encoding="utf-8")
+        return place, [str(setup.binary), "--deployment-root", str(place)]
+
+    # Ctrl-C while a secret is typed: the terminal gets its mode back, and nothing is written.
+    place, command = bundle("wizard-left")
+    before = tree(place)
+    code, seen = typed(command, env, [*TYPED[:2], ("主模型 API Key", "\x03")])
+    assert code == 2 and "用户退出，未写入任何配置" in seen and tree(place) == before
+
+    place, command = bundle("wizard")
+    before = tree(place)
+    code, seen = typed(command, env, [*TYPED, ("现在向主模型发送一次纯文字请求", "n")])
+    assert code == 0, seen[-600:]
+    assert "fixture-secret" not in seen and not calls.exists()
+    saved = tree(place)
+    assert set(saved) - set(before) == {
+        ".env", "character/SOUL.md", "data/yuki.toml", "data/platforms.toml", "data/platforms.secrets.json",
+        "data/setup/pending.json", "webui-config/model_profiles.toml", "config/control-operators.toml"}
+    text = saved[".env"].decode()
+    assert "LLM_API_KEY=fixture-secret-model\n" in text and "UNKNOWN=kept\n" in text
+    assert text.count("fixture-secret") == 1
+    assert tomllib.loads(saved["data/platforms.toml"].decode()) == {
+        "telegram": {"enabled": True}, "lark": {"enabled": True, "app_id": "cli_lark_setup"},
+        "qq_official": {"enabled": True, "app_id": "102000002", "sandbox": True}}
+    assert set(json.loads(saved["data/platforms.secrets.json"])["keys"].values()) == {
+        "fixture-secret-telegram", "fixture-secret-lark", "fixture-secret-official"}
+    assert (place / "data/platforms.secrets.json").stat().st_mode & 0o777 == 0o600
+    token = re.search(r"^YUKI_CONTROL_OPERATOR_TOKEN=(\S+)$", text, re.MULTILINE)[1]
+    assert len(token) >= 32 and token not in seen
+    setup("validate", "--deployment-root", place, env={"YUKI_CORE_BIN": str(core), "CALLS": str(calls)})
+    assert tree(place) == saved
+
+    # The chosen plugin is switched on by the running Host, and the choice is then done with.
+    with bot() as (server, url):
+        server.token = token
+        done = setup("apply-pending", "--deployment-root", place, env={"ADMIN_API_URL": url}).stdout
+        assert "已应用 1 个插件" in done and token not in done
+        assert server.effects == ["plugins/yuki/actions/discover", "plugins/monitor/actions/approve",
+                                  "plugins/monitor/actions/enable"]
+    assert not (place / "data/setup/pending.json").exists() and (place / "data/setup/restart-required").exists()
+
+    # Without a terminal the answers come from standard input, the same ones. The end of the input is no yes to a
+    # request that costs money.
+    place, command = bundle("wizard-piped")
+    answers = "".join(answer + "\n" for _, answer in TYPED)
+    piped = subprocess.run(command, input=answers, text=True, encoding="utf-8", capture_output=True, env=env,
+                           timeout=60, start_new_session=True)
+    assert piped.returncode == 0, piped.stdout[-600:]
+    assert "fixture-secret" not in piped.stdout + piped.stderr and not calls.exists()
+    assert tree(place)["data/platforms.secrets.json"] == saved["data/platforms.secrets.json"]
+    place, command = bundle("wizard-asked")
+    code, seen = typed(command, env, [*TYPED, ("现在向主模型发送一次纯文字请求", "y")])
+    assert code == 0 and "本次总用量（token）：7" in seen
+    assert calls.read_text(encoding="utf-8") == "asked\n"
+    return {"written": sorted(set(saved) - set(before)), "requests_without_a_yes": 0}
