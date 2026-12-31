@@ -14,7 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from yuki.config import CommandUnavailable, Settings
-from yuki.host_cli import MAX_ARGUMENT, HostRefused, control, operator
+from yuki.host_cli import HostRefused, control, operator
 
 type Outcome = tuple[dict[str, Any], int]
 
@@ -442,6 +442,10 @@ def _episodes_generate(settings: Settings, args: argparse.Namespace) -> Outcome:
     return {"output": str(args.out), "planned": len(plans), "model_calls": 0, "rejected": []}, 0
 
 
+# One apply is one transaction of the Host's writer, so a long plan goes in several short ones.
+PLAN_BATCH = 128 * 1024 - 1
+
+
 def _episodes_apply(settings: Settings, path: Path) -> Outcome:
     plans = json.loads(path.read_text("utf-8")).get("plans")
     if not isinstance(plans, list):
@@ -449,7 +453,7 @@ def _episodes_apply(settings: Settings, path: Path) -> Outcome:
     batches: list[str] = []
     batch: list[Any] = []
     for plan in plans:
-        if batch and len(json.dumps({"plans": [*batch, plan]}).encode()) > MAX_ARGUMENT:
+        if batch and len(json.dumps({"plans": [*batch, plan]}).encode()) > PLAN_BATCH:
             batches.append(json.dumps({"plans": batch}))
             batch = []
         batch.append(plan)

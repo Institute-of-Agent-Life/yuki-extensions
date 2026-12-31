@@ -316,7 +316,8 @@ def test_model_views(host, capsys):
 FAKE_CORE = """#!{python}
 import json, os, sys
 here = {here!r}
-argv = sys.argv[1:]
+assert sys.argv[1:] == ["--arguments-stdin"], "an argument would show in the process list"
+argv = json.load(sys.stdin)
 with open(here + "/calls.jsonl", "a") as log:
     log.write(json.dumps({{"argv": argv, "token": os.environ.get("ONEBOT_ACCESS_TOKEN")}}) + "\\n")
 for prefix, ok, value in json.load(open(here + "/answers.json")):

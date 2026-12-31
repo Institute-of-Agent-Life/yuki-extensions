@@ -1,4 +1,5 @@
-"""Run `yuki-core` beside its Host. Arguments are always a list; no shell sees them."""
+"""Run `yuki-core` beside its Host. No shell sees the arguments, and they travel on standard input: memory
+text and titles in an argument would show in the process list."""
 
 from __future__ import annotations
 
@@ -10,8 +11,8 @@ from typing import Any
 
 from yuki.config import Settings
 
-# Linux takes at most 128 KiB in one argument, its terminating NUL included.
-MAX_ARGUMENT = 128 * 1024 - 1
+# What yuki-core reads after --arguments-stdin.
+MAX_ARGUMENTS = 16 * 1024 * 1024
 
 
 class HostRefused(RuntimeError):
@@ -38,13 +39,14 @@ def core(
     result_on_failure: bool = False,
 ) -> str:
     """The standard output of one `yuki-core --data DIR ...` run."""
-    argv = [settings.core_binary, "--data", str(data or settings.core_data), *arguments]
-    if any(len(item.encode()) > MAX_ARGUMENT for item in argv):
-        raise ValueError("参数超过单个命令行参数的上限（128 KiB）")
+    argv = [settings.core_binary, "--arguments-stdin"]
+    given = json.dumps(["--data", str(data or settings.core_data), *arguments], ensure_ascii=False)
+    if len(given.encode()) > MAX_ARGUMENTS:
+        raise ValueError("参数超过上限（16 MiB）")
     try:
         done = subprocess.run(  # noqa: S603
             argv,
-            stdin=subprocess.DEVNULL,
+            input=given,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
