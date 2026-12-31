@@ -18,7 +18,7 @@ use std::{
 };
 
 const OPERATORS: &str = "config/control-operators.toml";
-const MODELS: &str = "webui-config/model_profiles.toml";
+pub(super) const MODELS: &str = "webui-config/model_profiles.toml";
 const SETTINGS: &str = "data/yuki.toml";
 /// Keys saved beside the model file. They win over .env, and nothing here writes them.
 const SECRETS: &str = "webui-config/model_profiles.secrets.json";
@@ -31,7 +31,7 @@ const CHECK: &str = ".yuki-setup-check";
 const MARKER: &str = "operation.json";
 const KIND: &str = "yuki setup desktop-configure";
 /// The one persona file.
-const SOUL: &str = "character/SOUL.md";
+pub(super) const SOUL: &str = "character/SOUL.md";
 /// Where the Host kept it before SOUL_FILE counted. A copy there is kept and never merged.
 const COPY: &str = "data/SOUL.md";
 const TOKEN: &str = "YUKI_CONTROL_OPERATOR_TOKEN";
@@ -43,6 +43,14 @@ const ROUTES: [&str; 6] = [
     "memory_self_reflection",
     "memory_dream",
     "plugin_agent_session",
+    "utility_structured",
+];
+/// The tasks upstream gives the auxiliary model, and the two that only this Host routes, which follow them as they
+/// do in a converted file.
+const AUXILIARY: [&str; 4] = [
+    "memory_self_reflection",
+    "memory_extraction",
+    "memory_dream",
     "utility_structured",
 ];
 /// The model capabilities the Host's profile schema names.
@@ -97,7 +105,7 @@ const GRANTED: [&str; 34] = [
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Answers {
+pub(super) struct Answers {
     protocol: String,
     base_url: String,
     #[serde(default)]
@@ -109,13 +117,13 @@ struct Answers {
     capabilities: Vec<String>,
 }
 
-fn random<const N: usize>() -> Result<[u8; N], Error> {
+pub(super) fn random<const N: usize>() -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| "no system randomness")?;
     Ok(bytes)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -171,6 +179,30 @@ impl Answers {
         // The parser's message may quote a submitted value.
         let answers: Self = serde_json::from_str(input)
             .map_err(|_| "安装答案无效：需要 protocol、base_url、model，可选 api_key、provider、capabilities")?;
+        answers.checked()
+    }
+
+    /// What the guided setup was told about the main model.
+    pub(super) fn given(
+        protocol: &str,
+        provider: &str,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Result<Self, Error> {
+        let answers = Self {
+            protocol: protocol.into(),
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            provider: Some(provider.into()),
+            capabilities: Vec::new(),
+        };
+        answers.checked()
+    }
+
+    fn checked(self) -> Result<Self, Error> {
+        let answers = self;
         if !matches!(
             answers.protocol.as_str(),
             "chat_completions" | "responses" | "anthropic_messages" | "gemini"
@@ -214,7 +246,14 @@ impl Answers {
             })
     }
 
-    fn models(&self) -> String {
+    /// The connection as the core is asked about it.
+    pub(super) fn connection(&self) -> Value {
+        json!({"protocol":self.protocol,"provider":self.provider(),"base_url":self.base_url,
+            "api_key":self.api_key,"model":self.model.trim()})
+    }
+
+    /// The model file. `auxiliary` gives the background tasks a model of their own, which .env names.
+    pub(super) fn models(&self, auxiliary: bool) -> String {
         let provider = self.provider();
         // Agent routes require tools.
         let mut capabilities = vec!["tools"];
@@ -228,9 +267,39 @@ impl Answers {
         } else {
             "LLM_API_KEY"
         };
+        let background = if auxiliary {
+            format!(
+                r#"
+[profiles.background_tasks]
+provider = "{provider}"
+protocol = "{protocol}"
+base_url_env = "LLM_FLASH_BASE_URL"
+api_key_env = "LLM_FLASH_API_KEY"
+model_env = "LLM_FLASH_MODEL"
+timeout_seconds = 600.0
+max_retries = 1
+default_temperature = 0.1
+default_max_output_tokens = 8192
+thinking_mode = "enabled"
+reasoning_effort = "medium"
+structured_output_mode = "text_json"
+capabilities = []
+"#,
+                protocol = self.protocol,
+            )
+        } else {
+            String::new()
+        };
         let routes: String = ROUTES
             .iter()
-            .map(|task| format!("{task} = \"primary_agent\"\n"))
+            .map(|task| {
+                let profile = if auxiliary && AUXILIARY.contains(task) {
+                    "background_tasks"
+                } else {
+                    "primary_agent"
+                };
+                format!("{task} = \"{profile}\"\n")
+            })
             .collect();
         format!(
             r#"schema_version = 3
@@ -251,7 +320,7 @@ reasoning_effort = "medium"
 reasoning_effort_env = "LLM_REASONING_EFFORT"
 structured_output_mode = "function_tool"
 capabilities = {capabilities}
-
+{background}
 [routes]
 {routes}"#,
             protocol = self.protocol,
@@ -586,16 +655,21 @@ fn inside(name: &str) -> Option<PathBuf> {
         .collect()
 }
 
-/// A file an earlier run or the user left decides what the Host does. The core reads the whole set
-/// that will be in effect, as a start would, before any of it is written. One that says something
-/// else than these answers would win over them in silence, so the installation stops and names it.
-fn settle(
+/// What the core has against a set of files: the file, a setting of .env, or neither, and the field.
+enum Fault {
+    File(String, String),
+    Setting(String),
+    Other(String),
+}
+
+/// The core reads the whole set that will be in effect, as a start would, before any of it is written.
+fn examine(
     root: &Path,
     planned: &[Planned; 4],
     values: &Values,
     connection: &Value,
     verify: &Verify,
-) -> Result<(), Error> {
+) -> Result<Option<Fault>, Error> {
     let [models, _, _, secrets] = planned;
     let staged: Vec<_> = planned
         .iter()
@@ -619,7 +693,7 @@ fn settle(
     let report = verify(&stage.0, values, connection)
         .map_err(|_| "yuki-core 没能核对这次的设置；未做任何修改。用 YUKI_CORE_BIN 指定它后重跑")?;
     if report["ok"] == true {
-        return Ok(());
+        return Ok(None);
     }
     // Both come from the core's fixed lists; a longer or stranger one is not repeated.
     let field = report["field"]
@@ -630,14 +704,37 @@ fn settle(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_./".contains(&b))
         })
-        .unwrap_or("content");
+        .unwrap_or("content")
+        .to_owned();
     let name = match report["file"].as_str() {
         Some("settings") => SETTINGS,
         Some("models") => models.name.as_str(),
         Some("secrets") => secrets.name.as_str(),
         Some("operators") => values.get("CONTROL_OPERATORS_FILE").trim(),
-        Some("environment") => return Err(format!("设置 {field} 的值不能用；未做任何修改").into()),
-        _ => return Err(format!("Host 不接受这次的答案（{field}）；未做任何修改").into()),
+        Some("environment") => return Ok(Some(Fault::Setting(field))),
+        _ => return Ok(Some(Fault::Other(field))),
+    };
+    Ok(Some(Fault::File(name.to_owned(), field)))
+}
+
+/// A file an earlier run or the user left decides what the Host does. One that says something else than these
+/// answers would win over them in silence, so the installation stops and names it.
+fn settle(
+    root: &Path,
+    planned: &[Planned; 4],
+    values: &Values,
+    connection: &Value,
+    verify: &Verify,
+) -> Result<(), Error> {
+    let (name, field) = match examine(root, planned, values, connection, verify)? {
+        None => return Ok(()),
+        Some(Fault::File(name, field)) => (name, field),
+        Some(Fault::Setting(field)) => {
+            return Err(format!("设置 {field} 的值不能用；未做任何修改").into());
+        }
+        Some(Fault::Other(field)) => {
+            return Err(format!("Host 不接受这次的答案（{field}）；未做任何修改").into());
+        }
     };
     Err(if planned.iter().any(|file| file.kept && file.name == name) {
         format!(
@@ -650,7 +747,189 @@ fn settle(
 }
 
 /// The core's report on a directory, the settings in .env and the connection chosen here.
-type Verify<'a> = dyn Fn(&Path, &Values, &Value) -> io::Result<Value> + 'a;
+pub(super) type Verify<'a> = dyn Fn(&Path, &Values, &Value) -> io::Result<Value> + 'a;
+
+/// A first installation that the core has read whole. Nothing of it is written yet.
+pub(super) struct Installation {
+    env: String,
+    pub(super) values: Values,
+    soul: Vec<u8>,
+    planned: [Planned; 4],
+}
+
+/// Put the installation together. `values` are the whole .env, and `fixed` names those that are decided here.
+pub(super) fn prepare(
+    root: &Path,
+    document: &Document,
+    values: &Values,
+    fixed: &[&str],
+    models: (String, Value),
+    verify: &Verify,
+) -> Result<Installation, Error> {
+    let (added, connection) = models;
+    // One setting may be made of others. So what counts is what the finished file says when it is read again,
+    // which is what the Host gets.
+    let document = Document::new(&document.merge(values, fixed)?);
+    let mut values = document.values();
+    let policy = operator(root, &mut values)?;
+    let env = document.merge(&values, &["CONTROL_OPERATORS_FILE", TOKEN])?;
+    let mut values = Document::new(&env).values();
+    // The persona is one file. Its content comes from the first of these that is there.
+    let source = [SOUL, COPY, "config/SOUL.md"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())
+        .ok_or("部署目录缺少 config/SOUL.md")?;
+    let soul = fs::read(source).map_err(|_| "SOUL.md 无法读取")?;
+    let operators = values.get("CONTROL_OPERATORS_FILE").trim().to_owned();
+    let (models, secrets) = if exists(&root.join(CONVERTED))? {
+        (CONVERTED, CONVERTED_SECRETS)
+    } else {
+        (MODELS, SECRETS)
+    };
+    values.set("MODEL_PROFILES_FILE", models);
+    let settings = host_settings(&values, models)?;
+    let planned = [
+        Planned::new(root, models, Some(added), 0o600)?,
+        Planned::new(root, &operators, policy, 0o644)?,
+        Planned::new(root, SETTINGS, Some(settings), 0o600)?,
+        Planned::new(root, secrets, None, 0o600)?,
+    ];
+    settle(root, &planned, &values, &connection, verify)?;
+    Ok(Installation {
+        env,
+        values,
+        soul,
+        planned,
+    })
+}
+
+impl Installation {
+    /// The name of a model file that was there before and stays.
+    pub(super) fn models_kept(&self) -> Option<&str> {
+        let models = &self.planned[0];
+        models.kept.then_some(models.name.as_str())
+    }
+
+    /// Whether this installation made the operator, and the settings that hold the operators' credentials.
+    pub(super) fn operators(&self) -> (bool, Vec<String>) {
+        let policy = &self.planned[1];
+        let table: toml::Table = policy
+            .content
+            .as_deref()
+            .and_then(|content| std::str::from_utf8(content).ok())
+            .and_then(|text| toml::from_str(text).ok())
+            .unwrap_or_default();
+        let listed = table.get("operators").and_then(toml::Value::as_array);
+        let names = listed
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("enabled").and_then(toml::Value::as_bool) != Some(false))
+            .filter_map(|item| item.get("token_env")?.as_str().map(str::to_owned))
+            .collect();
+        (!policy.kept && policy.content.is_some(), names)
+    }
+
+    /// Write it. `more` writes what else belongs to it, before the .env that completes it.
+    pub(super) fn write(
+        &self,
+        root: &Path,
+        more: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for name in [
+            "data",
+            "character",
+            "config",
+            "webui-config",
+            "workspace",
+            "plugins",
+        ] {
+            fs::create_dir_all(root.join(name))?;
+        }
+        add(&root.join(SOUL), &self.soul, 0o640, None)?;
+        for file in &self.planned {
+            if let (Some(content), false) = (&file.content, file.kept) {
+                add(&root.join(&file.name), content, file.mode, None)?;
+            }
+        }
+        more()?;
+        // .env completes the installation, so it is written only over the very files the core has read.
+        for file in &self.planned {
+            if current(root, &file.name)? != file.content {
+                return Err(format!("{} 刚被另一个程序改动，已保留；请重跑", file.name).into());
+            }
+        }
+        if !add(&root.join(".env"), self.env.as_bytes(), 0o600, None)? {
+            return Err(".env 刚被另一个程序写入，已保留；请重跑".into());
+        }
+        Ok(())
+    }
+}
+
+/// The connection a model file and its saved keys give the Agent, as the Host makes it out of them.
+fn agent(models: &[u8], secrets: Option<&[u8]>, values: &Values) -> Option<Value> {
+    let models: Value = toml::from_str(std::str::from_utf8(models).ok()?).ok()?;
+    let keys: Value = match secrets {
+        Some(secrets) => serde_json::from_slice(secrets).ok()?,
+        None => Value::Null,
+    };
+    let profile = &models["profiles"][models["routes"]["chat_agent"].as_str()?];
+    // A name that is given in .env counts before the value beside it.
+    let either = |name: &str| {
+        let named = profile[format!("{name}_env")].as_str().unwrap_or_default();
+        match values.get(named).trim() {
+            "" => profile[name].as_str().map(str::to_owned),
+            value => Some(value.to_owned()),
+        }
+    };
+    let alias = profile["api_key_env"].as_str().unwrap_or_default();
+    let key = keys["keys"][alias].as_str();
+    Some(
+        json!({"protocol":profile["protocol"].as_str()?,"provider":profile["provider"].as_str()?,
+        "base_url":either("base_url")?,"model":either("model")?,
+        "api_key":key.unwrap_or_else(|| values.get(alias))}),
+    )
+}
+
+/// `validate`: hold the deployment as it is against what a start reads. Nothing is changed.
+pub(super) fn validate(root: &Path, verify: &Verify) -> Result<(), Error> {
+    if !root.join(".env").is_file() {
+        return Err("尚未生成 .env，请先运行 yuki setup".into());
+    }
+    let mut values = Document::load(root)?.settings();
+    let named = values.get("MODEL_PROFILES_FILE").trim().to_owned();
+    let below = named.strip_prefix("/app/").unwrap_or(&named);
+    if ![MODELS, CONVERTED].contains(&below) && !Path::new(&named).starts_with(root) {
+        return Err(
+            ".env 的 MODEL_PROFILES_FILE 仍指向旧路径；先改为 webui-config/model_profiles.toml。"
+                .into(),
+        );
+    }
+    let (models, secrets) = if exists(&root.join(CONVERTED))? {
+        (CONVERTED, CONVERTED_SECRETS)
+    } else {
+        (MODELS, SECRETS)
+    };
+    values.set("MODEL_PROFILES_FILE", models);
+    let operators = values.get("CONTROL_OPERATORS_FILE").trim().to_owned();
+    let planned = [
+        Planned::new(root, models, None, 0o600)?,
+        Planned::new(root, &operators, None, 0o644)?,
+        Planned::new(root, SETTINGS, None, 0o600)?,
+        Planned::new(root, secrets, None, 0o600)?,
+    ];
+    let content = planned[0].content.as_deref();
+    let content = content.ok_or_else(|| format!("无法读取 {models}"))?;
+    let connection = agent(content, planned[3].content.as_deref(), &values)
+        .ok_or_else(|| format!("{models} 没有可用的主模型连接"))?;
+    match examine(root, &planned, &values, &connection, verify)? {
+        None => Ok(()),
+        Some(Fault::File(name, field)) => Err(format!("{name} 不能用（{field}）").into()),
+        Some(Fault::Setting(field) | Fault::Other(field)) => {
+            Err(format!("设置 {field} 的值不能用").into())
+        }
+    }
+}
 
 /// `check` sends one text request to the model chosen here and gives upstream's report of it.
 pub(super) fn configure(
@@ -681,72 +960,20 @@ pub(super) fn configure(
     for (name, value) in decided {
         values.set(name, value);
     }
-    // One setting may be made of others. So what counts is what the finished file says when it is read again,
-    // which is what the Host gets.
-    let document = Document::new(&document.merge(&values, &decided.map(|(name, _)| name))?);
-    let mut values = document.values();
-    let policy = operator(root, &mut values)?;
-    let env = document.merge(&values, &["CONTROL_OPERATORS_FILE", TOKEN])?;
-    let mut values = Document::new(&env).values();
-    let character = root.join(SOUL);
-    let copy = root.join(COPY);
-    // The persona is one file. Its content comes from the first of these that is there.
-    let source = [character.clone(), copy.clone(), root.join("config/SOUL.md")]
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or("部署目录缺少 config/SOUL.md")?;
-    let soul = fs::read(source).map_err(|_| "SOUL.md 无法读取")?;
-    let operators = values.get("CONTROL_OPERATORS_FILE").trim().to_owned();
-    let (models, secrets) = if exists(&root.join(CONVERTED))? {
-        (CONVERTED, CONVERTED_SECRETS)
-    } else {
-        (MODELS, SECRETS)
-    };
-    values.set("MODEL_PROFILES_FILE", models);
-    let settings = host_settings(&values, models)?;
-    let planned = [
-        Planned::new(root, models, Some(answers.models()), 0o600)?,
-        Planned::new(root, &operators, policy, 0o644)?,
-        Planned::new(root, SETTINGS, Some(settings), 0o600)?,
-        Planned::new(root, secrets, None, 0o600)?,
-    ];
-    let connection = json!({"protocol":answers.protocol,"provider":answers.provider(),
-        "base_url":answers.base_url,"api_key":answers.api_key,"model":answers.model.trim()});
-    settle(root, &planned, &values, &connection, verify)?;
-
-    for name in [
-        "data",
-        "character",
-        "config",
-        "webui-config",
-        "workspace",
-        "plugins",
-    ] {
-        fs::create_dir_all(root.join(name))?;
-    }
-    add(&character, &soul, 0o640, None)?;
-    for file in &planned {
-        if let (Some(content), false) = (&file.content, file.kept) {
-            add(&root.join(&file.name), content, file.mode, None)?;
-        }
-    }
-    // .env completes the installation, so it is written only over the very files the core has read.
-    for file in &planned {
-        if current(root, &file.name)? != file.content {
-            return Err(format!("{} 刚被另一个程序改动，已保留；请重跑", file.name).into());
-        }
-    }
-    if !add(&root.join(".env"), env.as_bytes(), 0o600, None)? {
-        return Err(".env 刚被另一个程序写入，已保留；请重跑".into());
-    }
+    let fixed = decided.map(|(name, _)| name);
+    let connection = answers.connection();
+    let models = (answers.models(false), connection.clone());
+    let installation = prepare(root, &document, &values, &fixed, models, verify)?;
+    installation.write(root, &|| Ok(()))?;
     // As upstream: a model file that was there before is not tried.
-    let connection = if planned[0].kept {
+    let connection = if installation.models_kept().is_some() {
         Value::Null
     } else {
         check(&connection)
     };
     let mut result = json!({"configured":true,"version":RELEASE,"connection_check":connection});
-    if copy.is_file() && fs::read(&copy).ok() != fs::read(&character).ok() {
+    let copy = root.join(COPY);
+    if copy.is_file() && fs::read(&copy).ok() != fs::read(root.join(SOUL)).ok() {
         result["different_persona_kept"] = json!(COPY);
     }
     let ignored: Vec<_> = answers
@@ -827,6 +1054,67 @@ mod tests {
             .into_iter()
             .map(|name| (name.to_owned(), fs::read(root.join(name)).unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn an_installation_is_validated_as_it_is_and_stays() {
+        let work = bundle();
+        let root = work.path();
+        let check = || super::validate(root, &core).map_err(|error| error.to_string());
+        assert!(check().unwrap_err().contains("尚未生成 .env"));
+        configure(root, &body("https://api.example/v1", "m")).unwrap();
+        let env = fs::read_to_string(root.join(".env")).unwrap();
+        assert_eq!(check(), Ok(()));
+        assert_eq!(fs::read_to_string(root.join(".env")).unwrap(), env);
+        assert!(!root.join(CHECK).exists());
+
+        fs::write(root.join(".env"), env.replace(MODELS, "config/old.toml")).unwrap();
+        assert!(check().unwrap_err().contains("旧路径"));
+        fs::write(root.join(".env"), &env).unwrap();
+        fs::remove_file(root.join(MODELS)).unwrap();
+        assert!(check().unwrap_err().contains(MODELS));
+    }
+
+    #[test]
+    fn a_saved_key_and_a_named_setting_count_before_what_is_written_beside_them() {
+        let models = "[profiles.main]\nprotocol=\"responses\"\nprovider=\"openai\"\nbase_url=\"https://a/v1\"\nmodel=\"m\"\nmodel_env=\"LLM_MODEL\"\napi_key_env=\"KEY\"\n[routes]\nchat_agent=\"main\"\n";
+        let mut values = Values::default();
+        values.set("KEY", "environment");
+        values.set("LLM_MODEL", "named");
+        let found = agent(models.as_bytes(), None, &values).unwrap();
+        assert_eq!(
+            found,
+            json!({"protocol":"responses","provider":"openai","base_url":"https://a/v1",
+                "model":"named","api_key":"environment"})
+        );
+        let saved = br#"{"version":1,"keys":{"KEY":"saved"}}"#;
+        let found = agent(models.as_bytes(), Some(saved), &values).unwrap();
+        assert_eq!(found["api_key"], "saved");
+    }
+
+    #[test]
+    fn an_auxiliary_model_gets_the_background_tasks_and_changes_nothing_else() {
+        let answers =
+            Answers::given("gemini", "gemini", "https://api.example/v1", "k", "m").unwrap();
+        let read = |auxiliary| -> Value { toml::from_str(&answers.models(auxiliary)).unwrap() };
+        let (plain, both) = (read(false), read(true));
+        assert!(plain["profiles"].get("background_tasks").is_none());
+        assert_eq!(
+            both["profiles"]["primary_agent"],
+            plain["profiles"]["primary_agent"]
+        );
+        let added = &both["profiles"]["background_tasks"];
+        assert_eq!(added["protocol"], "gemini");
+        assert_eq!(added["api_key_env"], "LLM_FLASH_API_KEY");
+        for task in ROUTES {
+            assert_eq!(plain["routes"][task], "primary_agent");
+            let wanted = if AUXILIARY.contains(&task) {
+                "background_tasks"
+            } else {
+                "primary_agent"
+            };
+            assert_eq!(both["routes"][task], wanted, "{task}");
+        }
     }
 
     #[test]
@@ -1237,7 +1525,7 @@ mod tests {
             let input = json!({"protocol":protocol,"provider":provider,"base_url":"https://a.example",
                 "model":"m","capabilities":["image_input","tools","video_input"]});
             let answers = Answers::read(&input.to_string()).unwrap();
-            let models: toml::Table = toml::from_str(&answers.models()).unwrap();
+            let models: toml::Table = toml::from_str(&answers.models(false)).unwrap();
             let profile = &models["profiles"]["primary_agent"];
             assert_eq!(profile["provider"].as_str(), Some(expected));
             assert_eq!(profile["protocol"].as_str(), Some(protocol));

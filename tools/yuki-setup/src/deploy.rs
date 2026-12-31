@@ -12,6 +12,9 @@ mod http;
 mod manager;
 mod pairing;
 mod platforms;
+mod plugins;
+mod terminal;
+mod wizard;
 use crate::Error;
 use serde_json::Value;
 use std::{
@@ -54,6 +57,7 @@ struct Options {
     network: bool,
     url: String,
     json: bool,
+    no_color: bool,
     health_url: String,
     timeout: Duration,
 }
@@ -112,6 +116,7 @@ fn parse(args: &[String]) -> Result<Options, Error> {
         network: switches.contains("--network"),
         url: values.remove("--url").unwrap_or_default(),
         json: switches.contains("--json"),
+        no_color: switches.contains("--no-color"),
         health_url: values
             .remove("--health-url")
             .unwrap_or_else(|| HEALTH.into()),
@@ -194,25 +199,74 @@ fn provider_presets(json: bool) -> Result<String, Error> {
     Ok(lines.collect::<Vec<_>>().join("\n"))
 }
 
-/// Pair through the running Bot's own Admin interface, with the operator credential that setup
-/// created. Neither the credential nor a reply's content enters an error message.
-fn desktop_pair(root: &Path) -> Result<Value, Error> {
-    let credential = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
-    if credential.is_empty() {
-        return Err("缺少 YUKI_CONTROL_OPERATOR_TOKEN".into());
-    }
+/// The running Bot's own Admin interface, with one operator credential. Neither the credential nor a reply's
+/// content enters an error message.
+fn administrate<T>(
+    root: &Path,
+    credential: &str,
+    work: impl FnOnce(pairing::Admin) -> Result<T, Error>,
+) -> Result<T, Error> {
     let base = setting(root, "ADMIN_API_URL", "http://127.0.0.1:8080")?;
     let base = base.trim_end_matches('/');
-    pairing::pair(&stdin()?, &|method, path, body| {
+    work(&|method, path, body| {
         let request = http::Request {
             method,
             url: &format!("{base}/admin/v1/{path}"),
-            bearer: Some(&credential),
+            bearer: Some(credential),
             body: body.map(Value::to_string),
         };
         let (status, reply) = http::send(&request, Duration::from_secs(30))?;
         Ok((status, serde_json::from_slice(&reply).unwrap_or_default()))
     })
+}
+
+/// Pair with the operator credential that setup created.
+fn desktop_pair(root: &Path) -> Result<Value, Error> {
+    let credential = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
+    if credential.is_empty() {
+        return Err("缺少 YUKI_CONTROL_OPERATOR_TOKEN".into());
+    }
+    let input = stdin()?;
+    administrate(root, &credential, |admin| pairing::pair(&input, admin))
+}
+
+/// Carry out the plugin choice of the guided setup, with the credential the caller of the management command
+/// uses, or else the one setup created.
+fn apply_pending(root: &Path) -> Result<String, Error> {
+    let none = "○ 没有待应用的插件配置";
+    if !taken(&root.join(plugins::PENDING))? {
+        return Ok(none.into());
+    }
+    let _held = lock(root)?;
+    let own = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
+    let credential = setting(root, "YUKI_CONTROL_CREDENTIAL", &own)?;
+    if credential.is_empty() {
+        return Err("缺少 YUKI_CONTROL_CREDENTIAL".into());
+    }
+    let changed = administrate(root, &credential, |admin| plugins::apply(root, admin))?;
+    let Some(changed) = changed.filter(|changed| *changed > 0) else {
+        return Ok(none.into());
+    };
+    let mark = b"plugin-selection-changed\n";
+    replace(&root.join(plugins::RESTART), mark, 0o644, None, &|| true)?;
+    Ok(format!("✓ 已应用 {changed} 个插件的批准与启用状态"))
+}
+
+/// The guided setup, on this terminal or on whatever standard input is.
+fn guided(options: &Options) -> i32 {
+    let core = host::Core::installed();
+    let place = wizard::Place {
+        root: &options.root,
+        check: &|connection| {
+            core.ask("check-model", &connection.to_string())
+                .unwrap_or_default()
+        },
+        verify: &|stage, settings, connection| core.examine(stage, settings, connection),
+    };
+    let (mut keyboard, mut output) = (terminal::Console, io::stdout());
+    let color = terminal::colored(options.no_color);
+    let mut ui = terminal::Terminal::new(color, &mut keyboard, &mut output);
+    wizard::run(&place, &mut ui)
 }
 
 fn act(options: &Options) -> Result<i32, Error> {
@@ -221,6 +275,21 @@ fn act(options: &Options) -> Result<i32, Error> {
         Ok(0)
     };
     match options.action.as_str() {
+        "configure" => Ok(guided(options)),
+        "validate" => {
+            let _held = lock(&options.root)?;
+            let core = host::Core::installed();
+            let verify = |stage: &Path, settings: &environment::Values, connection: &Value| {
+                core.examine(stage, settings, connection)
+            };
+            desktop::validate(&options.root, &verify)?;
+            println!("✓ 配置通过本地严格验证；未发起任何计费 API 请求");
+            Ok(0)
+        }
+        "apply-pending" => {
+            println!("{}", apply_pending(&options.root)?);
+            Ok(0)
+        }
         "desktop-configure" => {
             let input = stdin()?;
             let _held = lock(&options.root)?;

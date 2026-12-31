@@ -20,7 +20,7 @@ fn among(names: &[&str], name: &str) -> bool {
 }
 
 /// Settings by name, in the order they were first set.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Values(Vec<(String, String)>);
 
 impl Values {

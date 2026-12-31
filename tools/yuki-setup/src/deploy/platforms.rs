@@ -226,6 +226,125 @@ fn move_document(root: &Path, process: &dyn Fn(&str) -> Option<String>) -> Resul
     Ok(result)
 }
 
+/// The platform pair as setup finds it, and as the answers make it.
+pub(super) struct Pair {
+    found: Bundle,
+    sections: BTreeMap<String, toml::Table>,
+    keys: BTreeMap<String, String>,
+    changed: bool,
+}
+
+/// What was answered about one platform.
+#[derive(Clone)]
+pub(super) struct Change {
+    pub(super) enabled: bool,
+    pub(super) settings: Vec<(&'static str, toml::Value)>,
+    /// The name of its credential and a new value, if one was given.
+    pub(super) secret: Option<(&'static str, String)>,
+}
+
+impl Pair {
+    /// The Host's own pair, or else the one upstream 4.2 saved.
+    pub(super) fn load(root: &Path) -> Result<Self, Error> {
+        let host = root.join("data");
+        check_private(&host.join(SECRETS))?;
+        let refused = "平台文档无法读取";
+        let saved = |directory: &Path| Bundle::saved(directory).map_err(|_| refused);
+        let found = saved(&host)?;
+        let source = if found.document.is_none() && found.secrets.is_none() {
+            saved(&root.join("webui-config"))?
+        } else {
+            saved(&host)?
+        };
+        let sections: BTreeMap<String, toml::Table> = match &source.document {
+            Some(raw) => {
+                let text = std::str::from_utf8(raw).map_err(|_| refused)?;
+                toml::from_str(text).map_err(|_| refused)?
+            }
+            None => BTreeMap::new(),
+        };
+        let keys = match &source.secrets {
+            Some(raw) => {
+                let saved: Keys = serde_json::from_slice(raw).map_err(|_| refused)?;
+                saved.keys
+            }
+            None => BTreeMap::new(),
+        };
+        Ok(Self {
+            changed: found.document.is_none() && source.document.is_some(),
+            found,
+            sections,
+            keys,
+        })
+    }
+
+    pub(super) fn enabled(&self, platform: &str) -> bool {
+        self.flag(platform, "enabled")
+    }
+
+    pub(super) fn flag(&self, platform: &str, name: &str) -> bool {
+        let section = self.sections.get(platform);
+        let value = section.and_then(|section| section.get(name));
+        value.and_then(toml::Value::as_bool).unwrap_or(false)
+    }
+
+    pub(super) fn app_id(&self, platform: &str) -> &str {
+        let section = self.sections.get(platform);
+        let value = section.and_then(|section| section.get("app_id"));
+        value.and_then(toml::Value::as_str).unwrap_or_default()
+    }
+
+    pub(super) fn has_key(&self, name: &str) -> bool {
+        self.keys.contains_key(name)
+    }
+
+    pub(super) fn change(&mut self, platform: &str, change: &Change) -> Result<(), Error> {
+        let section = self.sections.entry(platform.to_owned()).or_default();
+        section.insert("enabled".into(), toml::Value::Boolean(change.enabled));
+        for (name, value) in &change.settings {
+            section.insert((*name).to_owned(), value.clone());
+        }
+        let mut valid = valid_section(platform, section);
+        if let Some((name, value)) = &change.secret {
+            valid &= valid_key(name, value);
+            self.keys.insert((*name).to_owned(), value.clone());
+        }
+        self.changed = true;
+        if valid {
+            Ok(())
+        } else {
+            Err("平台凭据无效或平台文档无法读取".into())
+        }
+    }
+
+    pub(super) fn names(&self) -> Vec<&str> {
+        let names = self.sections.keys().map(String::as_str);
+        names.filter(|name| self.enabled(name)).collect()
+    }
+
+    /// Secrets first, as `move_document` writes them: a platform is never on without its credential.
+    pub(super) fn save(&self, root: &Path) -> Result<(), Error> {
+        if !self.changed {
+            return Ok(());
+        }
+        let host = root.join("data");
+        let account = owner(if host.is_dir() { &host } else { root })?;
+        let secrets = serde_json::to_vec(&json!({"version":1,"keys":self.keys}))?;
+        let document = toml::to_string(&self.sections)?.into_bytes();
+        for (name, content, found) in [
+            (SECRETS, secrets, &self.found.secrets),
+            (DOCUMENT, document, &self.found.document),
+        ] {
+            let path = host.join(name);
+            let unchanged = || read(&path).is_ok_and(|now| now == *found);
+            if !replace(&path, &content, 0o600, account, &unchanged)? {
+                return Err(format!("data/{name} 刚被另一个程序写入，已保留；请重跑").into());
+            }
+        }
+        Ok(())
+    }
+}
+
 fn uses_snowluma(values: &Values) -> bool {
     values
         .get("COMPOSE_PROFILES")

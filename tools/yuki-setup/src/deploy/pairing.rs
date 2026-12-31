@@ -21,7 +21,7 @@ struct Pairing {
 }
 
 /// Sends one Admin request: method, path under /admin/v1/ and body; gives status and reply.
-type Admin<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> io::Result<(u16, Value)>;
+pub(super) type Admin<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> io::Result<(u16, Value)>;
 
 fn identifier(value: &str) -> Result<String, Error> {
     let value = value.to_ascii_lowercase();
@@ -53,12 +53,12 @@ fn data(path: &str, status: u16, reply: &Value) -> Result<Value, Error> {
     Err(format!("管理接口拒绝 {path}：HTTP {status}（{code}）").into())
 }
 
-fn read(admin: Admin, path: &str) -> Result<Value, Error> {
+pub(super) fn read(admin: Admin, path: &str) -> Result<Value, Error> {
     let (status, reply) = admin("GET", path, None).map_err(|_| "Bot 管理接口没有响应")?;
     data(path, status, &reply)
 }
 
-fn change(admin: Admin, path: &str, id: &str, mut body: Value) -> Result<Value, Error> {
+pub(super) fn change(admin: Admin, path: &str, id: &str, mut body: Value) -> Result<Value, Error> {
     body["request_id"] = json!(id);
     match admin("POST", path, Some(&body)) {
         Ok((status, reply)) if status < 500 => data(path, status, &reply),

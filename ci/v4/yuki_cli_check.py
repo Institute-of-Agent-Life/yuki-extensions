@@ -1,10 +1,11 @@
 """The `yuki` management command: its unit tests in the locked environment, then the real command on a real Host.
 
 The client and env packages and the Plugin API 10 SDK lie in separate folders, as installed wheels may, so each run
-also imports one `yuki` out of all three. The Host part needs the pinned candidate of YUKI_HOST_BINARY, _SHA256 and _COMMIT; without
-one it is recorded as not run. The one model that is configured is at an address where nothing answers.
+also imports one `yuki` out of all three. The Host part needs the pinned candidate of YUKI_HOST_BINARY, _SHA256 and
+_COMMIT; without one it is recorded as not run. The start after an import of models also needs deploy/start.sh of that
+commit, which YUKI_HOST_START names. The one model that is configured is at an address where nothing answers.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from hashlib import file_digest, sha256
 import json
 import os
@@ -12,11 +13,15 @@ from pathlib import Path
 import secrets
 import select
 import shutil
+import sqlite3
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 import language_runner as lr
+
+START = "YUKI_HOST_START"
 
 CLIENT, ENV = "plugins/client/python", "plugins/env/python"
 API10, ECHO = "compat/plugin-api10", "com.example.echo"
@@ -243,6 +248,153 @@ def scene(host):
     return {"status": "passed", "commit": os.environ[HOST[2]], "runs": host.runs}
 
 
+# A stopped Python Yuki 4.2.1, with what `yuki-core upgrade` and the import read of its database.
+STOPPED = """
+CREATE TABLE alembic_version(version_num TEXT PRIMARY KEY);
+INSERT INTO alembic_version VALUES('0187');
+CREATE TABLE persons(id TEXT PRIMARY KEY,enabled INTEGER,revision INTEGER);
+INSERT INTO persons VALUES('alive',1,4);
+CREATE TABLE accounts(id TEXT PRIMARY KEY,platform TEXT,external_account_id TEXT);
+INSERT INTO accounts VALUES('a','qq','123');
+CREATE TABLE account_assignments(id TEXT PRIMARY KEY,account_id TEXT,kind TEXT,person_id TEXT,status TEXT);
+INSERT INTO account_assignments VALUES('x','a','person','alive','active');
+CREATE TABLE spaces(id TEXT PRIMARY KEY,enabled INTEGER);
+INSERT INTO spaces VALUES('group',1);
+CREATE TABLE space_bindings(id TEXT PRIMARY KEY,space_id TEXT,platform TEXT,external_space_id TEXT);
+INSERT INTO space_bindings VALUES('binding','group','qq','111');
+CREATE TABLE canonical_conversations(id TEXT PRIMARY KEY,kind TEXT,space_id TEXT,generation INTEGER,person_id TEXT);
+INSERT INTO canonical_conversations VALUES('scene','group','group',3,NULL);
+CREATE TABLE chat_events(id INTEGER PRIMARY KEY,canonical_conversation_id TEXT,author_person_id TEXT,
+    content TEXT,occurred_at TEXT,reply_to_event_id INTEGER);
+INSERT INTO chat_events VALUES(1,'scene','alive','hello','2025-11-01T00:11:22Z',NULL);
+CREATE TABLE memory_facts(id INTEGER PRIMARY KEY,kind TEXT,scope_type TEXT,canonical_subject_person_id TEXT,
+    status TEXT,content TEXT,canonical_subject_space_id TEXT,canonical_visibility_person_id TEXT,
+    canonical_visibility_space_id TEXT);
+CREATE TABLE memory_evidence(id INTEGER PRIMARY KEY,fact_id INTEGER,event_id INTEGER);
+CREATE TABLE memory_distill_pending(fact_id INTEGER PRIMARY KEY);
+CREATE TABLE skills(id TEXT PRIMARY KEY,version INTEGER,teacher_person_id TEXT);
+CREATE TABLE skill_versions(id INTEGER PRIMARY KEY,skill_id TEXT,version INTEGER,author_person_id TEXT,
+    source_event_id INTEGER);
+CREATE TABLE character_profile(id TEXT PRIMARY KEY,display_name TEXT);
+INSERT INTO character_profile VALUES('character','Mio');
+CREATE TABLE runtime_config_overrides(id INTEGER PRIMARY KEY,version INTEGER NOT NULL,config_key TEXT NOT NULL,
+    scope_type TEXT NOT NULL,value_json TEXT NOT NULL,apply_mode TEXT NOT NULL,canonical_person_id TEXT,
+    canonical_space_id TEXT);
+INSERT INTO runtime_config_overrides VALUES(1,1,'llm.max_output_tokens','global','771','hot',NULL,NULL);
+"""
+# What the start script calls. Only root can give files away. A test it makes as the Host's account is made as this
+# one. Before the Host runs, the core says whether it reads the connection it is given; then it listens on loopback.
+STAND_INS = {
+    "chown": "exit 0",
+    "setpriv": 'while [ "${1#--}" != "$1" ]; do shift; done\nexec "$@"',
+    "python": 'exec "$REAL_PYTHON" "$@"',
+    "yuki-core": """for last; do :; done
+if [ "$last" = run ]; then
+    sed 's/0\\.0\\.0\\.0:8080/127.0.0.1:0/' "$APP/data/yuki.toml" > "$APP/data/listen.new"
+    mv "$APP/data/listen.new" "$APP/data/yuki.toml"
+    for asked in right wrong; do
+        "$REAL_CORE" --data "$APP/data" check-install < "$APP/../$asked.json" > "$APP/../$asked.answer"
+    done
+fi
+exec "$REAL_CORE" "$@\"""",
+}
+
+
+class Stopped(Host):
+    """A stopped Python deployment directory, which the start script starts with the pinned Host."""
+
+    def __init__(self, host, script):
+        root = host.work.with_name("joined")
+        self.binary, self.python, self.packages, self.token = host.binary, host.python, host.packages, host.token
+        self.work, self.data, self.runs, self.url = root / "app", root / "app/data", [], "http://127.0.0.1:9"
+        for name in ("app/data", "app/webui-config", "app/config", "app/character", "bin", "bundled"):
+            (root / name).mkdir(parents=True)
+        for name, body in STAND_INS.items():
+            (root / "bin" / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            (root / "bin" / name).chmod(0o755)
+        self.base = {**host.base, "PATH": f"{root / 'bin'}{os.pathsep}{os.defpath}", "HOME": str(root)}
+        self.script, self.key = root / "start.sh", secrets.token_urlsafe(24)
+        text = script.read_text(encoding="utf-8")
+        for name, value in (("app", self.work), ("bundled", root / "bundled")):
+            line, = (line for line in text.splitlines() if line.startswith(name + "=/"))
+            text = text.replace(line, f"{name}='{value}'", 1)
+        self.script.write_text(text, encoding="utf-8")
+        with closing(sqlite3.connect(self.data / "yuki.db")) as db:
+            db.executescript(STOPPED)
+        self.models = self.work / "webui-config/model_profiles.toml"
+        self.models.write_text(MODELS.replace('api_key_env = ""', 'api_key_env = "SAVED_KEY"'), encoding="utf-8")
+        keys = self.models.with_name("model_profiles.secrets.json")
+        keys.write_text(json.dumps({"version": 1, "keys": {"SAVED_KEY": self.key}}), encoding="utf-8")
+        keys.chmod(0o600)
+        (self.work / "character/SOUL.md").write_text("Mio.\n", encoding="utf-8")
+        (self.work / "config/operators.toml").write_text(
+            f'[[operators]]\nprincipal_id="{uuid4()}"\ntoken_env="YUKI_TEST_OPERATOR"\n'
+            f"capabilities={json.dumps(CAPABILITIES)}\n", encoding="utf-8")
+        connection = dict(protocol="chat_completions", provider="openai_compatible", base_url="http://127.0.0.1:9/v1",
+                          model="nobody-answers")
+        for name, key in (("right", self.key), ("wrong", self.key + "x")):
+            (root / f"{name}.json").write_text(json.dumps({**connection, "api_key": key}), encoding="utf-8")
+            (root / f"{name}.json").chmod(0o600)
+
+    @contextmanager
+    def running(self):
+        env = {**self.base, "APP": str(self.work), "REAL_CORE": str(self.binary), "REAL_PYTHON": sys.executable,
+               "YUKI_TEST_OPERATOR": self.token, "MODEL_PROFILES_FILE": "webui-config/model_profiles.toml",
+               "CONTROL_OPERATORS_FILE": "config/operators.toml", "SOUL_FILE": "character/SOUL.md",
+               # The fixture's database has not all that a live takeover reads.
+               "YUKI_UPGRADE_HISTORY_ONLY": "yes"}
+        with open(self.work.parent / "errors", "wb") as errors, subprocess.Popen(
+                ["sh", str(self.script)], cwd=self.work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=errors, bufsize=0) as server:
+            boot = {}
+            try:
+                while boot.get("status") != "ready":
+                    line = server.stdout.readline() if select.select([server.stdout], [], [], 60)[0] else b""
+                    said = (self.work.parent / "errors").read_text(encoding="utf-8").replace(self.key, "***")
+                    check(line, "the start script does not reach the Host: " + said[-600:])
+                    try:
+                        boot = json.loads(line)
+                    except ValueError:
+                        continue
+                self.url = "http://" + boot["listen"]
+                yield
+                self.core("operator", "shutdown")
+                check(server.wait(timeout=15) == 0, "Host shutdown failed")
+            finally:
+                if server.poll() is None:
+                    server.kill()
+                    server.wait(timeout=10)
+
+    def answer(self, name):
+        return json.loads((self.work.parent / f"{name}.answer").read_text())
+
+
+def start_after_import(host, script):
+    """`yuki admin model migrate-legacy` with the real core, then the real start script on what it left."""
+    place = Stopped(host, script)
+    original, database = place.models.read_bytes(), (place.data / "yuki.db").read_bytes()
+    made, _ = place.yuki("admin", "model", "migrate-legacy")
+    check(made["ok"] and made["status"] == "reconciled", "the stopped installation's models are imported")
+    check(place.key not in json.dumps(made), "the import repeats no key")
+    check((place.models.read_bytes(), (place.data / "yuki.db").read_bytes()) == (original, database),
+          "the originals stay for the previous image")
+    imported = place.work / "webui-config/yuki-core/model_profiles.toml"
+    written = imported.read_bytes()
+    with place.running():
+        check(place.answer("right") == {"ok": True}, "the started Host reads the imported model and its key")
+        check(place.answer("wrong") == {"ok": False, "file": "secrets", "field": "api_key"},
+              "the key comes from the imported secrets")
+        routes, _ = place.yuki("model", "routes")
+        profiles, _ = place.yuki("model", "profiles")
+        used = {task: profiles[routes[task]["profile_id"]]["default_max_output_tokens"]
+                for task in ("chat_agent", "memory_dream")}
+        check(used == {"chat_agent": 771, "memory_dream": 1024},
+              "the running Host has the setting that only the import took over")
+    check(imported.read_bytes() == written, "the start keeps the imported file")
+    check(place.key not in (place.work.parent / "errors").read_text(encoding="utf-8"), "the start prints no key")
+    return {"status": "passed", "used": used, "runs": place.runs}
+
+
 def verify(root, output):
     place = lr.formal_place("ext-039-yuki", root=root, scope=(CLIENT, ENV))
     try:
@@ -273,6 +425,9 @@ def verify(root, output):
             same_commands(host, place.work / TABLE)
             shutil.copytree(root / API10 / "examples/plugins" / ECHO, host.work / ECHO)
             report["host"] = scene(host)
+            script = os.environ.get(START)
+            report["start_after_import"] = (start_after_import(host, Path(script)) if script else
+                                            {"status": "not_run", "reason": f"no start script of that Host: {START}"})
         (output / "yuki-command.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     finally:
         place.reclaim()
