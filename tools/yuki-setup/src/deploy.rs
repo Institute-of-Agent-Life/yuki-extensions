@@ -3,6 +3,7 @@
 //! yuki.toml and platforms.toml live there, beside the .env that Compose reads. The persona is the
 //! one file SOUL_FILE names.
 //! No message carries a value from .env, stdin or a secret file.
+mod change;
 mod desktop;
 mod environment;
 mod health;
@@ -230,19 +231,27 @@ fn desktop_pair(root: &Path) -> Result<Value, Error> {
     administrate(root, &credential, |admin| pairing::pair(&input, admin))
 }
 
-/// Carry out the plugin choice of the guided setup, with the credential the caller of the management command
-/// uses, or else the one setup created.
-fn apply_pending(root: &Path) -> Result<String, Error> {
-    let none = "○ 没有待应用的插件配置";
-    if !taken(&root.join(plugins::PENDING))? {
-        return Ok(none.into());
-    }
-    let _held = lock(root)?;
+/// The credential the caller of the management command uses, or else the one setup created.
+fn operator_credential(root: &Path) -> Result<String, Error> {
     let own = setting(root, "YUKI_CONTROL_OPERATOR_TOKEN", "")?;
     let credential = setting(root, "YUKI_CONTROL_CREDENTIAL", &own)?;
     if credential.is_empty() {
         return Err("缺少 YUKI_CONTROL_CREDENTIAL".into());
     }
+    Ok(credential)
+}
+
+/// Carry out the plugin choice of the guided setup.
+fn apply_pending(root: &Path) -> Result<String, Error> {
+    let none = "○ 没有待应用的插件配置";
+    if !change::left(root)? && !taken(&root.join(plugins::PENDING))? {
+        return Ok(none.into());
+    }
+    let _held = held(root)?;
+    if !taken(&root.join(plugins::PENDING))? {
+        return Ok(none.into());
+    }
+    let credential = operator_credential(root)?;
     let changed = administrate(root, &credential, |admin| plugins::apply(root, admin))?;
     let Some(changed) = changed.filter(|changed| *changed > 0) else {
         return Ok(none.into());
@@ -262,6 +271,10 @@ fn guided(options: &Options) -> i32 {
                 .unwrap_or_default()
         },
         verify: &|stage, settings, connection| core.examine(stage, settings, connection),
+        plugins: &|| {
+            let credential = operator_credential(&options.root)?;
+            administrate(&options.root, &credential, plugins::known)
+        },
     };
     let (mut keyboard, mut output) = (terminal::Console, io::stdout());
     let color = terminal::colored(options.no_color);
@@ -278,6 +291,9 @@ fn act(options: &Options) -> Result<i32, Error> {
         "configure" => Ok(guided(options)),
         "validate" => {
             let _held = lock(&options.root)?;
+            if change::left(&options.root)? {
+                return Err("上一次 yuki setup 的修改没有写完；先重跑 yuki setup".into());
+            }
             let core = host::Core::installed();
             let verify = |stage: &Path, settings: &environment::Values, connection: &Value| {
                 core.examine(stage, settings, connection)
@@ -292,7 +308,7 @@ fn act(options: &Options) -> Result<i32, Error> {
         }
         "desktop-configure" => {
             let input = stdin()?;
-            let _held = lock(&options.root)?;
+            let _held = held(&options.root)?;
             // One text request to the model just chosen, as upstream's setup sends it.
             let check = |connection: &Value| {
                 host::Core::installed()
@@ -466,6 +482,15 @@ fn lock(root: &Path) -> Result<fs::File, Error> {
     Ok(directory)
 }
 
+/// The lock, and with it the rest of a change that a stopped setup had confirmed.
+fn held(root: &Path) -> Result<fs::File, Error> {
+    let held = lock(root)?;
+    for name in change::finish(root)?.into_iter().flatten() {
+        eprintln!("上一次 yuki setup 被中断后 {name} 又被改动过，已保留现在的内容");
+    }
+    Ok(held)
+}
+
 /// A directory that cannot be locked, as on some shared folders, is not set up: two runs could
 /// each write half of an installation.
 #[cfg(unix)]
@@ -584,7 +609,7 @@ fn take_over(root: &Path, core: &host::Core) -> Result<Option<Value>, Error> {
 }
 
 fn migrate(root: &Path, core: &host::Core) -> Result<Value, Error> {
-    let _held = lock(root)?;
+    let _held = held(root)?;
     let upgrade = take_over(root, core)?;
     let mut result = platforms::migrate(root, &process)?;
     if let Some(upgrade) = upgrade {

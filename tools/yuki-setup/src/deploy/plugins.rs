@@ -4,7 +4,11 @@ use super::{RELEASE, pairing};
 use crate::Error;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
 
 /// Upstream's plugin API; its manifests may name it or an earlier minor version, of which there is none.
 const API: &str = "10.0";
@@ -183,6 +187,67 @@ fn names(value: &Value) -> Option<BTreeSet<&str>> {
     value.as_array()?.iter().map(Value::as_str).collect()
 }
 
+/// What is known of one plugin before the guided setup asks about it.
+pub(super) struct State {
+    pub(super) enabled: bool,
+    /// None for one that is chosen and not applied yet: its approval is still to be given.
+    approved: Option<BTreeSet<String>>,
+}
+
+impl State {
+    /// Whether it is on with an approval of exactly what its manifest asks for now.
+    pub(super) fn holds(&self, requested: &BTreeSet<&str>) -> bool {
+        self.enabled
+            && self.approved.as_ref().is_none_or(|approved| {
+                approved
+                    .iter()
+                    .map(String::as_str)
+                    .eq(requested.iter().copied())
+            })
+    }
+}
+
+pub(super) type States = BTreeMap<String, State>;
+
+/// The saved choice that is not applied yet, if there is one.
+pub(super) fn chosen(root: &Path) -> Result<Option<States>, Error> {
+    let broken = "待应用插件配置损坏；未执行任何插件状态变更";
+    let raw = match fs::read(root.join(PENDING)) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(broken.into()),
+    };
+    let choice: Value = serde_json::from_slice(&raw).map_err(|_| broken)?;
+    let selected = names(&choice["selected_plugins"])
+        .filter(|_| choice["schema_version"] == 1)
+        .ok_or(broken)?;
+    let state = |id: &str| {
+        let state = State {
+            enabled: true,
+            approved: None,
+        };
+        (id.to_owned(), state)
+    };
+    Ok(Some(selected.into_iter().map(state).collect()))
+}
+
+/// The plugins as the running Host has them.
+pub(super) fn known(admin: pairing::Admin) -> Result<States, Error> {
+    let listed = pairing::read(admin, "plugins")?;
+    let state = |row: &Value| {
+        let approved = names(&row["approved_permissions"])?;
+        let state = State {
+            enabled: row["enabled"] == true && row["status"] != "discovered",
+            approved: Some(approved.into_iter().map(str::to_owned).collect()),
+        };
+        Some((row["plugin_id"].as_str()?.to_owned(), state))
+    };
+    let states = listed
+        .as_array()
+        .and_then(|rows| rows.iter().map(state).collect());
+    states.ok_or_else(|| "Bot 管理接口没有给出插件列表".into())
+}
+
 /// Carry the saved choice out through the running Host. How many plugins were switched, or `None` when there was
 /// no choice. The saved choice goes only when all of it is done, so a run that stopped can be repeated.
 pub(super) fn apply(root: &Path, admin: pairing::Admin) -> Result<Option<usize>, Error> {
@@ -289,6 +354,38 @@ mod tests {
         let valid: Vec<_> = valid.iter().map(|manifest| manifest.id.as_str()).collect();
         assert_eq!(valid, ["monitor"]);
         assert_eq!(invalid, ["newer", "renamed", "rights"]);
+    }
+
+    #[test]
+    fn a_plugin_is_on_only_with_the_approval_its_manifest_asks_for() {
+        let work = tempfile::tempdir().unwrap();
+        assert!(chosen(work.path()).unwrap().is_none());
+        let path = work.path().join(PENDING);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, pending(&["chosen".into()]).unwrap()).unwrap();
+        let states = chosen(work.path()).unwrap().unwrap();
+        assert!(states["chosen"].holds(&BTreeSet::from(["web.read"])));
+        fs::write(&path, "{}").unwrap();
+        assert!(chosen(work.path()).is_err());
+
+        let row = |id: &str, status: &str, enabled: bool| {
+            json!({"plugin_id":id,"status":status,"enabled":enabled,
+                "approved_permissions":["web.search","web.read"]})
+        };
+        let rows = json!([
+            row("on", "running", true),
+            row("off", "disabled", false),
+            row("new", "discovered", true)
+        ]);
+        let states = known(&|method, path, _| {
+            assert_eq!((method, path), ("GET", "plugins"));
+            Ok((200, json!({"data":rows})))
+        })
+        .unwrap();
+        let asked = BTreeSet::from(["web.read", "web.search"]);
+        assert!(states["on"].holds(&asked));
+        assert!(states["on"].enabled && !states["on"].holds(&BTreeSet::from(["web.read"])));
+        assert!(!states["off"].holds(&asked) && !states["new"].holds(&asked));
     }
 
     #[test]

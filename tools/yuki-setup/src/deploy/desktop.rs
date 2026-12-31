@@ -6,7 +6,7 @@
 //! and the persona SOUL_FILE names, character/SOUL.md. .env keeps upstream's shape for Compose and
 //! the deployment scripts.
 use super::{
-    RELEASE, add,
+    RELEASE, add, change,
     environment::{Document, Values},
 };
 use crate::Error;
@@ -441,6 +441,25 @@ fn as_started(settings: &[u8], models: &str) -> Vec<u8> {
     toml::to_string(&table).map_or_else(|_| settings.to_vec(), String::into_bytes)
 }
 
+/// The model file a start uses, and the keys beside it.
+fn in_effect(root: &Path) -> Result<(&'static str, &'static str), Error> {
+    Ok(if exists(&root.join(CONVERTED))? {
+        (CONVERTED, CONVERTED_SECRETS)
+    } else {
+        (MODELS, SECRETS)
+    })
+}
+
+/// The persona is one file. Its content comes from the first of these that is there.
+fn persona(root: &Path) -> Result<Vec<u8>, Error> {
+    let source = [SOUL, COPY, "config/SOUL.md"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())
+        .ok_or("部署目录缺少 config/SOUL.md")?;
+    Ok(fs::read(source).map_err(|_| "SOUL.md 无法读取")?)
+}
+
 /// The regular file `name` holds now, or None.
 fn current(root: &Path, name: &str) -> Result<Option<Vec<u8>>, Error> {
     let path = root.join(name);
@@ -489,6 +508,26 @@ impl Planned {
             content: found.or_else(|| added.map(String::into_bytes)),
             mode,
         })
+    }
+}
+
+impl Planned {
+    /// For a policy: whether it is made here, and the settings that hold the operators' credentials.
+    fn operators(&self) -> (bool, Vec<String>) {
+        let table: toml::Table = self
+            .content
+            .as_deref()
+            .and_then(|content| std::str::from_utf8(content).ok())
+            .and_then(|text| toml::from_str(text).ok())
+            .unwrap_or_default();
+        let listed = table.get("operators").and_then(toml::Value::as_array);
+        let names = listed
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("enabled").and_then(toml::Value::as_bool) != Some(false))
+            .filter_map(|item| item.get("token_env")?.as_str().map(str::to_owned))
+            .collect();
+        (!self.kept && self.content.is_some(), names)
     }
 }
 
@@ -774,19 +813,9 @@ pub(super) fn prepare(
     let policy = operator(root, &mut values)?;
     let env = document.merge(&values, &["CONTROL_OPERATORS_FILE", TOKEN])?;
     let mut values = Document::new(&env).values();
-    // The persona is one file. Its content comes from the first of these that is there.
-    let source = [SOUL, COPY, "config/SOUL.md"]
-        .into_iter()
-        .map(|name| root.join(name))
-        .find(|path| path.is_file())
-        .ok_or("部署目录缺少 config/SOUL.md")?;
-    let soul = fs::read(source).map_err(|_| "SOUL.md 无法读取")?;
+    let soul = persona(root)?;
     let operators = values.get("CONTROL_OPERATORS_FILE").trim().to_owned();
-    let (models, secrets) = if exists(&root.join(CONVERTED))? {
-        (CONVERTED, CONVERTED_SECRETS)
-    } else {
-        (MODELS, SECRETS)
-    };
+    let (models, secrets) = in_effect(root)?;
     values.set("MODEL_PROFILES_FILE", models);
     let settings = host_settings(&values, models)?;
     let planned = [
@@ -813,21 +842,7 @@ impl Installation {
 
     /// Whether this installation made the operator, and the settings that hold the operators' credentials.
     pub(super) fn operators(&self) -> (bool, Vec<String>) {
-        let policy = &self.planned[1];
-        let table: toml::Table = policy
-            .content
-            .as_deref()
-            .and_then(|content| std::str::from_utf8(content).ok())
-            .and_then(|text| toml::from_str(text).ok())
-            .unwrap_or_default();
-        let listed = table.get("operators").and_then(toml::Value::as_array);
-        let names = listed
-            .into_iter()
-            .flatten()
-            .filter(|item| item.get("enabled").and_then(toml::Value::as_bool) != Some(false))
-            .filter_map(|item| item.get("token_env")?.as_str().map(str::to_owned))
-            .collect();
-        (!policy.kept && policy.content.is_some(), names)
+        self.planned[1].operators()
     }
 
     /// Write it. `more` writes what else belongs to it, before the .env that completes it.
@@ -891,25 +906,241 @@ fn agent(models: &[u8], secrets: Option<&[u8]>, values: &Values) -> Option<Value
     )
 }
 
+/// Refuse a deployment whose .env names a model file somewhere else than setup knows it.
+pub(super) fn known_models(root: &Path, values: &Values) -> Result<(), Error> {
+    let named = values.get("MODEL_PROFILES_FILE").trim();
+    let below = named.strip_prefix("/app/").unwrap_or(named);
+    if [MODELS, CONVERTED].contains(&below) || Path::new(named).starts_with(root) {
+        return Ok(());
+    }
+    Err(
+        ".env 的 MODEL_PROFILES_FILE 仍指向旧路径；先改为 webui-config/model_profiles.toml。"
+            .into(),
+    )
+}
+
+/// Have the core read the files of a deployment that is set up, with the connection they give the Agent.
+fn sound(
+    root: &Path,
+    planned: &[Planned; 4],
+    values: &Values,
+    verify: &Verify,
+) -> Result<Value, Error> {
+    let [models, _, _, secrets] = planned;
+    let name = &models.name;
+    let content = models.content.as_deref();
+    let content = content.ok_or_else(|| format!("无法读取 {name}"))?;
+    let connection = agent(content, secrets.content.as_deref(), values)
+        .ok_or_else(|| format!("{name} 没有可用的主模型连接"))?;
+    match examine(root, planned, values, &connection, verify)? {
+        None => Ok(connection),
+        Some(Fault::File(name, field)) => Err(format!("{name} 不能用（{field}）").into()),
+        Some(Fault::Setting(field) | Fault::Other(field)) => {
+            Err(format!("设置 {field} 的值不能用").into())
+        }
+    }
+}
+
+/// What the model file of a deployment that is set up says.
+pub(super) struct Standing {
+    /// The Agent's connection, or None without a file or a usable route.
+    pub(super) connection: Option<Value>,
+    /// Whether the background tasks have a model of their own.
+    pub(super) auxiliary: bool,
+}
+
+pub(super) fn standing(root: &Path, values: &Values) -> Result<Standing, Error> {
+    let (models, secrets) = in_effect(root)?;
+    let Some(content) = current(root, models)? else {
+        return Ok(Standing {
+            connection: None,
+            auxiliary: false,
+        });
+    };
+    let table: Value = std::str::from_utf8(&content)
+        .ok()
+        .and_then(|text| toml::from_str(text).ok())
+        .ok_or_else(|| format!("{models} 无法读取"))?;
+    let routes = &table["routes"];
+    Ok(Standing {
+        connection: agent(&content, current(root, secrets)?.as_deref(), values),
+        auxiliary: routes["memory_dream"] != routes["chat_agent"],
+    })
+}
+
+/// The model file with the search backend that is chosen here. Everything else in it stays as it is written.
+fn searched(content: &[u8]) -> Result<Vec<u8>, Error> {
+    const NAME: &str = "search_backend";
+    const WANTED: &str = "\"model\"";
+    let refused = "无法在模型配置里改 search_backend；未做任何修改。请用 yuki admin model 修改";
+    let text = std::str::from_utf8(content).map_err(|_| refused)?;
+    let table = |text: &str| toml::from_str::<toml::Table>(text).map_err(|_| refused);
+    let mut wanted = table(text)?;
+    if wanted.get(NAME).and_then(toml::Value::as_str) == Some("model") {
+        return Ok(content.to_vec());
+    }
+    wanted.insert(NAME.into(), toml::Value::String("model".into()));
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    let top = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with('['))
+        .unwrap_or(lines.len());
+    // The value of a top-level line of this name.
+    let value = |line: &str, name: &str| -> Option<usize> {
+        let rest = line.trim_start().strip_prefix(name)?.trim_start();
+        let rest = rest.strip_prefix('=')?.trim_start();
+        Some(line.len() - rest.len())
+    };
+    let place = |name: &str| {
+        let mut numbered = lines[..top].iter().enumerate();
+        numbered.find_map(|(at, line)| Some((at, value(line, name)?)))
+    };
+    if let Some((at, start)) = place(NAME) {
+        let line = &lines[at];
+        let quote = line[start..].chars().next().unwrap_or_default();
+        let end = line[start..].get(1..).and_then(|rest| rest.find(quote));
+        let end = start + end.ok_or(refused)? + 2;
+        let changed = format!("{}{WANTED}{}", &line[..start], &line[end..]);
+        lines[at] = changed;
+    } else {
+        // Where upstream's setup puts it.
+        let at = place("schema_version").map_or(0, |(at, _)| at + 1);
+        lines.insert(at, format!("{NAME} = {WANTED}\n"));
+    }
+    let changed = lines.concat();
+    // A line that only looks like one of its settings, inside a longer value, shows here.
+    if table(&changed)? != wanted {
+        return Err(refused.into());
+    }
+    Ok(changed.into_bytes())
+}
+
+/// What the answers change about the model file.
+pub(super) struct Models {
+    /// The file for a deployment that has none.
+    pub(super) made: Option<String>,
+    /// Whether the Agent's searches go to its own model from now on.
+    pub(super) search: bool,
+}
+
+/// A change of a deployment that is set up, which the core has read whole. Nothing of it is written yet.
+pub(super) struct Revision {
+    /// In the order they are to be written in: .env completes the change.
+    pub(super) files: Vec<change::File>,
+    pub(super) values: Values,
+    pub(super) connection: Value,
+    /// Whether the model file is new.
+    pub(super) made: bool,
+    policy: Planned,
+}
+
+impl Revision {
+    pub(super) fn operators(&self) -> (bool, Vec<String>) {
+        self.policy.operators()
+    }
+
+    /// Whether a running Host has to start again, by what upstream marks as such.
+    pub(super) fn restarts(&self) -> bool {
+        let mut files = self.files.iter();
+        files.any(|file| file.name != SOUL && file.before.as_ref() != Some(&file.after))
+    }
+}
+
+/// Put a change together. Of .env only the settings that get another value are written again; the others keep
+/// their lines, also when one is made of others.
+pub(super) fn revise(
+    root: &Path,
+    document: &Document,
+    values: &Values,
+    models: Models,
+    verify: &Verify,
+) -> Result<Revision, Error> {
+    let before = document.text().as_bytes().to_vec();
+    let document = Document::new(&document.merge(values, &[])?);
+    let mut values = document.values();
+    let policy = operator(root, &mut values)?;
+    let env = document.merge(&values, &[])?;
+    let mut settings = Document::new(&env).settings();
+    let operators = settings.get("CONTROL_OPERATORS_FILE").trim().to_owned();
+    let (name, secrets) = in_effect(root)?;
+    let found = current(root, name)?;
+    let content = match &found {
+        Some(content) if models.search => searched(content)?,
+        Some(content) => content.clone(),
+        None => models
+            .made
+            .ok_or_else(|| format!("无法读取 {name}"))?
+            .into_bytes(),
+    };
+    settings.set("MODEL_PROFILES_FILE", name);
+    let host = host_settings(&settings, name)?;
+    let planned = [
+        Planned {
+            name: name.to_owned(),
+            content: Some(content.clone()),
+            mode: change::mode(&root.join(name), 0o600),
+            kept: found.is_some(),
+        },
+        Planned::new(root, &operators, policy, 0o644)?,
+        // Without one the next start makes this one.
+        Planned::new(root, SETTINGS, Some(host), 0o600)?,
+        Planned::new(root, secrets, None, 0o600)?,
+    ];
+    let connection = sound(root, &planned, &settings, verify)?;
+    let made = found.is_none();
+    let [models, policy, _, _] = planned;
+    let mut files = Vec::new();
+    if found.as_ref() != Some(&content) {
+        files.push(change::File {
+            name: models.name,
+            before: found,
+            after: content,
+            mode: models.mode,
+            backed: true,
+        });
+    }
+    if let (Some(content), false) = (&policy.content, policy.kept) {
+        files.push(change::File {
+            name: policy.name.clone(),
+            before: None,
+            after: content.clone(),
+            mode: policy.mode,
+            backed: true,
+        });
+    }
+    if !exists(&root.join(SOUL))? {
+        files.push(change::File {
+            name: SOUL.into(),
+            before: None,
+            after: persona(root)?,
+            mode: 0o640,
+            backed: false,
+        });
+    }
+    files.push(change::File {
+        name: ".env".into(),
+        before: Some(before),
+        after: env.into_bytes(),
+        mode: 0o600,
+        backed: true,
+    });
+    Ok(Revision {
+        files,
+        values: settings,
+        connection,
+        made,
+        policy,
+    })
+}
+
 /// `validate`: hold the deployment as it is against what a start reads. Nothing is changed.
 pub(super) fn validate(root: &Path, verify: &Verify) -> Result<(), Error> {
     if !root.join(".env").is_file() {
         return Err("尚未生成 .env，请先运行 yuki setup".into());
     }
     let mut values = Document::load(root)?.settings();
-    let named = values.get("MODEL_PROFILES_FILE").trim().to_owned();
-    let below = named.strip_prefix("/app/").unwrap_or(&named);
-    if ![MODELS, CONVERTED].contains(&below) && !Path::new(&named).starts_with(root) {
-        return Err(
-            ".env 的 MODEL_PROFILES_FILE 仍指向旧路径；先改为 webui-config/model_profiles.toml。"
-                .into(),
-        );
-    }
-    let (models, secrets) = if exists(&root.join(CONVERTED))? {
-        (CONVERTED, CONVERTED_SECRETS)
-    } else {
-        (MODELS, SECRETS)
-    };
+    known_models(root, &values)?;
+    let (models, secrets) = in_effect(root)?;
     values.set("MODEL_PROFILES_FILE", models);
     let operators = values.get("CONTROL_OPERATORS_FILE").trim().to_owned();
     let planned = [
@@ -918,17 +1149,7 @@ pub(super) fn validate(root: &Path, verify: &Verify) -> Result<(), Error> {
         Planned::new(root, SETTINGS, None, 0o600)?,
         Planned::new(root, secrets, None, 0o600)?,
     ];
-    let content = planned[0].content.as_deref();
-    let content = content.ok_or_else(|| format!("无法读取 {models}"))?;
-    let connection = agent(content, planned[3].content.as_deref(), &values)
-        .ok_or_else(|| format!("{models} 没有可用的主模型连接"))?;
-    match examine(root, &planned, &values, &connection, verify)? {
-        None => Ok(()),
-        Some(Fault::File(name, field)) => Err(format!("{name} 不能用（{field}）").into()),
-        Some(Fault::Setting(field) | Fault::Other(field)) => {
-            Err(format!("设置 {field} 的值不能用").into())
-        }
-    }
+    sound(root, &planned, &values, verify).map(|_| ())
 }
 
 /// `check` sends one text request to the model chosen here and gives upstream's report of it.
@@ -992,6 +1213,36 @@ mod tests {
     use super::*;
 
     const KEY: &str = "isolated-local-test";
+
+    // Upstream: test_existing_setup_native_selection_replaces_old_tavily_inheritance, for the file; and, for what
+    // of it stays, test_setup_rewrite_keeps_semantic_route_and_concurrent_saves.
+    #[test]
+    fn the_search_backend_is_changed_and_the_rest_of_the_file_stays() {
+        let rest = "# mine\n[profiles.a]\nmodel = \"m\" # kept\nheaders = { X-Fixture = \"kept\" }\n[semantic_observation]\nroute = \"jev\"\n";
+        for (top, wanted) in [
+            (
+                "schema_version = 3\n",
+                "schema_version = 3\nsearch_backend = \"model\"\n",
+            ),
+            (
+                "search_backend = 'tavily' # old\nschema_version = 3\n",
+                "search_backend = \"model\" # old\nschema_version = 3\n",
+            ),
+            ("search_backend=\"model\"\n", "search_backend=\"model\"\n"),
+            ("", "search_backend = \"model\"\n"),
+        ] {
+            let done = searched(format!("{top}{rest}").as_bytes()).unwrap();
+            let done = String::from_utf8(done).unwrap();
+            assert_eq!(done, format!("{wanted}{rest}"));
+        }
+        for broken in [
+            "not toml",
+            "search_backend = 7\n",
+            "note = \"\"\"\nsearch_backend = 'x'\n\"\"\"\n",
+        ] {
+            assert!(searched(broken.as_bytes()).is_err(), "{broken}");
+        }
+    }
 
     fn configure(root: &Path, input: &str) -> Result<Value, Error> {
         super::configure(root, input, &|_| Value::Null, &core)
