@@ -311,3 +311,337 @@ def test_model_views(host, capsys):
     ]
     assert rows["all"]["invocations"] == rows["chat_agent"]["total_tokens"] / 15 == 2
     assert len(rows["memory_dream"]) == 12 and not any(rows["memory_dream"].values())
+
+
+FAKE_CORE = """#!{python}
+import json, os, sys
+here = {here!r}
+argv = sys.argv[1:]
+with open(here + "/calls.jsonl", "a") as log:
+    log.write(json.dumps({{"argv": argv, "token": os.environ.get("ONEBOT_ACCESS_TOKEN")}}) + "\\n")
+for prefix, ok, value in json.load(open(here + "/answers.json")):
+    if argv[2:2 + len(prefix)] == prefix:
+        if ok:
+            print(json.dumps(value, ensure_ascii=False))
+            sys.exit(0)
+        print(json.dumps({{"error": value}}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(1)
+sys.exit("unexpected " + repr(argv))
+"""
+
+
+class Core:
+    """A `yuki-core` that records its arguments and answers the longest prepared prefix."""
+
+    def __init__(self, directory):
+        self.directory, self.answers = directory, []
+        self.data = directory / "data"
+        self.data.mkdir()
+        self.binary = directory / "yuki-core"
+        self.binary.write_text(FAKE_CORE.format(python=sys.executable, here=str(directory)))
+        self.binary.chmod(0o755)
+        (directory / "answers.json").write_text("[]")
+
+    def reply(self, *prefix, value, ok=True):
+        self.answers = [row for row in self.answers if row[0] != list(prefix)]
+        self.answers.append([list(prefix), ok, value])
+        self.answers.sort(key=lambda row: -len(row[0]))
+        (self.directory / "answers.json").write_text(json.dumps(self.answers))
+
+    def refuse(self, *prefix, reason):
+        self.reply(*prefix, value="operator: " + json.dumps(reason), ok=False)
+
+    def calls(self):
+        """Every run since the last look, without `--data DIR`."""
+        log = self.directory / "calls.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        log.unlink(missing_ok=True)
+        assert all(row["argv"][:2] == ["--data", str(self.data)] for row in rows)
+        return [row["argv"][2:] for row in rows]
+
+
+@pytest.fixture
+def core(tmp_path, monkeypatch):
+    directory = tmp_path / "core"
+    directory.mkdir()
+    core = Core(directory)
+    monkeypatch.setenv("YUKI_CORE_BIN", str(core.binary))
+    monkeypatch.setenv("YUKI_CORE_DATA", str(core.data))
+    return core
+
+
+SET = {"fact_ids": [3, 1], "source": "owner", "considered_through": 9, "revision": 2, "selected_at": None}
+SHOWN_SET = {
+    "fact_ids": [3, 1],
+    "source": "owner",
+    "revision": 2,
+    "considered_through_fact_id": 9,
+    "selected_at": None,
+}
+
+
+def test_resident_commands(core, capsys):
+    resident = ["memory", "resident"]
+    core.reply("operator", "resident", "show", value={"owner": "self", "core_set": SET})
+    assert main([*resident, "show", "--self"]) == 0
+    assert shown(capsys) == {"owner": "self:self", "explicit_fact_ids": None, "core_set": SHOWN_SET}
+    core.reply(
+        "operator", "resident", "render", value={"text": "常驻记忆", "fact_ids": [3], "omitted_explicit": 1}
+    )
+    assert main([*resident, "render", "--conversation", "-c; rm"]) == 0
+    assert capsys.readouterr().out == '常驻记忆\n{\n  "fact_ids": [\n    3\n  ],\n  "omitted_explicit": 1\n}\n'
+    core.reply("operator", "resident", "set", value={"owner": "space:g", "core_set": SET})
+    assert main([*resident, "set", "--space", "g", "--facts", "3, 1"]) == 0
+    assert shown(capsys) == {"owner": "space:g", "core_set": SHOWN_SET}
+    core.refuse("operator", "resident", "set", reason="at most 10 facts per owner")
+    assert main([*resident, "set", "--self", "--facts", ""]) == 1
+    assert shown(capsys) == {"owner": "self:self", "error": "at most 10 facts per owner"}
+    core.reply("operator", "resident", "unlock", value={"owner": "space:g", "unlocked": True})
+    assert main([*resident, "unlock", "--space", "g"]) == 0
+    assert shown(capsys) == {"owner": "space:g", "unlocked": True}
+    dream = {**SET, "source": "dream", "selected_at": "2026-12-01T00:00:00Z"}
+    status = {
+        "due_owners": ["space:g"],
+        "pending": [],
+        "oldest_pending_at": "2026-11-30T00:00:00Z",
+        "sets": [{"owner": "self", "core_set": SET}, {"owner": "space:g", "core_set": dream}],
+    }
+    core.reply("operator", "resident", "status", value=status)
+    assert main([*resident, "status"]) == 0
+    seen = shown(capsys)
+    assert (seen["due_owners"], seen["queue"], seen["last_selected_at"]) == (1, ["space:g"], dream["selected_at"])
+    assert seen["sets"][0] == {"owner": "self:self", **SHOWN_SET}
+    assert [call[2:] for call in core.calls()] == [
+        ["show", "--self"],
+        ["render", "--entry=-c; rm"],
+        ["set", "--space=g", "--facts=3,1"],
+        ["set", "--self", "--facts="],
+        ["unlock", "--space=g"],
+        ["status"],
+    ]
+
+
+def test_episode_commands(core, capsys, tmp_path):
+    episodes = ["memory", "episodes"]
+    row = {"fact_id": 5, "date": "2026-01-02", "since": "2026-01-03T00:00:00Z", "source": "owner"}
+    held = {
+        "owner": "space:g",
+        "memorable": [row],
+        "window": 4,
+        "pending": 1,
+        "months": {},
+        "through": 8,
+        "locked": True,
+        "revision": 3,
+        "as_of": None,
+    }
+    core.reply("operator", "episodes", "show", value=held)
+    core.reply("operator", "episodes", "show", "--entry=new", value={"owner": "space:n", "row": None})
+    assert main([*episodes, "show", "--conversation", "e"]) == 0
+    assert shown(capsys) == {
+        "owner": "space:g",
+        "exists": True,
+        "locked": True,
+        "revision": 3,
+        "through_fact_id": 8,
+        "recent": 4,
+        "pending": 1,
+        "memorable": [row],
+    }
+    assert main([*episodes, "show", "--conversation", "new"]) == 0
+    assert shown(capsys)["exists"] is False
+    core.refuse("operator", "episodes", "set", reason="unavailable_fact: [1, 2]")
+    assert main([*episodes, "set", "--conversation", "e", "--facts", "1,2"]) == 1
+    assert shown(capsys) == {"error": "unavailable_fact", "fact_ids": [1, 2]}
+    core.refuse("operator", "episodes", "lock", reason="no_index_row: space:g")
+    assert main([*episodes, "lock", "--conversation", "e"]) == 1
+    assert shown(capsys) == {"error": "no_index_row", "owner": "space:g"}
+    core.reply("operator", "episodes", "set-title", value={"fact_id": 5, "title": "--新題"})
+    core.calls()
+    assert main([*episodes, "set-title", "--fact", "5", "--text=--新題"]) == 0
+    assert core.calls() == [["operator", "episodes", "set-title", "--", "5", "--新題"]]
+    capsys.readouterr()
+
+    plan = {"owner": "space:g", "generated": list(range(4000)), "memorable": []}
+    core.reply("operator", "episodes", "generate", value={"plans": [plan] * 8})
+    out = tmp_path / "plan.json"
+    assert main([*episodes, "generate", "--all", "--out", str(out)]) == 0
+    assert shown(capsys) == {"output": str(out), "planned": 8, "model_calls": 0, "rejected": []}
+    core.calls()
+    refused = {"owner": "space:g", "code": "snapshot_moved", "fact_ids": []}
+    core.reply("operator", "episodes", "apply", value={"applied": [], "rejected": [refused]})
+    assert main([*episodes, "apply", str(out)]) == 1
+    calls = core.calls()
+    assert len(calls) > 1 and all(len(call[-1].encode()) < 128 * 1024 for call in calls)
+    assert [p for call in calls for p in json.loads(call[-1])["plans"]] == [plan] * 8
+    assert shown(capsys) == {"applied": [], "rejected": [refused] * len(calls)}
+
+
+ENTRY = {"section": "identity", "text": "私密的一行", "fact_ids": [4], "predecessors": [2]}
+
+
+def head(**more):
+    return {
+        "person_id": PERSON,
+        "audience": "public",
+        "merged_into": None,
+        "version": 2,
+        "locked": False,
+        "signature": "s1",
+        "attempted_at": None,
+        "available": {"facts": 1, "signature": "s2"},
+        "entries": [ENTRY],
+        "topics": [{"text": "話題", "fact_ids": [4], "predecessors": [2]}],
+        **more,
+    }
+
+
+def test_profile_reads_hide_text_and_follow_the_root(core, capsys):
+    read = ("operator", "control", "read")
+    core.reply(*read, "memory.profile.show", value=head())
+    old = {"person_id": "old", "audience": "public", "content": False}
+    core.reply(*read, "memory.profile.show", json.dumps(old), value=head(merged_into=PERSON))
+    version = {
+        "version": 2,
+        "source": "owner",
+        "run": None,
+        "created_at": "2026-01-01T00:00:00Z",
+        "entries": 1,
+        "topics": 1,
+        "reason": "原因",
+    }
+    core.reply(*read, "memory.profile.history", value={"versions": [version]})
+    target = ["--person", "old", "--audience", "public"]
+    assert main(["memory", "profile", "show", *target]) == 0
+    text = capsys.readouterr().out
+    assert "私密的一行" not in text
+    seen = json.loads(text)
+    assert (seen["person_id"], seen["reason"], seen["available_signature"]) == (PERSON, "原因", "s2")
+    assert seen["entries"] == [{"section": "identity", "fact_ids": [4]}]
+    assert seen["topics"] == [{"text": "話題", "fact_ids": [4]}]
+    assert main(["memory", "profile", "show", *target, "--content"]) == 0
+    assert shown(capsys)["entries"][0]["text"] == "私密的一行"
+    assert main(["memory", "profile", "history", *target]) == 0
+    assert shown(capsys)["versions"][0]["dream_run_public_id"] is None
+    diff = {"from": 1, "to": 2, "added": [ENTRY], "removed": [], "rewritten": [[ENTRY, ENTRY]]}
+    core.reply(*read, "memory.profile.diff", value={**diff, "unchanged": 0, "reordered": False, "topics": {}})
+    core.calls()
+    assert main(["memory", "profile", "diff", *target, "--from", "1", "--to", "2"]) == 0
+    assert "私密的一行" not in capsys.readouterr().out
+    assert json.loads(core.calls()[-1][-1]) == {"person_id": PERSON, "audience": "public", "from": 1, "to": 2}
+    core.refuse(*read, "memory.profile.diff", reason="unknown_version: 9")
+    assert main(["memory", "profile", "diff", *target, "--from", "1", "--to", "9"]) == 1
+    assert shown(capsys) == {"error": "unknown_version"}
+
+
+def test_profile_writes(core, capsys, tmp_path):
+    read, write = ("operator", "control", "read"), ("operator", "control", "write")
+    core.reply(*read, "memory.profile.show", value=head())
+    done = {"person_id": PERSON, "audience": "public", "version": 3, "written": True, "locked": True}
+    core.reply(*write, "memory.profile.apply", value=done)
+    core.reply(*write, "memory.profile.unlock", value={**done, "locked": False})
+    core.reply(*write, "memory.profile.rollback", value={**done, "dropped": [4]})
+    entry, topic = {k: ENTRY[k] for k in ("section", "text", "fact_ids")}, {"text": "話題", "fact_ids": [4]}
+    planned = {
+        "person_id": PERSON,
+        "audience": "public",
+        "base_version": 2,
+        "signature": "s2",
+        "complete": True,
+        "reason": "離線",
+        "generated": [entry],
+        "entries": [entry],
+        "generated_topics": [topic],
+        "topics": [topic],
+    }
+    plans = [
+        planned,
+        {**planned, "topics": []},
+        {**planned, "base_version": 1},
+        {**planned, "signature": "gone"},
+        {**planned, "complete": False},
+    ]
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps({"generated_at": "2026-01-01T00:00:00+00:00", "profiles": plans}))
+    assert main(["memory", "profile", "apply", str(path)]) == 1
+    result = shown(capsys)
+    assert [(row["edited"], row["locked"]) for row in result["applied"]] == [(False, False), (True, True)]
+    assert [row["code"] for row in result["rejected"]] == ["version_changed", "signature_changed", "incomplete_plan"]
+    writes = [json.loads(call[-1]) for call in core.calls() if call[3] == "memory.profile.apply"]
+    assert [body["reason"] for body in writes] == ["owner apply: 離線", "owner apply (edited): 離線"]
+    assert writes[0]["expected_version"] == 2 and writes[0]["entries"] == [entry]
+
+    target = ["--person", PERSON, "--audience", "public"]
+    assert main(["memory", "profile", "rollback", *target, "--to", "1"]) == 0
+    seen = shown(capsys)
+    assert (seen["rolled_back_to"], seen["current_version"], seen["dropped_fact_ids"]) == (1, 3, [4])
+    core.refuse(*write, "memory.profile.lock", reason="version_conflict")
+    assert main(["memory", "profile", "lock", *target]) == 1
+    assert shown(capsys) == {"error": "version_changed"}
+
+    core.reply(*write, "memory.profile.pin", value={})
+    members = {"space": "g", "members": [PERSON], "source": "owner", "run": None, "updated_at": "t"}
+    core.reply(*read, "memory.profile.members", value=members)
+    core.calls()
+    assert main(["memory", "profile", "members", "--space", "g", "--pin", f"{PERSON}, b"]) == 0
+    assert json.loads(core.calls()[0][-1])["persons"] == [PERSON, "b"]
+    assert shown(capsys)["members"]["person_ids"] == [PERSON]
+
+
+def test_only_the_hosts_own_database_is_accepted(core, capsys, tmp_path):
+    core.reply("operator", "resident", "status", value={"due_owners": [], "oldest_pending_at": None, "sets": []})
+    status = ["memory", "resident", "status", "--database-url"]
+    alias = tmp_path / "alias"
+    alias.symlink_to(core.data)
+    for path in (core.data / "core.sqlite", alias / "core.sqlite"):
+        for scheme in ("sqlite", "sqlite+aiosqlite"):
+            assert main([*status, f"{scheme}:///{path}"]) == 0
+    assert len(core.calls()) == 4
+    capsys.readouterr()
+    for url in (
+        "sqlite+aiosqlite:///./data/yuki.db",
+        f"postgresql://user:{SECRET}@db/yuki",
+        f"sqlite:///{core.data}/core.sqlite?mode=ro",
+        "",
+    ):
+        assert main([*status, url]) == 1
+        output = capsys.readouterr()
+        assert "只能有一个写入者" in output.err and SECRET not in output.err and not output.out
+    assert not core.calls()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "audit --database-url x",
+        "stats --database-url x",
+        "hygiene scan --database-url x",
+        "hygiene apply f --database-url x",
+        "hygiene rebuild-fts f --database-url x",
+        "hygiene task-scoped show --plan p",
+        "hygiene task-scoped apply --plan p",
+        "hygiene task-scoped revert --plan p",
+        "resident check",
+        "resident select --space g --dry-run",
+        "resident show --self --content",
+        "episodes check",
+        "episodes status",
+        "episodes backfill-titles --limit 1",
+        "episodes show --conversation e --content",
+        "profile generate --displayed --out o",
+        "profile check",
+        "profile status",
+    ],
+)
+def test_memory_commands_the_host_lacks_say_so(core, capsys, command):
+    assert main(["memory", *command.split()]) == 1
+    output = capsys.readouterr()
+    assert "不可用：Host 没有" in output.err and not output.out
+    assert not core.calls()
+
+
+def test_a_stopped_host_is_an_error(core, capsys):
+    core.reply("operator", "resident", "status", value="Connection refused (os error 111)", ok=False)
+    assert main(["memory", "resident", "status"]) == 1
+    output = capsys.readouterr()
+    assert "Connection refused" in output.err and not output.out

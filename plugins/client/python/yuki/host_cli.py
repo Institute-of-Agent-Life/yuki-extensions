@@ -1,0 +1,69 @@
+"""Run `yuki-core` beside its Host. Arguments are always a list; no shell sees them."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Mapping
+from typing import Any
+
+from yuki.config import Settings
+
+# Linux takes at most 128 KiB in one argument, its terminating NUL included.
+MAX_ARGUMENT = 128 * 1024 - 1
+
+
+class HostRefused(RuntimeError):
+    """The running Host received the operation and refused it; the text starts with the reason code."""
+
+    @property
+    def code(self) -> str:
+        return str(self).partition(":")[0]
+
+
+def core(settings: Settings, *arguments: str, environment: Mapping[str, str] | None = None) -> str:
+    """The standard output of one `yuki-core --data DIR ...` run."""
+    argv = [settings.core_binary, "--data", str(settings.core_data), *arguments]
+    if any(len(item.encode()) > MAX_ARGUMENT for item in argv):
+        raise ValueError("参数超过单个命令行参数的上限（128 KiB）")
+    try:
+        done = subprocess.run(  # noqa: S603
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise RuntimeError(f"找不到 {settings.core_binary}；用 YUKI_CORE_BIN 指定它") from None
+    if done.returncode == 0:
+        return done.stdout
+    raise _failure(done.stderr, done.returncode)
+
+
+def _failure(stderr: str, code: int) -> RuntimeError:
+    for line in reversed(stderr.splitlines()):
+        try:
+            error = json.loads(line)["error"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if isinstance(error, str):
+            prefix, found, reason = error.partition("operator: ")
+            if found and not prefix:
+                try:
+                    return HostRefused(str(json.loads(reason)))
+                except ValueError:
+                    return HostRefused(reason)
+            return RuntimeError(f"yuki-core：{error}")
+    return RuntimeError(f"yuki-core 以状态 {code} 退出")
+
+
+def operator(settings: Settings, *arguments: str) -> Any:
+    """One operation of the running Host, over its private socket."""
+    return json.loads(core(settings, "operator", *arguments))
+
+
+def control(settings: Settings, verb: str, method: str, body: Mapping[str, Any]) -> Any:
+    return operator(settings, "control", verb, method, json.dumps(body, ensure_ascii=False))

@@ -13,6 +13,7 @@ from yuki.admin_api.cli import add_admin_parser, admin_command
 from yuki.client_sdk.cli import add_client_parser, run_client_command
 from yuki.config import CommandUnavailable, Settings
 from yuki.http_environment import load_http_environment
+from yuki.memory_cli import add_memory_parser, memory_command
 from yuki.plugin_cli import add_model_parser, add_plugin_parser, model_command, plugin_command
 
 
@@ -21,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     add_plugin_parser(commands)
     add_model_parser(commands)
+    add_memory_parser(commands)
     add_admin_parser(commands)
     add_client_parser(commands)
     from yuki.acp_adapter import add_acp_parser
@@ -36,6 +38,8 @@ def manage(args: argparse.Namespace) -> int:
         return asyncio.run(plugin_command(settings, args))
     if args.command == "model":
         return asyncio.run(model_command(settings, args))
+    if args.command == "memory":
+        return memory_command(settings, args)
     if args.admin_command == "model" and args.model_action == "migrate-legacy":
         raise CommandUnavailable("admin model migrate-legacy", "尚未接到 yuki-core import-models")
     return asyncio.run(admin_command(settings, args))
