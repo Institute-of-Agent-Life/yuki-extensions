@@ -618,13 +618,18 @@ def wizard_scene(work, setup, tree):
     setup("validate", "--deployment-root", place, env={"YUKI_CORE_BIN": str(core), "CALLS": str(calls)})
     assert tree(place) == saved
 
+    # Whatever is on this machine's PATH: here the Host runs, so its management interface is asked.
+    running = work / "running-core.sh"
+    running.write_text("#!/bin/sh\ncat > /dev/null\necho '{\"running\":true}'\n", encoding="utf-8")
+    running.chmod(0o700)
+
     # A plugin that asks for more than was shown is not approved, and the choice stays to be made again.
     more = work / "wizard-more"
     shutil.copytree(place, more)
     (more / "data/yuki.toml").write_text(DECLARED.replace('"web.read"', '"web.read", "web.search"'), encoding="utf-8")
     with bot() as (server, url):
         server.token, server.deployment = token, more
-        named = {"ADMIN_API_URL": url, "YUKI_CONTROL_CREDENTIAL": token}
+        named = {"YUKI_CORE_BIN": str(running), "ADMIN_API_URL": url, "YUKI_CONTROL_CREDENTIAL": token}
         refused = setup("apply-pending", "--deployment-root", more, env=named, code=1).stderr
         assert "重新批准" in refused and server.effects == ["plugins/yuki/actions/discover"]
     assert (more / "data/setup/pending.json").exists()
@@ -657,9 +662,10 @@ def wizard_scene(work, setup, tree):
     # The chosen plugin is switched on by the running Host, and the choice is then done with.
     with bot() as (server, url):
         server.token, server.deployment = token, place
-        named = {"ADMIN_API_URL": url, "YUKI_CONTROL_CREDENTIAL": token}
+        named = {"YUKI_CORE_BIN": str(running), "ADMIN_API_URL": url, "YUKI_CONTROL_CREDENTIAL": token}
         # As upstream's client: the operator's own token of .env is not taken for it.
-        refused = setup("apply-pending", "--deployment-root", place, env={"ADMIN_API_URL": url}, code=1).stderr
+        refused = setup("apply-pending", "--deployment-root", place, code=1,
+                        env={"YUKI_CORE_BIN": str(running), "ADMIN_API_URL": url}).stderr
         assert "YUKI_CONTROL_CREDENTIAL" in refused and not server.effects
         done = setup("apply-pending", "--deployment-root", place, env=named).stdout
         assert "已应用 1 个插件" in done and token not in done
