@@ -20,6 +20,8 @@ import language_runner as lr
 
 CLIENT, ENV = "plugins/client/python", "plugins/env/python"
 SUITE = "test_management.py"
+# The stand-in core of those tests parses with this table, which must be the pinned Host's own.
+TABLE, PARSER = "core_commands.json", "core_commands.py"
 HOST = ("YUKI_HOST_BINARY", "YUKI_HOST_SHA256", "YUKI_HOST_COMMIT")
 CAPABILITIES = [
     "control.character.mutate", "control.character.read", "control.health.read", "control.operation.read",
@@ -107,6 +109,24 @@ class Host:
             return done.stdout, done.stderr
 
 
+def same_commands(host, table):
+    """The stand-in core of the tests accepts exactly what this Host's parser accepts."""
+    done = subprocess.run([host.binary, "command-tree"], cwd=host.work, env=host.base, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=20)
+    check(done.returncode == 0, "the Host prints its command tree")
+    real, kept = json.loads(done.stdout), json.loads(table.read_text(encoding="utf-8"))
+    if real != kept:
+        raise AssertionError(f"{CLIENT}/tests/{TABLE} is not this Host's command tree (first difference: "
+                             f"{difference(real, kept)}); replace it with the output of `yuki-core command-tree`")
+
+
+def difference(real, kept, path="yuki-core"):
+    if not (isinstance(real, dict) and isinstance(kept, dict)):
+        return path
+    key = next(key for key in sorted({*real, *kept}) if real.get(key) != kept.get(key))
+    return difference(real.get(key), kept.get(key), f"{path} {key}")
+
+
 def scene(host):
     check(host.yuki("init-db")[0]["status"] == "migrated", "init-db migrates a stopped Host's data")
     _, error = host.yuki("memory", "resident", "status", code=1)
@@ -183,15 +203,20 @@ def verify(root, output):
         shutil.copytree(root / CLIENT / "yuki", packages[0] / "yuki")
         shutil.copytree(root / ENV / "src/yuki", packages[1] / "yuki")
         test, xml = place.work / SUITE, place.work / "tests.xml"
-        shutil.copyfile(root / CLIENT / "tests" / SUITE, test)
+        for name in (SUITE, TABLE, PARSER):
+            shutil.copyfile(root / CLIENT / "tests" / name, place.work / name)
         place.run([python, "-I", "-B", "-c", TESTS, *packages, "-q", "-p", "no:cacheprovider", "--tb=short",
                    "--junitxml", xml, "-o", "asyncio_mode=auto", test], place.work)
         cases = list(ET.parse(xml).iter("testcase"))
         check(cases and all(case.find("skipped") is None for case in cases), "incomplete yuki command suite")
         report = {"lock": sha256(locked.read_bytes()).hexdigest(), "tests": [case.attrib["name"] for case in cases]}
         missing = [name for name in HOST if not os.environ.get(name)]
-        report["host"] = ({"status": "not_run", "reason": "no pinned Host: " + ", ".join(missing)} if missing
-                          else scene(Host(place.work / "host", python, packages)))
+        if missing:
+            report["host"] = {"status": "not_run", "reason": "no pinned Host: " + ", ".join(missing)}
+        else:
+            host = Host(place.work / "host", python, packages)
+            same_commands(host, place.work / TABLE)
+            report["host"] = scene(host)
         (output / "yuki-command.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     finally:
         place.reclaim()

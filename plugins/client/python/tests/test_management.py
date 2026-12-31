@@ -4,9 +4,11 @@ import json
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
+import core_commands
 import pytest
 
 from yuki.__main__ import main
@@ -313,11 +315,19 @@ def test_model_views(host, capsys):
     assert len(rows["memory_dream"]) == 12 and not any(rows["memory_dream"].values())
 
 
+TESTS = str(Path(__file__).resolve().parent)
 FAKE_CORE = """#!{python}
 import json, os, sys
 here = {here!r}
 assert sys.argv[1:] == ["--arguments-stdin"], "an argument would show in the process list"
 argv = json.load(sys.stdin)
+sys.dont_write_bytecode = True
+sys.path.insert(0, {tests!r})
+import core_commands
+if refused := core_commands.problem(argv):
+    with open(here + "/refused.txt", "a") as log:
+        log.write(refused + "\\n")
+    sys.exit(refused)
 with open(here + "/calls.jsonl", "a") as log:
     log.write(json.dumps({{"argv": argv, "token": os.environ.get("ONEBOT_ACCESS_TOKEN")}}) + "\\n")
 for prefix, ok, value in json.load(open(here + "/answers.json")):
@@ -332,14 +342,16 @@ sys.exit("unexpected " + repr(argv))
 
 
 class Core:
-    """A `yuki-core` that records its arguments and answers the longest prepared prefix."""
+    """A `yuki-core` that records its arguments and answers the longest prepared prefix.
+
+    It refuses what the real core's parser refuses, and the test that sent it fails."""
 
     def __init__(self, directory):
         self.directory, self.answers = directory, []
         self.data = directory / "data"
         self.data.mkdir()
         self.binary = directory / "yuki-core"
-        self.binary.write_text(FAKE_CORE.format(python=sys.executable, here=str(directory)))
+        self.binary.write_text(FAKE_CORE.format(python=sys.executable, here=str(directory), tests=TESTS))
         self.binary.chmod(0o755)
         (directory / "answers.json").write_text("[]")
 
@@ -368,7 +380,9 @@ def core(tmp_path, monkeypatch):
     core = Core(directory)
     monkeypatch.setenv("YUKI_CORE_BIN", str(core.binary))
     monkeypatch.setenv("YUKI_CORE_DATA", str(core.data))
-    return core
+    yield core
+    refused = directory / "refused.txt"
+    assert not refused.exists(), refused.read_text()
 
 
 SET = {"fact_ids": [3, 1], "source": "owner", "considered_through": 9, "revision": 2, "selected_at": None}
@@ -383,21 +397,21 @@ SHOWN_SET = {
 
 def test_resident_commands(core, capsys):
     resident = ["memory", "resident"]
-    core.reply("operator", "resident", "show", value={"owner": "self", "core_set": SET})
+    core.reply("operator", "memory", "resident", "show", value={"owner": "self", "explicit": [7], "core_set": SET})
     assert main([*resident, "show", "--self"]) == 0
-    assert shown(capsys) == {"owner": "self:self", "explicit_fact_ids": None, "core_set": SHOWN_SET}
+    assert shown(capsys) == {"owner": "self:self", "explicit_fact_ids": [7], "core_set": SHOWN_SET}
     core.reply(
         "operator", "resident", "render", value={"text": "常驻记忆", "fact_ids": [3], "omitted_explicit": 1}
     )
     assert main([*resident, "render", "--conversation", "-c; rm"]) == 0
     assert capsys.readouterr().out == '常驻记忆\n{\n  "fact_ids": [\n    3\n  ],\n  "omitted_explicit": 1\n}\n'
-    core.reply("operator", "resident", "set", value={"owner": "space:g", "core_set": SET})
+    core.reply("operator", "memory", "resident", "set", value={"owner": "space:g", "core_set": SET})
     assert main([*resident, "set", "--space", "g", "--facts", "3, 1"]) == 0
     assert shown(capsys) == {"owner": "space:g", "core_set": SHOWN_SET}
-    core.refuse("operator", "resident", "set", reason="at most 10 facts per owner")
+    core.refuse("operator", "memory", "resident", "set", reason="at most 10 facts per owner")
     assert main([*resident, "set", "--self", "--facts", ""]) == 1
     assert shown(capsys) == {"owner": "self:self", "error": "at most 10 facts per owner"}
-    core.reply("operator", "resident", "unlock", value={"owner": "space:g", "unlocked": True})
+    core.reply("operator", "memory", "resident", "unlock", value={"owner": "space:g", "unlocked": True})
     assert main([*resident, "unlock", "--space", "g"]) == 0
     assert shown(capsys) == {"owner": "space:g", "unlocked": True}
     dream = {**SET, "source": "dream", "selected_at": "2026-12-01T00:00:00Z"}
@@ -407,12 +421,12 @@ def test_resident_commands(core, capsys):
         "oldest_pending_at": "2026-11-30T00:00:00Z",
         "sets": [{"owner": "self", "core_set": SET}, {"owner": "space:g", "core_set": dream}],
     }
-    core.reply("operator", "resident", "status", value=status)
+    core.reply("operator", "memory", "resident", "status", value=status)
     assert main([*resident, "status"]) == 0
     seen = shown(capsys)
     assert (seen["due_owners"], seen["queue"], seen["last_selected_at"]) == (1, ["space:g"], dream["selected_at"])
     assert seen["sets"][0] == {"owner": "self:self", **SHOWN_SET}
-    assert [call[2:] for call in core.calls()] == [
+    assert [call[3:] for call in core.calls()] == [
         ["show", "--self"],
         ["render", "--entry=-c; rm"],
         ["set", "--space=g", "--facts=3,1"],
@@ -420,6 +434,95 @@ def test_resident_commands(core, capsys):
         ["unlock", "--space=g"],
         ["status"],
     ]
+
+
+def test_a_command_the_core_lacks_is_refused_by_the_stand_in():
+    sound = (
+        ["--data", "d", "operator", "memory", "resident", "set", "--self", "--facts="],
+        ["--data", "d", "operator", "memory", "episodes", "set-title", "--", "5", "--text"],
+        ["--data=d", "init", "--memory-mode", "lexical-only"],
+    )
+    for argv in sound:
+        assert core_commands.problem(argv) is None
+    for argv, reason in (
+        (["operator", "resident", "status"], "yuki-core operator: no command 'resident'"),
+        (["operator", "memory", "resident"], "yuki-core operator memory resident: a command is required"),
+        (["operator", "memory", "resident", "status", "--all"], "yuki-core operator memory resident status: no option --all"),
+        (["operator", "memory", "resident", "set", "--self"], "yuki-core operator memory resident set: missing --facts"),
+        (["operator", "person", "get"], "yuki-core operator person get: missing id"),
+        (["operator", "person", "get", "a", "b"], "yuki-core operator person get: unexpected 'b'"),
+        (["init", "--memory-mode", "none"], "yuki-core init: --memory-mode does not take 'none'"),
+        (["init", "--memory-mode"], "yuki-core init: --memory-mode needs a value"),
+    ):
+        assert core_commands.problem(argv) == reason
+
+
+def conversations(*rows, through=8):
+    return {"through": through, "conversations": list(rows)}
+
+
+GROUP = {"id": "e", "kind": "space", "person": None, "space": "g"}
+DIRECT = {"id": "p", "kind": "private", "person": PERSON, "space": None}
+
+
+def test_renders_of_every_conversation_are_checked(core, capsys):
+    resident, episodes = ("operator", "memory", "resident"), ("operator", "memory", "episodes")
+    core.reply("operator", "memory", "conversations", value=conversations(GROUP, DIRECT))
+    empty = {"text": "", "fact_ids": [], "omitted_explicit": 0}
+    core.reply(*resident, "render", value=empty)
+    core.reply(*resident, "render", "--entry=e", value={**empty, "fact_ids": [3, 1], "omitted_explicit": 2})
+    assert main(["memory", "resident", "check"]) == 0
+    group = {"conversation_id": "e", "kind": "space", "person_id": None, "space_id": "g"}
+    assert shown(capsys) == {
+        "conversations": 2,
+        "with_resident_segment": 1,
+        "unstable": [],
+        "rendered": [{**group, "fact_ids": [3, 1], "omitted_explicit": 2}],
+    }
+    assert [call[-1] for call in core.calls()[1:]] == ["--entry=e"] * 2 + ["--entry=p"] * 2
+    index = {"index_text": "x", "memorable": [5], "window": [6, 7], "through": 8}
+    core.reply(*episodes, "render", value={**index, "memorable": [], "window": []})
+    core.reply(*episodes, "render", "--entry=e", value=index)
+    assert main(["memory", "episodes", "check"]) == 0
+    assert shown(capsys) == {
+        "conversations": 2,
+        "through_fact_id": 8,
+        "with_episodes": 1,
+        "unstable": [],
+        "rendered": [{**group, "index_fact_ids": [5, 6, 7]}],
+    }
+
+
+def test_a_render_that_changes_is_unstable(monkeypatch, capsys, tmp_path):
+    from yuki import memory_cli
+
+    renders = iter([[1], [2]])
+
+    def operator(_settings, *arguments):
+        if arguments[1] == "conversations":
+            return conversations(GROUP)
+        return {"text": "", "fact_ids": next(renders), "omitted_explicit": 0}
+
+    monkeypatch.setattr(memory_cli, "operator", operator)
+    assert main(["memory", "resident", "check"]) == 0
+    assert shown(capsys)["unstable"] == ["e"]
+
+
+def test_content_is_printed_only_when_asked_for(core, capsys):
+    memory = ("operator", "memory")
+    core.reply(*memory, "resident", "show", value={"owner": "space:g", "explicit": [7], "core_set": SET})
+    core.reply(*memory, "content", "7,3,1", value={"facts": {"7": {"text": "甲", "title": None}}})
+    show = ["memory", "resident", "show", "--space", "g"]
+    assert main(show) == 0
+    assert "content" not in shown(capsys)
+    assert main([*show, "--content"]) == 0
+    assert shown(capsys)["content"] == {"7": "甲"}
+    row = {"fact_id": 5, "date": "2026-01-02", "since": "2026-01-03T00:00:00Z", "source": "owner"}
+    held = {"owner": "space:g", "memorable": [row, {**row, "fact_id": 6}], "window": 4, "pending": 1}
+    core.reply(*memory, "episodes", "show", value={**held, "through": 8, "locked": True, "revision": 3})
+    core.reply(*memory, "content", "5,6", value={"facts": {"5": {"text": "正文", "title": "題"}}})
+    assert main(["memory", "episodes", "show", "--conversation", "e", "--content"]) == 0
+    assert shown(capsys)["memorable"] == [{**row, "title": "題"}, {**row, "fact_id": 6}]
 
 
 def test_episode_commands(core, capsys, tmp_path):
@@ -436,8 +539,8 @@ def test_episode_commands(core, capsys, tmp_path):
         "revision": 3,
         "as_of": None,
     }
-    core.reply("operator", "episodes", "show", value=held)
-    core.reply("operator", "episodes", "show", "--entry=new", value={"owner": "space:n", "row": None})
+    core.reply("operator", "memory", "episodes", "show", value=held)
+    core.reply("operator", "memory", "episodes", "show", "--entry=new", value={"owner": "space:n", "row": None})
     assert main([*episodes, "show", "--conversation", "e"]) == 0
     assert shown(capsys) == {
         "owner": "space:g",
@@ -451,31 +554,49 @@ def test_episode_commands(core, capsys, tmp_path):
     }
     assert main([*episodes, "show", "--conversation", "new"]) == 0
     assert shown(capsys)["exists"] is False
-    core.refuse("operator", "episodes", "set", reason="unavailable_fact: [1, 2]")
+    core.refuse("operator", "memory", "episodes", "set", reason="unavailable_fact: [1, 2]")
     assert main([*episodes, "set", "--conversation", "e", "--facts", "1,2"]) == 1
     assert shown(capsys) == {"error": "unavailable_fact", "fact_ids": [1, 2]}
-    core.refuse("operator", "episodes", "lock", reason="no_index_row: space:g")
+    core.refuse("operator", "memory", "episodes", "lock", reason="no_index_row: space:g")
     assert main([*episodes, "lock", "--conversation", "e"]) == 1
     assert shown(capsys) == {"error": "no_index_row", "owner": "space:g"}
-    core.reply("operator", "episodes", "set-title", value={"fact_id": 5, "title": "--新題"})
+    core.reply("operator", "memory", "episodes", "set-title", value={"fact_id": 5, "title": "--新題"})
     core.calls()
     assert main([*episodes, "set-title", "--fact", "5", "--text=--新題"]) == 0
-    assert core.calls() == [["operator", "episodes", "set-title", "--", "5", "--新題"]]
+    assert core.calls() == [["operator", "memory", "episodes", "set-title", "--", "5", "--新題"]]
     capsys.readouterr()
 
-    plan = {"owner": "space:g", "generated": list(range(4000)), "memorable": []}
-    core.reply("operator", "episodes", "generate", value={"plans": [plan] * 8})
+    chosen = {"generated": list(range(4000)), "memorable": [5]}
+    plan = {"owner": "space:g:1", "base_revision": 3, "through": 8, "recent": [6, 7], **chosen}
+    held = {**plan, "base_locked": False, "pool": [5]}
+    core.reply("operator", "memory", "episodes", "generate", value={"plans": [held] * 8})
     out = tmp_path / "plan.json"
     assert main([*episodes, "generate", "--all", "--out", str(out)]) == 0
     assert shown(capsys) == {"output": str(out), "planned": 8, "model_calls": 0, "rejected": []}
+    # The file is upstream's own: `yuki memory episodes` of either one reads what the other wrote.
+    written = json.loads(out.read_text())
+    assert written["generated_at"]
+    owner = {"owner_kind": "space", "owner_id": "g:1", "base_revision": 3}
+    index = {**owner, "through_fact_id": 8, "recent_fact_ids": [6, 7], **chosen, "reasons": []}
+    assert written["indexes"] == [index] * 8
     core.calls()
-    refused = {"owner": "space:g", "code": "snapshot_moved", "fact_ids": []}
-    core.reply("operator", "episodes", "apply", value={"applied": [], "rejected": [refused]})
+    refused = {"owner": "space:g:1", "code": "revision_changed", "fact_ids": []}
+    core.reply("operator", "memory", "episodes", "apply", value={"applied": [], "rejected": [refused]})
     assert main([*episodes, "apply", str(out)]) == 1
     calls = core.calls()
     assert len(calls) > 1 and all(len(call[-1].encode()) < 128 * 1024 for call in calls)
     assert [p for call in calls for p in json.loads(call[-1])["plans"]] == [plan] * 8
     assert shown(capsys) == {"applied": [], "rejected": [refused] * len(calls)}
+    index = {**index, "owner_kind": "private", "owner_id": PERSON, "reasons": ["更重要"]}
+    out.write_text(json.dumps({"generated_at": "2026-01-01T00:00:00+00:00", "indexes": [index]}))
+    assert main([*episodes, "apply", str(out)]) == 1
+    assert json.loads(core.calls()[0][-1])["plans"] == [{**plan, "owner": f"private:{PERSON}"}]
+    capsys.readouterr()
+    for foreign in ({"plans": [plan]}, {"indexes": [{"owner_kind": "space"}]}, []):
+        out.write_text(json.dumps(foreign))
+        assert main([*episodes, "apply", str(out)]) == 1
+        assert "计划文件" in capsys.readouterr().err
+    assert not core.calls()
 
 
 ENTRY = {"section": "identity", "text": "私密的一行", "fact_ids": [4], "predecessors": [2]}
@@ -540,7 +661,6 @@ def test_profile_writes(core, capsys, tmp_path):
     core.reply(*read, "memory.profile.show", value=head())
     done = {"person_id": PERSON, "audience": "public", "version": 3, "written": True, "locked": True}
     core.reply(*write, "memory.profile.apply", value=done)
-    core.reply(*write, "memory.profile.unlock", value={**done, "locked": False})
     core.reply(*write, "memory.profile.rollback", value={**done, "dropped": [4]})
     entry, topic = {k: ENTRY[k] for k in ("section", "text", "fact_ids")}, {"text": "話題", "fact_ids": [4]}
     planned = {
@@ -558,19 +678,36 @@ def test_profile_writes(core, capsys, tmp_path):
     plans = [
         planned,
         {**planned, "topics": []},
+        {**planned, "entries": [{**entry, "text": f"  {entry['text']}\n"}], "complete": False},
         {**planned, "base_version": 1},
         {**planned, "signature": "gone"},
-        {**planned, "complete": False},
     ]
     path = tmp_path / "plan.json"
     path.write_text(json.dumps({"generated_at": "2026-01-01T00:00:00+00:00", "profiles": plans}))
     assert main(["memory", "profile", "apply", str(path)]) == 1
     result = shown(capsys)
-    assert [(row["edited"], row["locked"]) for row in result["applied"]] == [(False, False), (True, True)]
-    assert [row["code"] for row in result["rejected"]] == ["version_changed", "signature_changed", "incomplete_plan"]
-    writes = [json.loads(call[-1]) for call in core.calls() if call[3] == "memory.profile.apply"]
-    assert [body["reason"] for body in writes] == ["owner apply: 離線", "owner apply (edited): 離線"]
-    assert writes[0]["expected_version"] == 2 and writes[0]["entries"] == [entry]
+    # The lock shown is the Host's own, and one write carries everything that is stored.
+    assert [(row["edited"], row["locked"]) for row in result["applied"]] == [
+        (False, True),
+        (True, True),
+        (False, True),
+    ]
+    assert [row["code"] for row in result["rejected"]] == ["version_changed", "signature_changed"]
+    calls = [call for call in core.calls() if call[2] == "write"]
+    assert [call[3] for call in calls] == ["memory.profile.apply"] * 3
+    writes = [json.loads(call[-1]) for call in calls]
+    assert [body["reason"] for body in writes] == [
+        "owner apply: 離線",
+        "owner apply (edited): 離線",
+        "owner apply: 離線",
+    ]
+    assert [(body["keep_lock"], body["incomplete"]) for body in writes] == [
+        (True, False),
+        (False, False),
+        (True, True),
+    ]
+    assert all(body["expected_version"] == 2 and body["signature"] == "s2" for body in writes)
+    assert all(body["entries"] == [entry] for body in writes)
 
     target = ["--person", PERSON, "--audience", "public"]
     assert main(["memory", "profile", "rollback", *target, "--to", "1"]) == 0
@@ -590,7 +727,7 @@ def test_profile_writes(core, capsys, tmp_path):
 
 
 def test_only_the_hosts_own_database_is_accepted(core, capsys, tmp_path):
-    core.reply("operator", "resident", "status", value={"due_owners": [], "oldest_pending_at": None, "sets": []})
+    core.reply("operator", "memory", "resident", "status", value={"due_owners": [], "oldest_pending_at": None, "sets": []})
     status = ["memory", "resident", "status", "--database-url"]
     alias = tmp_path / "alias"
     alias.symlink_to(core.data)
@@ -622,13 +759,9 @@ def test_only_the_hosts_own_database_is_accepted(core, capsys, tmp_path):
         "hygiene task-scoped show --plan p",
         "hygiene task-scoped apply --plan p",
         "hygiene task-scoped revert --plan p",
-        "resident check",
         "resident select --space g --dry-run",
-        "resident show --self --content",
-        "episodes check",
         "episodes status",
         "episodes backfill-titles --limit 1",
-        "episodes show --conversation e --content",
         "profile generate --displayed --out o",
         "profile check",
         "profile status",
@@ -641,8 +774,14 @@ def test_memory_commands_the_host_lacks_say_so(core, capsys, command):
     assert not core.calls()
 
 
+def test_statistics_refuse_a_window_upstream_refuses(core, capsys):
+    for hours in ("0", "2161", "nan"):
+        assert main(["memory", "stats", "--database-url", "x", "--hours", hours]) == 1
+        assert "(0, 2160]" in capsys.readouterr().err
+
+
 def test_a_stopped_host_is_an_error(core, capsys):
-    core.reply("operator", "resident", "status", value="Connection refused (os error 111)", ok=False)
+    core.reply("operator", "memory", "resident", "status", value="Connection refused (os error 111)", ok=False)
     assert main(["memory", "resident", "status"]) == 1
     output = capsys.readouterr()
     assert "Connection refused" in output.err and not output.out

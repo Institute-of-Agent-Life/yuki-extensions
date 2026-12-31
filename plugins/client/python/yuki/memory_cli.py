@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,9 +28,7 @@ MISSING = {
     "hygiene task-scoped show": "Host 没有成批失效事实的计划",
     "hygiene task-scoped apply": "Host 没有成批失效事实的计划",
     "hygiene task-scoped revert": "Host 没有成批失效事实的计划",
-    "resident check": "Host 没有对全部会话的只读渲染检查",
     "resident select": "Host 没有按需的核心集模型挑选",
-    "episodes check": "Host 没有对全部会话的只读渲染检查",
     "episodes status": "Host 没有经历目录的汇总状态",
     "episodes backfill-titles": "Host 没有按需的标题补写",
     "profile generate": "Host 没有离线的画像模型生成",
@@ -293,6 +291,8 @@ def memory_command(settings: Settings, args: argparse.Namespace) -> int:
         if (value := getattr(args, f"{level}_command", None)) is not None:
             names.append(value)
     name = " ".join(names)
+    if name == "stats" and not 0 < args.hours <= 24 * 90:
+        raise ValueError("hours must be within (0, 2160]")
     if name in MISSING:
         raise CommandUnavailable(f"memory {name}", MISSING[name])
     _require_own_database(settings, args.database_url)
@@ -302,8 +302,45 @@ def memory_command(settings: Settings, args: argparse.Namespace) -> int:
     return code
 
 
-def _content_unavailable(command: str) -> CommandUnavailable:
-    return CommandUnavailable(f"memory {command} --content", "Host 没有按 fact ID 读取正文的操作")
+def _contents(settings: Settings, facts: Sequence[int], field: str) -> dict[str, Any]:
+    """`text` or `title` of each fact that exists, by its number."""
+    if not facts:
+        return {}
+    found = operator(settings, "memory", "content", ",".join(map(str, facts)))["facts"]
+    return {number: fact[field] for number, fact in found.items()}
+
+
+def _check(settings: Settings, layer: str) -> dict[str, Any]:
+    """Render every conversation twice, reading only."""
+    listed = operator(settings, "memory", "conversations")
+    resident = layer == "resident"
+    rendered: list[dict[str, Any]] = []
+    unstable = []
+    for row in listed["conversations"]:
+        entry = f"--entry={row['id']}"
+        first, second = (operator(settings, "memory", layer, "render", entry) for _ in range(2))
+        if first != second:
+            unstable.append(row["id"])
+        facts = first["fact_ids"] if resident else [*first["memorable"], *first["window"]]
+        if facts:
+            shown = {
+                "conversation_id": row["id"],
+                "kind": row["kind"],
+                "person_id": row["person"],
+                "space_id": row["space"],
+            }
+            if resident:
+                shown |= {"fact_ids": facts, "omitted_explicit": first["omitted_explicit"]}
+            else:
+                shown["index_fact_ids"] = facts
+            rendered.append(shown)
+    return {
+        "conversations": len(listed["conversations"]),
+        **({} if resident else {"through_fact_id": listed["through"]}),
+        "with_resident_segment" if resident else "with_episodes": len(rendered),
+        "unstable": unstable,
+        "rendered": rendered,
+    }
 
 
 # ---------------------------------------------------------------- resident
@@ -327,11 +364,13 @@ def _core_set(current: dict[str, Any] | None) -> dict[str, Any] | None:
 
 def _resident(settings: Settings, action: str, args: argparse.Namespace) -> Outcome:
     if action == "render":
-        shown = operator(settings, "resident", "render", f"--entry={args.conversation}")
+        shown = operator(settings, "memory", "resident", "render", f"--entry={args.conversation}")
         print(shown["text"])
         return {key: shown[key] for key in ("fact_ids", "omitted_explicit")}, 0
+    if action == "check":
+        return _check(settings, "resident"), 0
     if action == "status":
-        found = operator(settings, "resident", "status")
+        found = operator(settings, "memory", "resident", "status")
         sets = [{"owner": _label(i["owner"]), **(_core_set(i["core_set"]) or {})} for i in found["sets"]]
         selected = [i["selected_at"] for i in sets if i.get("source") == "dream" and i["selected_at"]]
         return {
@@ -344,21 +383,23 @@ def _resident(settings: Settings, action: str, args: argparse.Namespace) -> Outc
     own = getattr(args, "self_owner", False)
     owner = "--self" if own else f"--space={args.space}"
     if action == "show":
-        if args.content:
-            raise _content_unavailable("resident show")
-        found = operator(settings, "resident", "show", owner)
-        return {
+        found = operator(settings, "memory", "resident", "show", owner)
+        current = _core_set(found["core_set"])
+        payload = {
             "owner": _label(found["owner"]),
-            # The Host does not list the explicitly requested facts by owner.
-            "explicit_fact_ids": None,
-            "core_set": _core_set(found["core_set"]),
-        }, 0
+            "explicit_fact_ids": found["explicit"],
+            "core_set": current,
+        }
+        if args.content:
+            facts = [*found["explicit"], *(current["fact_ids"] if current else ())]
+            payload["content"] = _contents(settings, facts, "text")
+        return payload, 0
     if action == "unlock":
-        found = operator(settings, "resident", "unlock", owner)
+        found = operator(settings, "memory", "resident", "unlock", owner)
         return {"owner": _label(found["owner"]), "unlocked": found["unlocked"]}, 0
-    facts = ",".join(str(number) for number in _numbers(args.facts))
+    chosen = ",".join(str(number) for number in _numbers(args.facts))
     try:
-        found = operator(settings, "resident", "set", owner, f"--facts={facts}")
+        found = operator(settings, "memory", "resident", "set", owner, f"--facts={chosen}")
     except HostRefused as error:
         return {"owner": "self:self" if own else f"space:{args.space}", "error": str(error)}, 1
     return {"owner": _label(found["owner"]), "core_set": _core_set(found["core_set"])}, 0
@@ -376,15 +417,17 @@ def _episodes(settings: Settings, action: str, args: argparse.Namespace) -> Outc
         return _episodes_generate(settings, args)
     if action == "apply":
         return _episodes_apply(settings, args.plan)
+    if action == "check":
+        return _check(settings, "episodes"), 0
     if action == "set-title":
         try:
-            found = operator(settings, "episodes", "set-title", "--", str(args.fact), args.text)
+            found = operator(settings, "memory", "episodes", "set-title", "--", str(args.fact), args.text)
         except HostRefused as error:
             return {"fact_id": args.fact, "error": str(error)}, 1
         return {"fact_id": found["fact_id"], "title": found["title"]}, 0
     entry = f"--entry={args.conversation}"
     if action == "render":
-        shown = operator(settings, "episodes", "render", entry)
+        shown = operator(settings, "memory", "episodes", "render", entry)
         print(shown["index_text"])
         return {
             "memorable_fact_ids": shown["memorable"],
@@ -393,10 +436,15 @@ def _episodes(settings: Settings, action: str, args: argparse.Namespace) -> Outc
             "through_fact_id": shown["through"],
         }, 0
     if action == "show":
-        if args.content:
-            raise _content_unavailable("episodes show")
-        found = operator(settings, "episodes", "show", entry)
+        found = operator(settings, "memory", "episodes", "show", entry)
         exists = "row" not in found
+        memorable = found["memorable"] if exists else []
+        if args.content:
+            titles = _contents(settings, [row["fact_id"] for row in memorable], "title")
+            memorable = [
+                {**row, "title": titles[number]} if (number := str(row["fact_id"])) in titles else row
+                for row in memorable
+            ]
         return {
             "owner": found["owner"],
             "exists": exists,
@@ -405,19 +453,19 @@ def _episodes(settings: Settings, action: str, args: argparse.Namespace) -> Outc
             "through_fact_id": found["through"] if exists else None,
             "recent": found["window"] if exists else 0,
             "pending": found["pending"] if exists else 0,
-            "memorable": found["memorable"] if exists else [],
+            "memorable": memorable,
         }, 0
     if action == "set":
         facts = _numbers(args.facts)
         try:
             found = operator(
-                settings, "episodes", "set", entry, "--facts=" + ",".join(map(str, facts))
+                settings, "memory", "episodes", "set", entry, "--facts=" + ",".join(map(str, facts))
             )
         except HostRefused as error:
             return {"error": error.code, "fact_ids": _cited(error)}, 1
         return {"owner": found["owner"], "memorable": facts, "revision": found["revision"]}, 0
     try:
-        return operator(settings, "episodes", action, entry), 0
+        return operator(settings, "memory", "episodes", action, entry), 0
     except HostRefused as error:
         if error.code != "no_index_row":
             raise
@@ -435,11 +483,41 @@ def _cited(error: HostRefused) -> list[int]:
 
 def _episodes_generate(settings: Settings, args: argparse.Namespace) -> Outcome:
     which = "--all" if args.all else f"--entry={args.conversation}"
-    plans = operator(settings, "episodes", "generate", which)["plans"]
-    plan = {"generated_at": datetime.now(UTC).isoformat(), "plans": plans}
+    plans = operator(settings, "memory", "episodes", "generate", which)["plans"]
+    plan = {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "indexes": [_plan_index(item) for item in plans],
+    }
     args.out.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", "utf-8")
     # The Host folds the plan from what it already holds and calls no model.
     return {"output": str(args.out), "planned": len(plans), "model_calls": 0, "rejected": []}, 0
+
+
+def _plan_index(plan: dict[str, Any]) -> dict[str, Any]:
+    """One audience as upstream's plan file has it. The Host gives no reasons."""
+    kind, _, owner = plan["owner"].partition(":")
+    return {
+        "owner_kind": kind,
+        "owner_id": owner,
+        "base_revision": plan["base_revision"],
+        "through_fact_id": plan["through"],
+        "recent_fact_ids": plan["recent"],
+        "generated": plan["generated"],
+        "memorable": plan["memorable"],
+        "reasons": [],
+    }
+
+
+def _index_plan(index: dict[str, Any]) -> dict[str, Any]:
+    kind = "private" if index["owner_kind"] == "private" else "space"
+    return {
+        "owner": f"{kind}:{index['owner_id']}",
+        "base_revision": index["base_revision"],
+        "through": index["through_fact_id"],
+        "recent": index["recent_fact_ids"],
+        "generated": index["generated"],
+        "memorable": index["memorable"],
+    }
 
 
 # One apply is one transaction of the Host's writer, so a long plan goes in several short ones.
@@ -447,9 +525,10 @@ PLAN_BATCH = 128 * 1024 - 1
 
 
 def _episodes_apply(settings: Settings, path: Path) -> Outcome:
-    plans = json.loads(path.read_text("utf-8")).get("plans")
-    if not isinstance(plans, list):
-        raise ValueError("这不是 `yuki memory episodes generate` 写出的计划文件")
+    try:
+        plans = [_index_plan(index) for index in json.loads(path.read_text("utf-8"))["indexes"]]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("这不是 `yuki memory episodes generate` 写出的计划文件") from None
     batches: list[str] = []
     batch: list[Any] = []
     for plan in plans:
@@ -461,7 +540,7 @@ def _episodes_apply(settings: Settings, path: Path) -> Outcome:
         batches.append(json.dumps({"plans": batch}))
     result: dict[str, Any] = {"applied": [], "rejected": []}
     for text in batches:
-        done = operator(settings, "episodes", "apply", "--", text)
+        done = operator(settings, "memory", "episodes", "apply", "--", text)
         for key, rows in result.items():
             rows.extend(done[key])
     return result, int(bool(result["rejected"]))
@@ -624,25 +703,39 @@ def _apply_profile(
         raise HostRefused("version_changed")
     if (head["available"] or {}).get("signature") != item["signature"]:
         raise HostRefused("signature_changed")
-    if not item.get("complete", True):
-        # The Host would record an unfinished comparison as finished.
-        raise HostRefused("incomplete_plan")
-    edited = (item["entries"], item["topics"]) != (item["generated"], item["generated_topics"])
+    entries, topics = _folded(item["entries"]), _folded(item["topics"], topics=True)
+    edited = (entries, topics) != (
+        _folded(item["generated"]),
+        _folded(item["generated_topics"], topics=True),
+    )
     done = write(
         "apply",
         **target,
         expected_version=item["base_version"],
         signature=item["signature"],
-        entries=item["entries"],
-        topics=item["topics"],
+        entries=entries,
+        topics=topics,
         reason=f"owner apply{' (edited)' if edited else ''}: {item.get('reason') or ''}",
+        # One transaction writes the version, its signature and the lock.
+        keep_lock=not edited,
+        incomplete=not item.get("complete", True),
     )
-    # The Host locks every applied profile. Upstream leaves an unedited one as it was.
-    locked = done["locked"] if edited or head["locked"] else write("unlock", **target)["locked"]
     return {
-        **target,
+        "person_id": done["person_id"],
+        "audience": target["audience"],
         "version": done["version"],
         "written": done["written"],
         "edited": edited,
-        "locked": locked,
+        "locked": done["locked"],
     }
+
+
+def _folded(entries: list[dict[str, Any]], *, topics: bool = False) -> list[dict[str, Any]]:
+    """Entries as the Host keeps them: reformatting a line is not an edit."""
+    folded = []
+    for entry in entries:
+        row = {"text": " ".join(entry["text"].split()), "fact_ids": entry["fact_ids"]}
+        if not topics:
+            row["section"] = " ".join((entry.get("section") or "").split()) or None
+        folded.append(row)
+    return folded
