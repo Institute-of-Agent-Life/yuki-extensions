@@ -421,16 +421,32 @@ fn plugin_states(
     Ok(states)
 }
 
+/// What Enter answers to the plugin switch. A Host that ran added plugins before the switch was off by default keeps
+/// them on without the variable, so there an answer of "no" would switch them off.
+fn plugins_on(place: &Place, ui: &mut Terminal, draft: &Draft, offers: &[plugins::Offer]) -> bool {
+    const SWITCH: &str = "PLUGIN_SYSTEM_ENABLED";
+    if draft.saved.is_none() || offers.is_empty() || !draft.values.get(SWITCH).is_empty() {
+        return draft.on(SWITCH, false);
+    }
+    let Ok(states) = (place.plugins)() else {
+        ui.warning(
+            ".env 没有写 PLUGIN_SYSTEM_ENABLED，也读不到 Bot 的插件状态；已有插件可能正在运行，选“否”会把它们关闭",
+        );
+        return false;
+    };
+    offers
+        .iter()
+        .any(|offer| states.get(&offer.id).is_some_and(|state| state.enabled))
+}
+
 fn plugin(place: &Place, ui: &mut Terminal, draft: &mut Draft) -> Result<(), Stop> {
     ui.info("插件是本地可信代码；必须逐个查看权限并批准。");
-    let enabled = ui.confirm(
-        "启用 Plugin 系统？",
-        draft.on("PLUGIN_SYSTEM_ENABLED", false),
-    )?;
+    let offers = plugins::offered(place.root)?;
+    let on = plugins_on(place, ui, draft, &offers);
+    let enabled = ui.confirm("启用 Plugin 系统？", on)?;
     draft.switch("PLUGIN_SYSTEM_ENABLED", enabled);
     let first = draft.saved.is_none();
     draft.plugins = None;
-    let offers = plugins::offered(place.root)?;
     let mut choice = plugins::Choice::from(change::now(place.root, plugins::PENDING)?);
     if !enabled {
         // The added plugins of a deployment that is set up are all switched off.
@@ -2001,6 +2017,29 @@ mod tests {
         }
         let models = fs::read_to_string(root.join(desktop::MODELS)).unwrap();
         assert!(models.contains("memory_dream = \"background_tasks\""));
+    }
+
+    #[test]
+    fn plugins_a_host_kept_on_without_the_switch_stay_on() {
+        let work = deployment();
+        let root = work.path();
+        let done = told(root, &with(&["", "", "", "y"]));
+        assert_eq!(done.code, 0, "{}", done.output);
+        let settings = root.join("data/yuki.toml");
+        let mut text = fs::read_to_string(&settings).unwrap();
+        text += "\n[[plugins]]\nid = \"monitor\"\nnamespace = \"mine.monitor\"\nprogram = \"p\"\ngrants = [\"web.read\"]\n";
+        fs::write(&settings, text).unwrap();
+        let env = fs::read_to_string(root.join(".env")).unwrap();
+        let unset = env.replace("PLUGIN_SYSTEM_ENABLED=false\n", "");
+        assert_ne!(unset, env);
+        fs::write(root.join(".env"), unset).unwrap();
+        let done = told(root, &["5", "", "", "y"]);
+        assert_eq!(done.code, 0, "{}", done.output);
+        let env = Document::load(root).unwrap().values();
+        assert_eq!(env.get("PLUGIN_SYSTEM_ENABLED"), "true");
+        let pending: Value =
+            serde_json::from_slice(&fs::read(root.join(plugins::PENDING)).unwrap()).unwrap();
+        assert_eq!(pending["selected_plugins"], json!(["monitor"]));
     }
 
     #[test]
