@@ -98,6 +98,32 @@ impl Core {
         child.wait_with_output()
     }
 
+    /// Hand a stopped Host of this deployment what was decided about its plugins. None where the Host runs, or where
+    /// there is no yuki-core to look at its data.
+    pub(super) fn decide(
+        &self,
+        root: &Path,
+        settings: &Values,
+        decisions: &Value,
+    ) -> Result<Option<Value>, Error> {
+        let mut command = Command::new(&self.0[0]);
+        command
+            .args(&self.0[1..])
+            .args(["--data", "data", "apply-plugins"])
+            .current_dir(root);
+        for (name, value) in passable(settings) {
+            if env::var_os(name).is_none_or(|own| own.is_empty()) {
+                command.env(name, value);
+            }
+        }
+        let done = match Self::finish(command, &decisions.to_string()) {
+            Ok(done) => done,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("无法运行 yuki-core".into()),
+        };
+        Self::report(done).map(|report| (report["running"] != true).then_some(report))
+    }
+
     /// The JSON it answers one request on standard input with.
     pub(super) fn ask(&self, command: &str, input: &str) -> io::Result<Value> {
         let done = self.run(&[command.as_ref()], input, &Values::default())?;
@@ -108,12 +134,16 @@ impl Core {
             .map_err(|_| io::Error::other("yuki-core gave no readable answer"))
     }
 
-    /// The JSON report of a command, or the reason yuki-core gives for refusing it. Only a reason it
-    /// marks as public is repeated: another one may quote a file or what somebody typed.
+    /// The JSON report of a command, or the reason yuki-core gives for refusing it.
     pub(super) fn act(&self, arguments: &[&OsStr], settings: &Values) -> Result<Value, Error> {
         let done = self
             .run(arguments, "", settings)
             .map_err(|_| "找不到 yuki-core；用 YUKI_CORE_BIN 指定它")?;
+        Self::report(done)
+    }
+
+    /// Only a reason that yuki-core marks as public is repeated: another one may quote a file or what somebody typed.
+    fn report(done: Output) -> Result<Value, Error> {
         if done.status.success() {
             return serde_json::from_slice(&done.stdout)
                 .map_err(|_| "yuki-core 没有给出可读的结果".into());

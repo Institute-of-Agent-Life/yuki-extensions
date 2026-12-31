@@ -465,7 +465,16 @@ def verify_scene(work, setup, tree):
     rows = [line.split("\t") for line in setup("provider-presets").stdout.splitlines()]
     assert rows == [[p["display_name"], p["protocol"], p["default_base_url"]] for p in presets] and len(rows) == 25
     with bot() as (server, url):
-        args = ("--deployment-root", work, "--timeout", "3", "--health-url", url + "/healthz")
+        asked = ("--timeout", "3", "--health-url", url + "/healthz")
+        # Upstream: _load_current_configuration (deployment_setup/command.py:949). A Bot that is well is not enough.
+        bare = setup("verify", "--deployment-root", work, *asked, code=1)
+        assert "尚未生成 .env" in bare.stderr and not bare.stdout
+        place = work / "verified"
+        (place / "webui-config").mkdir(parents=True)
+        (place / ".env").write_text("MODEL_PROFILES_FILE=webui-config/model_profiles.toml\n", encoding="utf-8")
+        args = ("--deployment-root", place, *asked)
+        assert "无法读取 webui-config/model_profiles.toml" in setup("verify", *args, code=1).stderr
+        (place / "webui-config/model_profiles.toml").write_text("schema_version = 2\n", encoding="utf-8")
         assert "4.2.1" in setup("verify", *args).stdout
         for wrong in ({"status": "degraded"}, {"version": "4.2.0"}, {"database": "unavailable"}):
             healthy, server.health = server.health, {**server.health, **wrong}
@@ -619,6 +628,21 @@ def wizard_scene(work, setup, tree):
         refused = setup("apply-pending", "--deployment-root", more, env=named, code=1).stderr
         assert "重新批准" in refused and server.effects == ["plugins/yuki/actions/discover"]
     assert (more / "data/setup/pending.json").exists()
+
+    # A stopped Host is not asked: yuki-core has its data and gets what was shown. A running one is, as below.
+    still, log = work / "wizard-still", work / "decided.json"
+    shutil.copytree(place, still)
+    offline = work / "offline-core.sh"
+    offline.write_text('#!/bin/sh\n[ "$*" = "--data data apply-plugins" ] || exit 9\ncat > "$DECIDED"\necho "$ANSWER"\n',
+                       encoding="utf-8")
+    offline.chmod(0o700)
+    named = {"YUKI_CORE_BIN": str(offline), "DECIDED": str(log)}
+    refused = setup("apply-pending", "--deployment-root", still, env={**named, "ANSWER": '{"running":true}'}, code=1)
+    assert "YUKI_CONTROL_CREDENTIAL" in refused.stderr and (still / "data/setup/pending.json").exists()
+    done = setup("apply-pending", "--deployment-root", still, env={**named, "ANSWER": '{"changed":1}'}).stdout
+    assert "已应用 1 个插件" in done and not (still / "data/setup/pending.json").exists()
+    assert json.loads(log.read_text(encoding="utf-8"))["plugins"] == {"monitor": {
+        "enabled": True, "permissions": ["web.read"], "declaration": tomllib.loads(DECLARED)["plugins"][0]}}
 
     # A folder that no setting declares is never in the Host's list, so the setup does not offer it.
     place_alone, command = bundle("wizard-undeclared", declared=False)

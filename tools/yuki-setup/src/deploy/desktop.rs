@@ -1270,14 +1270,20 @@ pub(super) fn revise(
     })
 }
 
-/// `validate`: hold the deployment as it is against what a start reads. Nothing is changed.
-pub(super) fn validate(root: &Path, verify: &Verify) -> Result<(), Error> {
+/// The settings of a deployment that setup has finished.
+pub(super) fn configured(root: &Path) -> Result<Values, Error> {
     migrated(root)?;
     if !root.join(".env").is_file() {
         return Err("尚未生成 .env，请先运行 yuki setup".into());
     }
-    let mut values = Document::load(root)?.settings();
+    let values = Document::load(root)?.settings();
     known_models(root, &values)?;
+    Ok(values)
+}
+
+/// `validate`: hold the deployment as it is against what a start reads. Nothing is changed.
+pub(super) fn validate(root: &Path, verify: &Verify) -> Result<(), Error> {
+    let mut values = configured(root)?;
     if profiles(&values).contains("snowluma") {
         check_gateway(&values)?;
     }
