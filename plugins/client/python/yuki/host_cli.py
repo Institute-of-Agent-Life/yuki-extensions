@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +38,12 @@ def core(
     data: Path | None = None,
     environment: Mapping[str, str] | None = None,
     result_on_failure: bool = False,
+    locks: Sequence[int] = (),
 ) -> str:
-    """The standard output of one `yuki-core --data DIR ...` run."""
+    """The standard output of one `yuki-core --data DIR ...` run.
+
+    The run has the descriptors of `locks` too, so that they stay held for as long as it works.
+    """
     argv = [settings.core_binary, "--arguments-stdin"]
     given = json.dumps(["--data", str(data or settings.core_data), *arguments], ensure_ascii=False)
     if len(given.encode()) > MAX_ARGUMENTS:
@@ -52,6 +56,7 @@ def core(
             encoding="utf-8",
             errors="replace",
             env=environment,
+            pass_fds=tuple(locks),
             check=False,
         )
     except FileNotFoundError:

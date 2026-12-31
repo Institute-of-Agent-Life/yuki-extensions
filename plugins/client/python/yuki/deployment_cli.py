@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -149,7 +150,7 @@ def setup_command(settings: Settings, arguments: Sequence[str]) -> int:
 
 
 def migrate_legacy(settings: Settings, revision: int | None) -> int:
-    """Import a stopped legacy installation's model settings into a new directory beside them."""
+    """Import a stopped legacy installation's model settings, for the next start of the Host to use."""
     try:
         result = _import_models(settings, revision)
     except CoreFailed as error:
@@ -187,6 +188,14 @@ def _model_environment(profile: Path) -> dict[str, str]:
 _WORK = ".yuki-core-models.import"
 _MARKER = "operation.json"
 _KIND = "yuki admin model migrate-legacy"
+# The Host's own model file and its keys. deploy/start.sh gives the Host this one whenever it is there, and an
+# upgrade leaves it as it is. The original file stays for the previous image.
+_IN_USE = Path("webui-config/yuki-core")
+_MODELS, _KEYS = "model_profiles.toml", "model_profiles.secrets.json"
+# yuki-core's record of a conversion that was interrupted. The next start finishes it.
+_CONVERSION = ".python-upgrade-models.json"
+# What an import was made from, in its directory, and whether its files were given to the Host.
+_SOURCE = "source.json"
 
 
 class _ForeignFile(Exception):
@@ -198,23 +207,37 @@ def _create(path: Path) -> int:
 
 
 @contextmanager
-def _only_import(folder: Path) -> Iterator[bool]:
-    """Hold the model file's directory, or yield False. An import does not run without this lock."""
+def _only_import(folder: Path) -> Iterator[int | None]:
+    """Hold the model file's directory, or yield None. An import does not run without this lock."""
     try:
         import fcntl
     except ImportError:
-        yield False
+        yield None
         return
     held = os.open(folder, os.O_RDONLY)
     try:
         try:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            yield False
+            yield None
             return
-        yield True
+        yield held
     finally:
         os.close(held)
+
+
+@contextmanager
+def _stopped(database: Path) -> Iterator[int | None]:
+    """Hold the lock a Bot of upstream holds while it runs, or yield None. `database` is its resolved path."""
+    import fcntl
+
+    with open(f"{database}.application.lock", "a+b") as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+            return
+        yield held.fileno()
 
 
 def _own(work: Path) -> bool:
@@ -274,34 +297,133 @@ def _begin(work: Path) -> None:
         raise
 
 
-def _copy_stopped(database: Path, copy: Path) -> bool:
-    """Copy a stopped installation's database, WAL included. False when its Bot still runs."""
-    with open(f"{database}.application.lock", "a+b") as held:
-        if os.name != "nt":
-            import fcntl
+def _copy_stopped(database: Path, copy: Path) -> None:
+    """Copy a stopped installation's database, WAL included."""
+    os.close(_create(copy))
+    with (
+        closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as source,
+        closing(sqlite3.connect(copy)) as target,
+    ):
+        source.backup(target)
+        target.execute("PRAGMA journal_mode=DELETE")
 
-            try:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return False
-        os.close(_create(copy))
-        with (
-            closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as source,
-            closing(sqlite3.connect(copy)) as target,
-        ):
-            source.backup(target)
-            target.execute("PRAGMA journal_mode=DELETE")
+
+def _digest(path: Path) -> str | None:
+    """The SHA-256 of a file, or None when it is not there."""
+    try:
+        with open(path, "rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _source(profile: Path, database: Path) -> dict[str, Any]:
+    """What an import is made from. The environment is not in it: whoever imports is told which of its settings
+    to take out, and a repeat after that is still a repeat."""
+    log = Path(f"{database}-wal")
+    return {
+        "profile": str(profile),
+        "database": str(database),
+        "files": {"profile": _digest(profile), "sidecar": _digest(profile.with_name(_KEYS))},
+        # An empty log says nothing, and reading a database can leave one.
+        "rows": [_digest(database), _digest(log) if log.exists() and log.stat().st_size else None],
+    }
+
+
+def _write(path: Path, content: bytes) -> None:
+    """A whole private file, or none, in the place of the one that is there."""
+    staged = path.with_name(f".{path.name}.{uuid4()}")
+    try:
+        with os.fdopen(_create(staged), "wb") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _finished(folder: Path) -> dict[str, Any] | None:
+    """The report of a complete import whose files are the ones it wrote, or None."""
+    try:
+        result = json.loads((folder / "reconciliation.json").read_text("utf-8"))
+        tomllib.loads((folder / _MODELS).read_text("utf-8"))
+        written = {name: digest for name in (_MODELS, _KEYS) if (digest := _digest(folder / name)) is not None}
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(result, dict)
+        or result.get("ok") is not True
+        or result.get("status") != "reconciled"
+        or not isinstance(result.get("source_revision"), int)
+        or not isinstance(result.get("revision"), int)
+        or not isinstance(result.get("source_files"), dict)
+        or result.get("files") != written
+    ):
+        return None
+    return result
+
+
+def _made_from(result: dict[str, Any], source: dict[str, Any]) -> bool:
+    """Whether yuki-core read the files `source` describes."""
+    return all(result["source_files"].get(name) == digest for name, digest in source["files"].items())
+
+
+def _taken(folder: Path) -> bool:
+    """Whether the Host has a model file or keys of its own, or an upgrade is making them."""
+    return any(os.path.lexists(folder / name) for name in (_MODELS, _KEYS, _CONVERSION))
+
+
+def _put_in_use(bundle: Path, source: dict[str, Any]) -> bool:
+    """Give the Host the imported files. False when it has others, which stay as they are."""
+    in_use = _IN_USE.absolute()
+    # The file the Host opens comes last. A run stopped between the two finds its own keys there.
+    contents = {name: (bundle / name).read_bytes() for name in (_KEYS, _MODELS) if (bundle / name).exists()}
+    if os.path.lexists(in_use / _CONVERSION) or (_KEYS not in contents and os.path.lexists(in_use / _KEYS)):
+        return False
+    for name, content in contents.items():
+        path = in_use / name
+        if os.path.lexists(path) and (path.is_symlink() or path.read_bytes() != content):
+            return False
+    in_use.mkdir(0o700, parents=True, exist_ok=True)
+    for name, content in contents.items():
+        if not (in_use / name).exists():
+            _write(in_use / name, content)
+    # From here on the Host may change them, and a repeat leaves them alone.
+    _write(bundle / _SOURCE, json.dumps({**source, "in_use": True}).encode())
     return True
 
 
-def _finished(destination: Path) -> dict[str, Any] | None:
-    """The report of a complete import, or None."""
+def _repeated(destination: Path, source: dict[str, Any], revision: int | None) -> dict[str, Any] | None:
+    """The answer to an import that was made before, or None when `destination` is no complete import."""
     try:
-        result = json.loads((destination / "reconciliation.json").read_text("utf-8"))
-        tomllib.loads((destination / "model_profiles.toml").read_text("utf-8"))
+        made = json.loads((destination / _SOURCE).read_text("utf-8"))
     except (OSError, ValueError):
         return None
-    return result if isinstance(result, dict) and result.get("ok") is True else None
+    result = _finished(destination)
+    if result is None or not isinstance(made, dict):
+        return None
+    where = {"destination": str(destination)}
+    given = made.pop("in_use", None) is True
+    if made != source or not _made_from(result, source):
+        return {"ok": False, "error_category": "import_source_changed", **where}
+    # The old revision names the source, and the new one what was made of it, as a second run upstream is given.
+    if revision not in (None, result["source_revision"], result["revision"]):
+        return {"ok": False, "error_category": "source_revision_changed", **where}
+    in_use = _IN_USE.absolute()
+    if not (given and (in_use / _MODELS).is_file()) and not _put_in_use(destination, source):
+        return {"ok": False, "error_category": "host_models_exist", "path": str(in_use), **where}
+    return {
+        "ok": True,
+        "status": "reconciled",
+        **{name: result[name] for name in ("source_revision", "revision", "files")},
+        "migrated": [],
+        "consumed_env_fields": [],
+        "apply_mode": "restart",
+        **where,
+        "in_use": str(in_use / _MODELS),
+        "replayed": True,
+    }
 
 
 def _import_models(settings: Settings, revision: int | None) -> dict[str, Any]:
@@ -310,38 +432,54 @@ def _import_models(settings: Settings, revision: int | None) -> dict[str, Any]:
     scheme, _, name = url.partition(":///")
     if scheme not in {"sqlite", "sqlite+aiosqlite"} or not name:
         return {"ok": False, "error_category": "unsupported_legacy_database"}
+    # A running Bot has its lock beside the file itself, not beside a link to it.
+    database = Path(name).expanduser().resolve(strict=False)
     destination, work = profile.with_name("yuki-core-models"), profile.with_name(_WORK)
     with _only_import(profile.parent) as alone:
-        if not alone:
+        if alone is None:
             return {"ok": False, "error_category": "import_active"}
         try:
             # What an interrupted run left holds keys. The originals are as they were, so it starts again.
             _discard(work)
-            if (result := _finished(destination)) is not None:
-                return {**result, "destination": str(destination), "replayed": True}
-            if os.path.lexists(destination):
-                return {"ok": False, "error_category": "destination_exists", "destination": str(destination)}
-            _begin(work)
         except _ForeignFile:
             return {"ok": False, "error_category": "foreign_import_file", "path": str(work)}
-        try:
-            return _import_copy(settings, revision, profile, Path(name).absolute(), work, destination)
-        except sqlite3.Error:
-            return {"ok": False, "error_category": "legacy_database_unreadable"}
-        finally:
-            _discard(work)
+        if not database.is_file():
+            return {"ok": False, "error_category": "legacy_database_missing"}
+        # Both locks are held until the Host has the files, by yuki-core too while it reads.
+        with _stopped(database) as stopped:
+            if stopped is None:
+                return {"ok": False, "error_category": "application_active"}
+            source = _source(profile, database)
+            if os.path.lexists(destination):
+                return _repeated(destination, source, revision) or {
+                    "ok": False,
+                    "error_category": "destination_exists",
+                    "destination": str(destination),
+                }
+            if _taken(_IN_USE.absolute()):
+                return {"ok": False, "error_category": "host_models_exist", "path": str(_IN_USE.absolute())}
+            try:
+                _begin(work)
+                return _import_copy(settings, revision, source, work, destination, (alone, stopped))
+            except sqlite3.Error:
+                return {"ok": False, "error_category": "legacy_database_unreadable"}
+            finally:
+                _discard(work)
 
 
 def _import_copy(
-    settings: Settings, revision: int | None, profile: Path, original: Path, work: Path, destination: Path
+    settings: Settings,
+    revision: int | None,
+    source: dict[str, Any],
+    work: Path,
+    destination: Path,
+    locks: tuple[int, int],
 ) -> dict[str, Any]:
     # yuki-core takes the old process environment as a file, and retires the rows it imported. The
     # environment holds keys, and the rows belong to the installation: it is given private copies of both.
     capture, copy, bundle = work / "environment.json", work / "source.sqlite", work / "models"
-    if not original.is_file():
-        return {"ok": False, "error_category": "legacy_database_missing"}
-    if not _copy_stopped(original, copy):
-        return {"ok": False, "error_category": "application_active"}
+    profile = Path(source["profile"])
+    _copy_stopped(Path(source["database"]), copy)
     with os.fdopen(_create(capture), "w", encoding="utf-8") as file:
         json.dump(_model_environment(profile), file)
     arguments = [
@@ -354,7 +492,7 @@ def _import_copy(
     ]
 
     def run(*more: str) -> dict[str, Any]:
-        return json.loads(core(settings, *arguments, *more, data=bundle, result_on_failure=True))
+        return json.loads(core(settings, *arguments, *more, data=bundle, result_on_failure=True, locks=locks))
 
     if revision is None:
         inspected = run("--inspect")
@@ -362,9 +500,21 @@ def _import_copy(
             return inspected
         revision = inspected["revision"]
     result = run(f"--revision={revision}")
-    if result.get("ok") is True:
-        if _finished(bundle) is None:
-            return {"ok": False, "error_category": "destination_unconfirmed"}
-        # Complete, or not there at all.
-        bundle.rename(destination)
-    return {**result, "destination": str(destination)}
+    if result.get("ok") is not True:
+        return {**result, "destination": str(destination)}
+    written = _finished(bundle)
+    if written is None or written["revision"] != result.get("revision"):
+        return {"ok": False, "error_category": "destination_unconfirmed"}
+    if not _made_from(written, source):
+        return {"ok": False, "error_category": "import_source_changed"}
+    _write(bundle / _SOURCE, json.dumps(source).encode())
+    # Complete, or not there at all. A run stopped after this is finished by the next.
+    bundle.rename(destination)
+    if not _put_in_use(destination, source):
+        return {
+            "ok": False,
+            "error_category": "host_models_exist",
+            "path": str(_IN_USE.absolute()),
+            "destination": str(destination),
+        }
+    return {**result, "destination": str(destination), "in_use": str(_IN_USE.absolute() / _MODELS)}
