@@ -27,7 +27,7 @@ RESULT_BYTES = 60000
 MEDIA_PART = 16384
 IMAGE_SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 # Bookkeeping of the original client that says nothing to the model.
-CLIENT_ONLY = frozenset({"retryable", "uncertain", "error", "completion"})
+CLIENT_ONLY = frozenset({"retryable", "uncertain", "error", "completion", "manager"})
 MESSAGES = {
     "sandbox_unavailable": "Yuki 的环境暂时连不上，本次没有执行",
     "environment_unavailable": "Yuki 的环境没有就绪，本次没有执行",
@@ -123,7 +123,8 @@ class Bridge:
         name, args, handle = params["name"], params["arguments"], params["handle"]
         if "device_id" in args or "to_device" in args:
             # The Host itself runs a call on a computer connected to it; one that comes here has none.
-            return failed("device_offline", "这台电脑不在线，本次没有执行")
+            refused = {"admitted": False} if name == "terminal_exec" else {}
+            return failed("device_offline", "这台电脑不在线，本次没有执行", **refused)
         if name in {"terminal_exec", "terminal_read", "terminal_control"}:
             return await self.terminal(name, args, handle)
         if name in {"computer_action", "browser_action"}:
@@ -146,11 +147,11 @@ class Bridge:
     async def terminal(self, name: str, args: dict[str, Any], handle: str) -> dict[str, Any]:
         if args.get("secrets"):
             # The Host resolves a person's secrets and sends such a command to the Manager itself.
-            return failed("secret_owner_required")
+            return failed("secret_owner_required", admitted=False)
         try:
             scope = await self.ask("terminal.scope", {"handle": handle})
         except HostRefused:
-            return failed("permission_denied", "这个命令不属于当前任务，本次没有执行")
+            return failed("permission_denied", "这个命令不属于当前任务，本次没有执行", admitted=False)
         if name != "terminal_exec":
             result = await self.client.execute(name, args, request_id=handle)
             if result.get("error") in UNREACHED and not result.get("message"):
@@ -161,7 +162,7 @@ class Bridge:
             result = await self.client.recover_command(handle)
         elif not await self.reachable():
             # Known before anything is sent, so this is a refusal and not a lost answer.
-            return failed("sandbox_unavailable")
+            return failed("sandbox_unavailable", admitted=False)
         else:
             # What becomes of the command when its Work ends is the Host's to keep, not the Manager's.
             wire = {key: value for key, value in args.items() if key != "on_finish"}

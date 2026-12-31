@@ -697,3 +697,100 @@ async def test_a_timed_out_command_is_read_whole_page_by_page_and_keeps_its_reas
         assert (left["error"], left["output"]) == ("timeout", "line 0\n")
     finally:
         await manager.close()
+
+
+async def ask(manager, method, request_id=None, **args):
+    return await manager.handle({"method": method, "args": args, "request_id": request_id})
+
+
+async def test_a_page_never_cuts_a_character(tmp_path):
+    manager = manager_at(tmp_path)
+    try:
+        written = ("a" + "\u8336\U0001f375" * 14000).encode()
+        run = (await manager.submit("terminal_exec", {"command": "tea"}, "tea"))["run_id"]
+        state = state_path(manager, run)
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "output-0.log").write_bytes(written)
+
+        # While it runs, the head of a character waits for the rest of it.
+        (state / "status.json").write_text(json.dumps({"output_offset": 3}))
+        assert [manager.output(run)[k] for k in ("output", "next_cursor")] == ["a", 1]
+        (state / "status.json").write_text(json.dumps({"output_offset": len(written)}))
+        assert manager.finish(run, "succeeded", {"exit_code": 0, "output": ""})
+        pages, cursor = [], 0
+        while cursor < len(written):
+            page = await ask(manager, "terminal_read", run_id=run, cursor=cursor)
+            assert page["cursor"] == cursor < page["next_cursor"]
+            pages.append(page["output"])
+            cursor = page["next_cursor"]
+        assert len(pages) > 2 and "".join(pages).encode() == written
+
+        # A character the command itself never finished is told once it has ended.
+        (state / "output-0.log").write_bytes(b"a\xe8")
+        (state / "status.json").write_text(json.dumps({"output_offset": 2}))
+        assert [manager.output(run)[k] for k in ("output", "next_cursor")] == ["a\ufffd", 2]
+    finally:
+        await manager.close()
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed"])
+async def test_what_is_kept_of_a_run_is_read_by_the_asked_offset(tmp_path, state):
+    manager = manager_at(tmp_path)
+    try:
+        run = (await manager.submit("terminal_exec", {"command": "seq"}, "kept"))["run_id"]
+        kept = "tail \u8336\n"
+        size = len(kept.encode())
+        facts = {"exit_code": 0, "output": kept, "cursor": 100, "next_cursor": 100 + size,
+                 "output_offset": 100 + size}
+        assert manager.finish(run, state, facts)
+        seen = [
+            [page[k] for k in ("status", "output", "cursor", "next_cursor", "output_lost", "truncated")]
+            for page in [
+                await ask(manager, "terminal_read", run_id=run, cursor=cursor)
+                for cursor in (0, 100, 105, 100 + size)
+            ]
+        ]
+        end = 100 + size
+        assert seen == [
+            [state, kept, 100, end, True, False],
+            [state, kept, 100, end, False, False],
+            [state, "\u8336\n", 105, end, False, False],
+            [state, "", end, end, False, False],
+        ]
+    finally:
+        await manager.close()
+
+
+async def test_a_manager_answers_for_its_own_runs_only(tmp_path):
+    manager = manager_at(tmp_path)
+    try:
+        run = (await manager.submit("terminal_exec", {"command": "true"}, "mine"))["run_id"]
+        assert manager.finish(run, "succeeded", {"exit_code": 0, "output": ""})
+        known = (await ask(manager, "manager_identity"))["manager"]
+        for _ in range(2):
+            assert (await ask(manager, "ack_code_completion", run_id=run))["acknowledged"] is True
+        other = await ask(manager, "ack_code_completion", run_id="00000000-0000-4000-8000-000000000001")
+        assert (other["acknowledged"], other["error"]) == (False, "unknown_run")
+    finally:
+        await manager.close()
+    again = manager_at(tmp_path)
+    try:
+        assert (await ask(again, "manager_identity"))["manager"] == known
+    finally:
+        await again.close()
+
+
+async def test_only_a_command_without_a_run_is_said_not_admitted(tmp_path):
+    manager = manager_at(tmp_path)
+    try:
+        manager.ready = False
+        refused = await ask(manager, "terminal_exec", "early", command="true")
+        assert (refused["error"], refused["admitted"]) == ("environment_unavailable", False)
+        manager.ready = True
+        broken = await ask(manager, "terminal_exec", "broken", command=7)
+        assert broken["error"] and broken["admitted"] is False
+        assert (await manager.submit("terminal_exec", {"command": "true"}, "taken"))["run_id"]
+        conflict = await ask(manager, "terminal_exec", "taken", command="false")
+        assert conflict["error"] == "idempotency_conflict" and "admitted" not in conflict
+    finally:
+        await manager.close()

@@ -170,6 +170,19 @@ async def test_absent_manager_is_unavailable_and_not_unknown(tmp_path):
         assert (answer["ok"], answer["error"]) == (False, "sandbox_unavailable"), request["name"]
 
 
+async def test_a_command_that_was_not_sent_says_so_itself(tmp_path):
+    absent = await Bridge(tmp_path / "absent", Host().ask).call(call("terminal_exec", command="true"))
+    async with recorded({}, Host(denied=["terminal.scope"])) as (bridge, _, _):
+        denied = await bridge.call(call("terminal_exec", command="true"))
+        away = await bridge.call(call("terminal_exec", command="true", device_id="mine"))
+    refusal = {"error": "environment_unavailable", "retryable": False, "admitted": False}
+    async with recorded({"terminal_exec": [refusal, {"error": "idempotency_conflict"}]}) as (bridge, _, _):
+        early = await bridge.call(call("terminal_exec", command="true"))
+        taken = await bridge.call(call("terminal_exec", command="true"))
+    assert [answer["data"]["admitted"] for answer in (absent, denied, away, early)] == [False] * 4
+    assert taken["error"] == "idempotency_conflict" and "admitted" not in taken.get("data", {})
+
+
 async def test_a_failed_look_at_a_command_does_not_say_that_it_never_ran(tmp_path):
     bridge = Bridge(tmp_path / "absent", Host().ask)
     read = await bridge.call(call("terminal_read", run_id="run-1"))

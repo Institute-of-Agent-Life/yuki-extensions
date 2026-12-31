@@ -49,6 +49,9 @@ class CompletionOutbox:
     def acknowledge(self, run_id: str) -> dict[str, Any]:
         # Safe to repeat after an acknowledgement response was lost. Consumers
         # must persist their own receipt before acknowledgement, never on read.
+        # A run this store never had is no acknowledgement: another Manager still keeps its exit.
         with self.db:
-            self.db.execute("DELETE FROM completion_outbox WHERE run_id=?", (run_id,))
+            held = self.db.execute("DELETE FROM completion_outbox WHERE run_id=?", (run_id,)).rowcount
+        if not held and not self.db.execute("SELECT 1 FROM jobs WHERE id=?", (run_id,)).fetchone():
+            return {"acknowledged": False, "run_id": run_id, "error": "unknown_run"}
         return {"acknowledged": True, "run_id": run_id}
