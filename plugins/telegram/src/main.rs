@@ -633,3 +633,27 @@ fn main() -> Result<(), Error> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_number_covers_the_turn_the_pages_and_the_platform() {
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds)).unwrap();
+        assert!(left(ago(0)).is_some_and(|seconds| (49..=50).contains(&seconds)));
+        assert!(left(ago(30)).is_some_and(|seconds| (19..=20).contains(&seconds)));
+        // Too late to begin: nothing of it reaches Telegram.
+        assert_eq!(left(ago(46)), None);
+        assert_eq!(left(ago(80)), None);
+    }
+
+    #[test]
+    fn only_what_depends_on_a_forgotten_message_goes_with_it() {
+        assert!(touched(&json!([1, 2]), &json!([2])));
+        assert!(!touched(&json!([1, 2]), &json!([3])));
+        assert!(!touched(&json!([]), &json!([3])));
+        assert!(touched(&Value::Null, &json!([3])));
+        assert!(touched(&json!([1]), &Value::Null));
+    }
+}
