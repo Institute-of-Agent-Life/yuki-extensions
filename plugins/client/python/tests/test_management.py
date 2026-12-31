@@ -918,18 +918,19 @@ def test_init_db(core, capsys):
     assert main(["init-db", "--character-name", "Yuki"]) == 0
     assert shown(capsys)["status"] == "migrated"
     first, init, migrate, again, named = core.calls()
-    assert (first[0], init, migrate, again[0]) == ("operator", ["init"], ["migrate"], "operator")
+    assert (first[0], migrate, again[0]) == ("operator", ["migrate"], "operator")
+    # A `hybrid` configuration without an embedding model is one the core cannot load again.
+    assert init == ["init", "--memory-mode", "lexical-only"]
     assert named == ["migrate", "--character-name=Yuki"]
 
     character = {"id": "c", "display_name": "Yuki", "revision": 1, "avatar_revision": 0}
     core.reply(*read, value=character)
-    core.reply("operator", "control", "write", "character.update", value={**character, "revision": 2})
     assert main(["init-db"]) == 0
+    assert not capsys.readouterr().out
+    # The character of a running Host keeps its name, one that was never changed too.
     assert main(["init-db", "--character-name", "新名"]) == 0
-    assert [call[2] for call in core.calls()] == ["read", "read", "write"]
-    core.reply(*read, value={**character, "revision": 2})
-    assert main(["init-db", "--character-name", "另一個"]) == 0
-    assert [call[2] for call in core.calls()] == ["read"]
+    assert shown(capsys) == character
+    assert [call[2] for call in core.calls()] == ["read", "read"]
 
 
 def test_setup_reaches_yuki_setup_unchanged(core, monkeypatch, capsys):

@@ -128,7 +128,13 @@ def difference(real, kept, path="yuki-core"):
 
 
 def scene(host):
-    check(host.yuki("init-db")[0]["status"] == "migrated", "init-db migrates a stopped Host's data")
+    check(host.yuki("init-db", "--character-name", "小雪")[0]["status"] == "migrated",
+          "init-db migrates a stopped Host's data")
+    empty = str(host.work / "empty")
+    first, _ = host.yuki("init-db", YUKI_CORE_DATA=empty)
+    check([json.loads(line)["status"] for line in first.splitlines()] == ["initialized", "migrated"],
+          "init-db prepares an empty directory")
+    check(host.yuki("init-db", YUKI_CORE_DATA=empty)[0]["status"] == "migrated", "and the core loads it again")
     _, error = host.yuki("memory", "resident", "status", code=1)
     check("yuki-core" in error, "a stopped Host is reported")
     with host.running():
@@ -143,9 +149,8 @@ def scene(host):
         check("version_conflict" in error, "a stale revision is refused")
         host.yuki("admin", "binding", "list", "--person", person)
 
-        for name in ("小雪", "另一個"):
-            character, _ = host.yuki("init-db", "--character-name", name)
-            check(character["display_name"] == "小雪", "only the first name initializes the character")
+        character, _ = host.yuki("init-db", "--character-name", "另一個")
+        check(character["display_name"] == "小雪", "only the first name initializes the character")
 
         own = f"sqlite+aiosqlite:///{host.data / 'core.sqlite'}"
         status, _ = host.yuki("memory", "resident", "status", "--database-url", own)

@@ -8,7 +8,6 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from yuki.config import CommandUnavailable, Settings
 from yuki.host_cli import CoreFailed, HostRefused, control, core
@@ -94,16 +93,15 @@ def _initialize(settings: Settings, name: str | None) -> int:
     if character is None:
         data = settings.core_data
         if not any((data / item).exists() for item in ("yuki.toml", "core.sqlite")):
-            print(core(settings, "init").strip())
+            # The other mode needs an embedding model, which a new deployment has not chosen yet: the core
+            # would write a configuration it then refuses to load.
+            print(core(settings, "init", "--memory-mode", "lexical-only").strip())
         # Only a character that has no name of its own yet takes this one.
         named = () if name is None else (f"--character-name={name}",)
         print(core(settings, "migrate", *named).strip())
         return 0
-    # A running Host migrated its database when it started.
+    # A running Host migrated its database when it started, and its character has a name since then.
     if name is not None:
-        if character["revision"] == 1:
-            body = {"request_id": str(uuid4()), "expected_revision": 1, "display_name": name}
-            character = control(settings, "write", "character.update", body)
         shown = {key: character.get(key) for key in ("id", "display_name", "revision", "avatar_revision")}
         print(json.dumps(shown, ensure_ascii=False))
     return 0
