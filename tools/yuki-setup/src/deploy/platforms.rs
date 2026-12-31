@@ -179,7 +179,7 @@ fn move_document(root: &Path, process: &dyn Fn(&str) -> Option<String>) -> Resul
         Bundle::saved(&saved).map(|bundle| (bundle, Vec::new()))
     } else {
         let file = if root.join(".env").is_file() {
-            Document::load(root)?.values()
+            Document::load(root)?.settings()
         } else {
             Values::default()
         };
