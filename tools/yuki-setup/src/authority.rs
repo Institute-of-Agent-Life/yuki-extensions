@@ -58,14 +58,7 @@ fn check(q:Query) -> Result<Value,Error> {
         return Err("missing original authority".into());
     }
     let catalog:Value=serde_json::from_str(CATALOG)?;
-    // These alias targets include display arguments absent from the policy keys.
-    let name=match catalog["aliases"][&q.command].as_str() {
-        Some("/ai admin group current enable") => "/ai admin group <current|Space ID> enable",
-        Some("/ai admin group current disable") => "/ai admin group <current|Space ID> disable",
-        Some("/ai admin operation show <id>") => "/ai admin operation show",
-        Some(key) => key,
-        None => q.command.as_str(),
-    };
+    let name=catalog["aliases"][&q.command].as_str().unwrap_or(&q.command);
     let spec=&catalog["commands"][name];
     if !spec.is_object() {return Err("unregistered operation".into());}
     let own=name.starts_with("/ai memory ")||name.starts_with("/ai preference ")||name.starts_with("/ai automation ");
@@ -147,6 +140,9 @@ mod tests {
     #[test]
     fn every_registered_key_and_alias_has_exact_scope_and_apply_mode() {
         let catalog:Value=serde_json::from_str(CATALOG).unwrap();
+        for (alias,key) in catalog["aliases"].as_object().unwrap() {
+            assert!(catalog["commands"][key.as_str().unwrap()].is_object(),"{alias}");
+        }
         let settings=catalog["config"].as_object().unwrap();
         assert_eq!(settings.len(),148);
         assert_eq!(catalog["operations"].as_array().unwrap().len(),45);

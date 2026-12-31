@@ -107,6 +107,15 @@ def control(adapter, host):
     host.actor = "member"
     denied(PermissionError, adapter.authorize, None, "/ai admin config set", spec)
     host.actor = "owner"
+    for alias, target in adapter.catalog["aliases"].items():
+        assert adapter.authorize(None, alias, {}) == adapter.authorize(None, target, {}), alias
+    for alias in ("/ai on", "/ai off", "/ai admin operation <id>"):
+        host.actor = "member"
+        denied(PermissionError, adapter.authorize, None, alias, {})
+        host.actor = "owner"
+    host.original = None
+    denied(PermissionError, adapter.authorize, None, "/ai on", {})
+    host.original = 9
     command = "/ai admin person forget"
     op = key()
     preview = adapter.execute(None, command, {}, op)
