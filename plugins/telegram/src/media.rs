@@ -224,6 +224,7 @@ impl Media {
         namespace: &str,
         bot: i64,
         params: &Value,
+        since: Instant,
     ) -> Result<Option<Value>, Error> {
         self.expire();
         let mut key = params.clone();
@@ -267,7 +268,7 @@ impl Media {
                 key,
                 stage: Stage::Queued,
                 asked: Some((id.clone(), length)),
-                touched: Instant::now(),
+                touched: since,
             });
             return Ok(None);
         };
@@ -302,6 +303,18 @@ mod tests {
         ] {
             assert!(file_path(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_question_that_waited_too_long_to_be_seen_is_not_begun() {
+        let mut media = Media::default();
+        let asked = json!({"namespace":"n","platform":"telegram","media_identity":{"application":"7"},
+            "transfer":"t","reference":"r","offset":0,"length":1});
+        let since = Instant::now().checked_sub(PATIENCE).unwrap();
+        assert!(media.page(&Id::Number(1), "n", 7, &asked, since).unwrap().is_none());
+        let answered = media.poll("http://127.0.0.1:1", "7:x");
+        assert!(answered.iter().all(|(_, page)| page.as_ref().is_err_and(|why| why.is::<Busy>())));
+        assert_eq!((answered.len(), media.0.len()), (1, 0));
     }
 
     #[test]
