@@ -88,12 +88,13 @@ async def test_same_sticker_after_a_restart_is_neither_copied_nor_retagged(tmp_p
         record = manager.files.root / f"stickers/qq/index/{identity}.json"
         edited = {**json.loads(record.read_text()), "tags": ["她写的"]}
         record.write_text(json.dumps(edited, ensure_ascii=False))
+        kept, = (manager.files.root / "stickers/qq/files").iterdir()
+        written = kept.stat().st_mtime_ns
         restarted = StickerBridge(socket)
         assert await collect(restarted, picture(), summary="另一句") is None
         assert json.loads(record.read_text())["tags"] == ["她写的"]
         assert len(list((manager.files.root / "stickers/qq/files").iterdir())) == 1
-        writes = manager.db.execute("SELECT count(*) FROM environment_mutations").fetchone()[0]
-        assert writes == 1
+        assert kept.stat().st_mtime_ns == written
 
 
 async def test_broken_transfer_keeps_nothing_and_starts_over(tmp_path):
