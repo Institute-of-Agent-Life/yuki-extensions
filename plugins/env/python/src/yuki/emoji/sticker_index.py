@@ -7,7 +7,6 @@ namespace as its terminal. It intentionally has no Bot/database dependencies.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -147,8 +146,6 @@ class StickerIndex:
             "tags": old.get("tags", []),
             "description": old.get("description", ""),
             "ocr_text": old.get("ocr_text", ""),
-            # The messages it came from, "<event>:<attachment>". Without the field it is Yuki's own file.
-            **({"sources": old["sources"]} if isinstance(old.get("sources"), list) else {}),
         }
 
     def original_path(self, platform: str, relative: str) -> Path:
@@ -220,7 +217,6 @@ class StickerIndex:
                 raise
             self._unlink_cache(platform)
             db = sqlite3.connect(path)
-        db.execute("PRAGMA secure_delete=ON")
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(
             "CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY);"
@@ -356,7 +352,6 @@ class StickerIndex:
         *,
         tags: list[str] | None = None,
         is_sticker: bool = False,
-        source: str | None = None,
         _facts: dict[str, Any] | None = None,
         _index: bool = True,
     ) -> dict[str, Any]:
@@ -364,10 +359,7 @@ class StickerIndex:
         facts = self.facts(original) if _facts is None else _facts
         asset_id = identity(platform, facts["sha256"])
         target = self.metadata_path(platform, asset_id)
-        fresh: dict[str, Any] = {"tags": tags or [], "is_sticker": is_sticker}
-        if source is not None:
-            fresh["sources"] = [source]
-        record = self.normalize(platform, facts, fresh)
+        record = self.normalize(platform, facts, {"tags": tags or [], "is_sticker": is_sticker})
         created = self.write_json(target, record, create=True)
         if not created:
             old = self.read_json(target)
@@ -388,9 +380,6 @@ class StickerIndex:
             )
             if is_sticker:
                 record["is_sticker"] = True
-            held = record.get("sources")
-            if source is not None and isinstance(held, list) and source not in held:
-                record["sources"] = [*held, source]
             if record != current:
                 self.write_json(target, record)
         if _index:
@@ -440,59 +429,6 @@ class StickerIndex:
         self.write_json(path, current)
         self.update_cache(asset["platform"], asset["id"])
         return {"asset": current}
-
-    def release(self, events: list[int], sources: list[str]) -> dict[str, Any]:
-        """Take messages away from every sticker that came from them; one left with none goes entirely.
-
-        Safe to repeat, also after a crash: the metadata that says what is left to do goes last.
-        """
-        removed = kept = 0
-        gone = {str(event) for event in events}
-
-        def withdrawn(source: Any) -> bool:
-            return str(source) in sources or str(source).partition(":")[0] in gone
-
-        for directory in sorted(self.root.glob("*")):
-            if not (directory / "index").is_dir():
-                continue
-            for metadata in sorted((directory / "index").glob("*.json")):
-                raw = metadata.read_text(encoding="utf-8", errors="replace")
-                try:
-                    value = json.loads(raw)
-                except ValueError:
-                    named = [*sources, *(f"{event}:" for event in gone)]
-                    if any(f'"{name}' in raw for name in named):
-                        # It names a message to forget and cannot be read, so nothing may say it was forgotten.
-                        raise
-                    continue
-                held = value.get("sources") if isinstance(value, dict) else None
-                if not isinstance(held, list):
-                    continue
-                left = [source for source in held if not withdrawn(source)]
-                if left == held:
-                    continue
-                if left:
-                    self.write_json(metadata, {**value, "sources": left})
-                    kept += 1
-                else:
-                    self._discard(directory.name, metadata, value)
-                    removed += 1
-        return {"removed": removed, "kept": kept}
-
-    def _discard(self, platform: str, metadata: Path, value: dict[str, Any]) -> None:
-        """Every file with these bytes, whatever Yuki named it, then the words, then the record."""
-        digest, size = value["sha256"], value.get("byte_size")
-        files = self.directory(platform) / "files"
-        for path in list(files.rglob("*")) if files.exists() else ():
-            try:
-                if not path.is_file() or (isinstance(size, int) and path.stat().st_size != size):
-                    continue
-                if hashlib.sha256(path.read_bytes()).hexdigest() == digest:
-                    path.unlink()
-            except FileNotFoundError:
-                continue
-        self._cache_batch(platform, (metadata.stem,), invalid=(metadata.stem, value))
-        metadata.unlink(missing_ok=True)
 
     def status(self) -> dict[str, Any]:
         """Report metadata and cache readability without rebuilding or discarding a cache."""
@@ -729,7 +665,6 @@ class StickerIndex:
             if record is not None:
                 record.pop("description", None)
                 record.pop("ocr_text", None)
-                record.pop("sources", None)
         return result
 
 
