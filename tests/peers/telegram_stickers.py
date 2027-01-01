@@ -35,7 +35,8 @@ def uploaded(headers, raw):
     parts = {part.get_param("name", header="content-disposition"): part for part in form.iter_parts()}
     field = next(name for name, part in parts.items() if part.get_filename())
     caption = parts["caption"].get_payload(decode=True).decode() if "caption" in parts else None
-    return {"field": field, "mime": parts[field].get_content_type(), "name": parts[field].get_filename(),
+    mode = {"parse_mode": parts["parse_mode"].get_payload(decode=True).decode()} if "parse_mode" in parts else {}
+    return {**mode, "field": field, "mime": parts[field].get_content_type(), "name": parts[field].get_filename(),
             "caption": caption, "fields": sorted(parts),
             "sha256": hashlib.sha256(parts[field].get_payload(decode=True)).hexdigest()}
 
@@ -197,7 +198,7 @@ def naming(binary, directory):
                     sent.append((method, asked["text"], asked.get("parse_mode")))
                 else:
                     form = uploaded(self.headers, raw)
-                    sent.append((method, form["caption"], "HTML" if "parse_mode" in form["fields"] else None))
+                    sent.append((method, form["caption"], form.get("parse_mode")))
                 result = {"chat": {"id": -1001}, "message_id": 23}
             body = json.dumps({"ok": True, "result": result}).encode()
             self.send_response(200)
