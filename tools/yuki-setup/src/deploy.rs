@@ -518,17 +518,33 @@ fn add(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io:
     }
 }
 
+#[cfg(windows)]
+type DeploymentLock = fs::File;
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct DeploymentLock(fs::File);
+
+#[cfg(unix)]
+impl Drop for DeploymentLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the same open file description until exec.
+        // End the lock at the end of this change even if another descriptor survives.
+        let _ = self.0.unlock();
+    }
+}
+
 /// One setup at a time in a deployment directory. The directory itself is locked, so nothing
 /// stays behind.
 #[cfg(unix)]
-fn lock(root: &Path) -> Result<fs::File, Error> {
+fn lock(root: &Path) -> Result<DeploymentLock, Error> {
     let directory = fs::File::open(root).map_err(|_| "部署目录无法打开")?;
     locked(directory.try_lock())?;
-    Ok(directory)
+    Ok(DeploymentLock(directory))
 }
 
 /// The lock, and with it the rest of a change that a stopped setup had confirmed.
-fn held(root: &Path) -> Result<fs::File, Error> {
+fn held(root: &Path) -> Result<DeploymentLock, Error> {
     let held = lock(root)?;
     for name in change::finish(root)?.into_iter().flatten() {
         eprintln!("上一次 yuki setup 被中断后 {name} 又被改动过，已保留现在的内容");
@@ -548,7 +564,7 @@ fn locked(outcome: Result<(), fs::TryLockError>) -> Result<(), Error> {
 
 /// Windows locks no directory: a file nobody else may open, gone when it is closed.
 #[cfg(windows)]
-fn lock(root: &Path) -> Result<fs::File, Error> {
+fn lock(root: &Path) -> Result<DeploymentLock, Error> {
     use std::os::windows::fs::OpenOptionsExt;
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
     fs::OpenOptions::new()
@@ -728,6 +744,8 @@ mod tests {
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 
         let held = lock(work.path()).unwrap();
+        #[cfg(unix)]
+        let _inherited = held.0.try_clone().unwrap();
         assert_eq!(lock(work.path()).unwrap_err().to_string(), BUSY);
         drop(held);
         drop(lock(work.path()).unwrap());
