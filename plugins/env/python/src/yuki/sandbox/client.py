@@ -154,8 +154,12 @@ class SandboxClient:
         *,
         request_id: str,
         source: dict[str, Any] | None = None,
+        manager: str | None = None,
     ) -> dict[str, Any]:
-        """Call one Manager RPC ``name``; model tools arrive via MODEL_TOOL_RPC_METHODS."""
+        """Call one Manager RPC ``name``; model tools arrive via MODEL_TOOL_RPC_METHODS.
+
+        ``manager`` names the store of runs the call is meant for; another one does not take a command.
+        """
         private = {}
         if name == "terminal_exec" and args.get("secrets"):
             from yuki.sandbox.command_secrets import SecretError
@@ -213,6 +217,8 @@ class SandboxClient:
             if source is not None and source.get("work_id"):
                 wire_args["env"] = {"YUKI_WORK_ID": source["work_id"]}
         frame: dict[str, Any] = {"method": name, "args": wire_args, "request_id": request_id}
+        if manager is not None:
+            frame["manager"] = manager
         if private:
             # A Manager without the private transport must never start a plain command.
             frame.update(method="terminal_exec_private", secret_env=private)

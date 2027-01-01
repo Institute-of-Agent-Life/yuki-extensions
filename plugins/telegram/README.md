@@ -28,6 +28,8 @@ dispatch plain Telegram text. The planner splits at 4,096 Unicode characters.
 Each physical call uses the original Bot, chat and topic. The gateway returns
 the native chat/message locator only after a matching successful response.
 A lost or ambiguous response returns `unknown` without another send.
+A sticker goes out alone: WebP, TGS and WebM through `sendSticker`, a GIF as an
+animation, any other picture as a photo.
 This version refuses quoted events and outbound media during planning; those
 need a resolved native locator or the original authorized immutable media.
 

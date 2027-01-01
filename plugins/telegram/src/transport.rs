@@ -125,8 +125,10 @@ pub fn upload(
     name: &str,
     mime: &str,
     caption: Option<&str>,
+    html: bool,
     reply: Option<i64>,
     bytes: Vec<u8>,
+    timeout_seconds: u32,
 ) -> Result<Request, Error> {
     let limit = 128 * 1024;
     let boundary = format!("yuki-{:x}", Sha256::digest(&bytes));
@@ -156,6 +158,12 @@ pub fn upload(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"reply_parameters\"\r\n\r\n{parameters}\r\n"
         )?;
     }
+    if html {
+        write!(
+            body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n"
+        )?;
+    }
     if let Some(caption) = caption {
         write!(
             body,
@@ -174,7 +182,7 @@ pub fn upload(
         "--silent",
         "--globoff",
         "--max-time",
-        "40",
+        &timeout_seconds.to_string(),
         "--max-filesize",
         &limit.to_string(),
         "--write-out",

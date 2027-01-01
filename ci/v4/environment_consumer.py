@@ -1,15 +1,39 @@
 """Exercise the reviewed Manager and the extension in one isolated Linux slot."""
 import hashlib
 import json
+import zipfile
 import xml.etree.ElementTree as ET
 
 import language_runner as lr
 
 UNIT = "plugins/env/python"
+# The Host bridge, its declaration for the image and its tests; the first two are what an installation runs.
+BRIDGE = ("src/yuki/sandbox/host_bridge.py", "deploy/yuki-plugins.toml", "tests/test_host_bridge.py")
+SDK = "compat/stable-1.4/yuki_plugin_sdk-1.4.0-py3-none-any.whl"
+SDK_SHA256 = "508e1b6189c10257a43b5db6541ff22d23a7f9676e3ef0eb75b0c99f76ec83ba"
+# The sticker plugin beside it, and what its tests read pictures with.
+STICKERS = ("src/yuki/emoji/library.py", "src/yuki/emoji/models.py", "src/yuki/emoji/host_bridge.py",
+            "tests/test_sticker_bridge.py")
+PICTURES = "plugins/media/inspection-requirements.txt"
 LOCK = "46c3788b8f8cc2e179262f64521383995959b4a50d0ddc4553ecaee0e7853fbf"
 
 
-def exercise(root, card, name, tests, extra, pending):
+def witness(cases, answers, also):
+    """The run's passed tests, and those of `answers` (files copied from upstream) as the upstream nodes they are.
+    `also` is {upstream node: the test here that answers it in another form}."""
+    names = [case.attrib["classname"].replace(".", "/") + ".py::" + case.attrib["name"] for case in cases]
+    nodes = {name: [name] for name in names
+             if (file := name.split("::")[0]) in answers and name.split("[")[0] not in answers[file]}
+    if {name.split("::")[0] for name in nodes} != set(answers):
+        raise AssertionError("a copied upstream file ran no test")
+    if not set(also.values()) <= set(names) or not nodes.keys().isdisjoint(also):
+        raise AssertionError("a test that answers an upstream one did not run, or both did")
+    nodes.update((node, [name]) for node, name in also.items())
+    return {"assertions": names, "nodes": nodes}
+
+
+def exercise(root, card, name, tests, extra, pending, sdk=False, pictures=False, answers=None, also=None):
+    """`answers` is {copied upstream test file: its tests whose body differs here}; it adds the report's witness."""
     source = root / UNIT
     raw = (source / "source.lock.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != LOCK:
@@ -22,8 +46,9 @@ def exercise(root, card, name, tests, extra, pending):
         python = lr.env_python(runtime)
         place.run(["uv", "venv", "--python", lr.interpreter(place.lock, place), runtime], place.work)
         deps = root / "plugins/client/python/requirements-linux-amd64.txt"
-        place.run(["uv", "pip", "install", "--python", python, "--require-hashes",
-                   "--only-binary", ":all:", "-r", deps], place.work)
+        for listed in (deps, root / PICTURES) if pictures else (deps,):
+            place.run(["uv", "pip", "install", "--python", python, "--require-hashes",
+                       "--only-binary", ":all:", "-r", listed], place.work)
         location = place.work / "environment"
         for path in [*lock["files"], *extra]:
             data = (source / path).read_bytes()
@@ -32,6 +57,12 @@ def exercise(root, card, name, tests, extra, pending):
             target = location / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
+        if sdk:
+            wheel = root / SDK
+            if hashlib.sha256(wheel.read_bytes()).hexdigest() != SDK_SHA256:
+                raise ValueError("unreviewed plugin SDK")
+            with zipfile.ZipFile(wheel) as packed:
+                packed.extractall(location / "src")
         xml = place.work / "manager.xml"
         # Child supervisors and process-restart tests import exactly the same staged modules.
         bootstrap = """
@@ -75,6 +106,8 @@ raise SystemExit(pytest.main(sys.argv[1:], plugins=[SocketPaths()]))
                   "dependencies_sha256": hashlib.sha256(deps.read_bytes()).hexdigest(),
                   "scope": "Linux isolated Manager store and local fixture inputs",
                   "tests": [case.attrib["name"] for case in cases], "pending": pending}
+        if answers:
+            report["witness"] = witness(cases, answers, also or {})
     finally:
         place.reclaim()
     if place.escapes() or place.residue() or place.left_running:

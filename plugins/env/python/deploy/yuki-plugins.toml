@@ -1,0 +1,103 @@
+# The plugins the deployment image carries. YUKI_BUNDLED_PLUGINS names this file; the Host reads it as it reads
+# the [[plugins]] of yuki.toml, and a plugin declared there stands in for the one here.
+[[plugins]]
+id = "env"
+namespace = "official.env"
+program = "/usr/local/bin/python3.12"
+args = ["-P", "-m", "yuki.sandbox.host_bridge"]
+# Forgetting a person must work while the plugin is off as well.
+erasure_args = ["-P", "-m", "yuki.sandbox.host_bridge"]
+env = ["YUKI_ENV_MANAGER_SOCKET"]
+grants = ["tool.call", "terminal.work", "forget.owner", "media.open", "media.publish"]
+
+[[plugins.tools]]
+name = "terminal_exec"
+description = "Start a command in the environment."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
+
+[[plugins.tools]]
+name = "terminal_read"
+description = "Read a command's state and output."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
+
+[[plugins.tools]]
+name = "terminal_control"
+description = "Send input to a command, interrupt it or end it."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
+
+[[plugins.tools]]
+name = "environment_status"
+description = "Read the environment's state."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
+
+[[plugins.tools]]
+name = "computer_action"
+description = "Look at the environment's screen and use it."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
+
+[[plugins.tools]]
+name = "browser_action"
+description = "Use the environment's browser."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
+
+[[plugins.tools]]
+name = "workspace_copy"
+description = "Copy a file into the environment or within it."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
+
+# Only for a file on a person's own computer; the Host reads a file of the environment itself.
+[[plugins.tools]]
+name = "workspace_media_read"
+description = "Look at a file on the person's own computer."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }
+
+# Self-reflection, and the Dream run of every night. The Host gives it the main model; without one it waits.
+[[plugins]]
+id = "memory-upkeep"
+namespace = "official.memory-upkeep"
+program = "/usr/local/bin/python3.12"
+args = ["-I", "-B", "/usr/local/share/yuki/memory-maintenance/worker.py"]
+erasure_args = ["-I", "-B", "/usr/local/share/yuki/memory-maintenance/worker.py"]
+env = ["YUKI_MEMORY_WORKFLOW_JOBS", "MEMORY_DREAM_POLL_SECONDS", "MEMORY_SELF_REFLECTION_POLL_SECONDS"]
+grants = [
+    "maintenance.upkeep.open", "maintenance.upkeep.candidates", "maintenance.upkeep.queue",
+    "maintenance.upkeep.next", "maintenance.upkeep.settle", "maintenance.upkeep.finish",
+    "maintenance.upkeep.rollback", "llm.complete", "llm.result", "forget.owner",
+]
+
+[plugins.maintenance]
+automatic = true
+
+# Yuki's stickers: collected from the chats, kept in her environment and picked for a send that asks for one.
+[[plugins]]
+id = "stickers"
+namespace = "official.stickers"
+program = "/usr/local/bin/python3.12"
+args = ["-P", "-m", "yuki.emoji.host_bridge"]
+erasure_args = ["-P", "-m", "yuki.emoji.host_bridge"]
+env = ["YUKI_ENV_MANAGER_SOCKET"]
+grants = ["tool.call", "forget.owner"]
+
+# The Host's own question to the collection; a model is never offered it.
+[[plugins.tools]]
+name = "sticker_catalog"
+description = "Collect a sticker, pick one or read the index."
+parallel_read = false
+cacheable = false
+schema = { type = "object" }

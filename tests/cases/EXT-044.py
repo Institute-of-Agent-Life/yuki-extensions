@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -258,6 +259,18 @@ def recovery_copy(host, token, work, services):
                 original_keys=["message", "work_cancel"], grant="revoked")
 
 
+def upkeep(root, host, output):
+    """The image's own upkeep on this same Host: nights that nobody started, reviewed or approved."""
+    env = {name: value for name, value in os.environ.items() if name != "YUKI_V4_LEASE"}
+    subprocess.run([sys.executable, "-B", str(root / "tests/peers/upkeep_runtime.py"), "--host", str(host.binary),
+                    "--package", str(root / "plugins/memory-maintenance"), "--out", str(output / "upkeep")],
+                   env=env, check=True, timeout=240)
+    report = json.loads((output / "upkeep/upkeep.json").read_bytes())
+    check(report["host_sha256"] == host.digest and report["nights"] == 4 and not report["real_provider"],
+          "wrong upkeep candidate")
+    return report
+
+
 def verify(root, host, output, preparation):
     folder = Path(os.environ["YUKI_EXT_078"])
     bundle = contract(root, folder)
@@ -359,8 +372,9 @@ def verify(root, host, output, preparation):
                          entry["conversation_id"], event, work_receipt)
     connector = services["connector"]
     restored = recovery_copy(host, token, work_receipt, services)
+    nights = upkeep(root, host, output)
     save(output, "desktop-wiring-smoke.json", dict(client="HTTP harness", electron="pending", restart="graceful and forced",
-         work=work_receipt, restored=restored, source_snapshot=producer["source_snapshot_sha256"],
+         work=work_receipt, restored=restored, upkeep=nights, source_snapshot=producer["source_snapshot_sha256"],
          event_id=event, conversation_id=entry["conversation_id"], input="isolated QQ ingress fixture",
          request_id=request["request_id"], operation=before["operation_kind"], session_id=session, **services))
     for row in bundle["surfaces"]:

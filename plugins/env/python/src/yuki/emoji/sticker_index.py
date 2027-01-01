@@ -20,9 +20,9 @@ from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 try:
-    from .media import inspect_path
+    from .media import decodes, inspect_path
 except ImportError:  # Installed next to this standalone script.
-    from media import inspect_path  # type: ignore[no-redef,import-not-found]
+    from media import decodes, inspect_path  # type: ignore[no-redef,import-not-found]
 
 CACHE_VERSION = 2
 
@@ -622,6 +622,9 @@ class StickerIndex:
                     )
                     actual = self.normalize(platform, facts, value)
                     valid = actual["id"] == asset_id and bool(record_terms(value) & wanted)
+                    if valid:
+                        with (self.workspace / actual["relative_path"]).open("rb") as stream:
+                            valid = decodes(stream, actual["mime_type"])
                 except (OSError, ValueError, TypeError, KeyError):
                     valid = False
                 if not valid:

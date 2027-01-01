@@ -81,6 +81,8 @@ def exercise(card):
             flow.checkpoint("r", "profile")
             host.facts[1]["visible"] = False
             reject(lambda: flow.commit("r", host))
+            from upkeep_planning import exercise as automatic
+            assert len(automatic()) == 7
         elif card == "EXT-033":
             now = datetime(2026, 12, 27, 21, tzinfo=timezone.utc)
             assert due_day(now, settings({})) == "2026-12-28"
@@ -276,6 +278,12 @@ def accept(root, output, result):
     assert report["archived_states"] == ["pending", "paid", "failed"] and report["frozen_origin"] > 0
     for name in ("plugin-workflow.toml", "python/worker.py", "python/receipts.py", "python/workflow.py"):
         assert report["package"][name] == source["files"]["ext/plugins/memory-maintenance/" + name]
+    if result["card"] == "EXT-079":
+        # The image's own declaration, with nothing written or approved by a person.
+        subprocess.run([sys.executable, "-B", str(root / "tests/peers/upkeep_runtime.py"), "--host", str(host),
+                        "--package", str(package), "--out", str(output / "upkeep")], env=env, check=True, timeout=240)
+        result["automatic"] = json.loads((output / "upkeep/upkeep.json").read_bytes())
+        assert result["automatic"]["host_sha256"] == build["binary_sha256"] and result["automatic"]["nights"] == 4
     if dream:
         assert report["dream_publication"]["published_at"] and report["rollback"]["retracted"] == 1
         assert report["dream_import"]

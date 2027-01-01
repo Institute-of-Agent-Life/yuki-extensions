@@ -116,8 +116,9 @@ def prepare(root, output):
 
 def run(root, output):
     sys.path.insert(0, str(root / "ci/v4"))
-    from environment_consumer import exercise
+    from environment_consumer import BRIDGE, exercise
 
+    bridge = "tests/test_host_bridge.py::test_"
     terminal = "tests/unit/test_terminal_environment.py::test_"
     tests = [
         "tests/test_command_channel.py",
@@ -128,6 +129,23 @@ def run(root, output):
         terminal + "native_pty_keeps_shell_state_and_arbitrary_stdin",
         terminal + "native_shell_file_operations_and_detached_child",
         terminal + "native_explicit_timeout_keeps_written_file_and_real_exit",
+        terminal + "a_timed_out_command_is_read_whole_page_by_page_and_keeps_its_reason",
+        terminal + "a_page_never_cuts_a_character",
+        terminal + "what_is_kept_of_a_run_is_read_by_the_asked_offset",
+        terminal + "a_manager_answers_for_its_own_runs_only",
+        terminal + "only_a_command_without_a_run_is_said_not_admitted",
+        terminal + "command_meant_for_another_store_is_not_taken",
+        bridge + "a_command_that_was_not_sent_says_so_itself",
+        bridge + "a_failed_look_at_a_command_does_not_say_that_it_never_ran",
+        bridge + "command_is_sent_once_under_its_handle_and_bound_to_its_work",
+        bridge + "command_goes_only_to_the_manager_the_host_means",
+        bridge + "command_outside_its_work_is_refused_before_the_manager",
+        bridge + "lost_command_answer_is_looked_up_and_never_sent_again",
+        bridge + "absent_manager_is_unavailable_and_not_unknown",
+        bridge + "original_manager_keeps_one_run_for_one_handle",
+        bridge + "long_page_is_cut_where_the_next_read_goes_on",
+        bridge + "installed_process_speaks_the_plugin_wire",
     ]
-    return exercise(root, "EXT-020", "env-terminal-log.json", tests, ["tests/test_command_channel.py"],
-                    ["Host Work finish reconciliation", "personal secret store", "live execd and Connector"])
+    return exercise(root, "EXT-020", "env-terminal-log.json", tests, ["tests/test_command_channel.py", *BRIDGE],
+                    ["Host Work finish reconciliation", "personal secret store", "live execd and Connector",
+                     "the bridge process under the Rust Host with its current SDK"], sdk=True)

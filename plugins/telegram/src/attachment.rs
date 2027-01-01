@@ -7,6 +7,8 @@ use yuki_plugin_sdk::Id;
 
 const PAGE: usize = 16_384;
 const LIMIT: usize = 16 * 1024 * 1024;
+/// What Telegram itself takes as a sticker; any other picture of a collection goes out as a picture.
+pub const STICKER: [&str; 3] = ["image/webp", "application/x-tgsticker", "video/webm"];
 
 pub fn part(arguments: &Value) -> Result<Value, Error> {
     let message = &arguments["message"];
@@ -15,7 +17,7 @@ pub fn part(arguments: &Value) -> Result<Value, Error> {
     if fields.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "artifact_id" | "attachment_kind" | "name" | "text"
+            "artifact_id" | "attachment_kind" | "name" | "text" | "sticker"
         )
     }) || media["artifact_id"].as_str().is_none()
         || media["artifact_id"] != message["artifact_id"]
@@ -41,6 +43,15 @@ pub fn part(arguments: &Value) -> Result<Value, Error> {
         return Err("invalid attachment name".into());
     }
     let mut part = json!({"media":media,"kind":message["attachment_kind"],"name":name});
+    if let Some(sticker) = message.get("sticker") {
+        // The Host names the format it checked; its page MIME only tells generic types.
+        if !matches!(sticker.as_str(), Some(mime) if STICKER.contains(&mime) || mime.starts_with("image/"))
+            || message["text"].as_str().is_some_and(|text| !text.is_empty())
+        {
+            return Err("invalid sticker".into());
+        }
+        part["sticker"] = sticker.clone();
+    }
     if let Some(text) = message.get("text") {
         let text = text.as_str().ok_or("invalid attachment caption")?;
         if text.chars().count() > 1024 {
@@ -156,6 +167,22 @@ mod tests {
     fn page(bytes: &[u8]) -> Value {
         json!({"total":bytes.len(),"mime":"application/octet-stream","offset":0,
             "version":format!("{:x}",Sha256::digest(bytes)),"bytes":STANDARD.encode(bytes),"done":true})
+    }
+
+    #[test]
+    fn a_sticker_travels_alone_and_names_its_format() {
+        let version = "a".repeat(64);
+        let mut asked = json!({"media":{"artifact_id":"selected","version":version},
+            "message":{"artifact_id":"selected","attachment_kind":"file","name":"s.tgs","text":"",
+                "sticker":"application/x-tgsticker"}});
+        assert_eq!(part(&asked).unwrap()["sticker"], "application/x-tgsticker");
+        asked["message"]["text"] = json!("caption");
+        assert!(part(&asked).is_err());
+        asked["message"]["text"] = json!("");
+        for wrong in [json!("text/plain"), json!(true)] {
+            asked["message"]["sticker"] = wrong;
+            assert!(part(&asked).is_err());
+        }
     }
 
     #[test]

@@ -37,7 +37,8 @@ def bot_process(binary, directory, api, bot, extra=()):
 
     try:
         init = read()
-        revisions = ["initialize", *grants, "gateway.plan_send", "gateway.dispatch_part"]
+        revisions = ["initialize", *grants, "gateway.plan_send", "gateway.dispatch_part",
+                     *["forget.request", "gateway.read_mentions"] * ("forget.owner" in grants)]
         send(id=init["id"], result={**{k:binding[k] for k in ("namespace","grants","manifest_revision")}, "schema_revision": 1, "version": {"major": 1, "minor": 0},
             "features": ["initialize"], "extension_points": [], "host_schema_revision": 2,
             "method_revisions": [{"name": name, "revision": 1} for name in revisions]})

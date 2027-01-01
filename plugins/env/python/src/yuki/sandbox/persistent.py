@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import hashlib
 import json
 import logging
@@ -85,6 +86,17 @@ WORKSPACE_MOUNTPOINT = (
 )
 MIB = 1024 * 1024
 SEGMENT = 4 * 1024 * 1024
+PAGE = 32768
+# What a Host settles its records by: it must know which store of runs says so.
+ANSWERS_AS_ITSELF = frozenset(
+    {
+        "get_code_run_by_request",
+        "list_code_completions",
+        "ack_code_completion",
+        "terminal_exec",
+        "terminal_exec_private",
+    }
+)
 LOG_BUDGET = 128 * 1024 * 1024
 LOGGER = logging.getLogger(__name__)
 # Environment-level autostart: /etc/rc.local belongs to her computer (rootFS, kept in
@@ -334,6 +346,8 @@ class PersistentManager:
                 await self.computer.watch(reader, writer)
                 return
             result = await self.handle(request)
+            if request.get("method") in ANSWERS_AS_ITSELF:
+                result = {**result, "manager": self.identity}
             writer.write(json.dumps(result).encode() + b"\n")
             await writer.drain()
         except (ValueError, OSError, TimeoutError):
@@ -341,6 +355,15 @@ class PersistentManager:
         finally:
             writer.close()
             await writer.wait_closed()
+
+    @property
+    def identity(self) -> str:
+        """Which store of runs this is, for as long as the store exists."""
+        known = self.setting("manager_identity")
+        if not known:
+            known = str(uuid4())
+            self.set_setting("manager_identity", known)
+        return known
 
     def setting(self, key: str, default: str = "") -> str:
         row = self.db.execute("SELECT value FROM environment_state WHERE key=?", (key,)).fetchone()
@@ -398,14 +421,14 @@ class PersistentManager:
         start = position
         data = bytearray()
         missing = cursor < first
-        while position < end and len(data) < 32768:
+        while position < end and len(data) < PAGE:
             segment, offset = divmod(position, SEGMENT)
             try:
                 part = self.read_state_file(
                     identity,
                     f"output-{segment}.log",
                     offset=offset,
-                    limit=min(32768 - len(data), end - position),
+                    limit=min(PAGE - len(data), end - position),
                 )
             except (OSError, WorkspaceError):
                 missing = True
@@ -415,13 +438,48 @@ class PersistentManager:
                 break
             data.extend(part)
             position += len(part)
+        if missing and start > cursor:
+            # The kept bytes may begin inside a character whose head is gone.
+            while data[:1] and data[0] & 0xC0 == 0x80 and start < first + 3:
+                del data[0]
+                start += 1
+        # A character this page would cut belongs whole to the next one.
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        more = position < end
+        job = self.db.execute("SELECT state FROM jobs WHERE id=?", (identity,)).fetchone()
+        over = record.get("status") in TERMINAL or bool(job and job[0] in TERMINAL)
+        text = decoder.decode(bytes(data), final=over and not more)
+        position -= len(decoder.getstate()[0])
         return {
-            "output": bytes(data).decode(errors="replace"),
+            "output": text,
             "cursor": start,
             "next_cursor": position,
             "output_offset": end,
             "output_lost": missing,
-            "truncated": position < end,
+            "truncated": more,
+        }
+
+    @staticmethod
+    def kept_output(completion: dict[str, Any], cursor: int) -> dict[str, Any]:
+        """The asked page of a run whose files went with an earlier environment, from its stored end."""
+        kept = str(completion.get("output") or "").encode()
+        first = completion.get("cursor") or 0
+        last = completion.get("next_cursor") or first + len(kept)
+        if last == first + len(kept):
+            data, lost = kept[max(cursor - first, 0) :], cursor < first
+        else:
+            # Replaced bytes make its positions inexact: it is one page, whole or not at all.
+            data = kept if cursor <= first else b""
+            lost = cursor < first or first < cursor < last
+        end = max(completion.get("output_offset") or 0, last)
+        return {
+            "output": data.decode(errors="replace"),
+            "cursor": min(max(cursor, first), end),
+            # Nothing behind it will ever be read: this page is the last.
+            "next_cursor": end,
+            "output_offset": end,
+            "output_lost": lost or end > last,
+            "truncated": False,
         }
 
     def get(self, identity: str) -> dict[str, Any]:
@@ -1780,6 +1838,14 @@ class PersistentManager:
                 return await self.sticker_index(args)
             if method.startswith("acp_"):
                 return await self.legacy_acp.handle(method, args, request.get("request_id", ""))
+            meant = request.get("manager")
+            if (
+                method in {"terminal_exec", "terminal_exec_private"}
+                and meant is not None
+                and meant != self.identity
+            ):
+                # The Host asks the store it named for this command later, and that one never had it.
+                return self.admission(request, {"error": "environment_replaced", "retryable": False})
             if method == "terminal_exec_private":
                 values = request.get("secret_env")
                 if (
@@ -1787,12 +1853,19 @@ class PersistentManager:
                     or not values
                     or not all(isinstance(value, str) and value for value in values.values())
                 ):
-                    return {"error": "secrets_unavailable", "retryable": False}
-                return await self.submit(
-                    "terminal_exec", args, request.get("request_id", ""), secret_env=values
+                    return self.admission(
+                        request, {"error": "secrets_unavailable", "retryable": False}
+                    )
+                return self.admission(
+                    request,
+                    await self.submit(
+                        "terminal_exec", args, request.get("request_id", ""), secret_env=values
+                    ),
                 )
             if method in EXECUTION_TOOLS:
-                return await self.submit(method, dict(args), request.get("request_id", ""))
+                return self.admission(
+                    request, await self.submit(method, dict(args), request.get("request_id", ""))
+                )
             if method in {
                 "workspace_media_read",
                 "workspace_media_validate",
@@ -1836,11 +1909,15 @@ class PersistentManager:
                     if wait_seconds
                     else self.get(identity)
                 )
-                if completion.get("error"):
+                if "run_id" not in completion:
                     return completion
+                cursor = args.get("cursor", 0)
+                page = self.output(identity, cursor)
+                if completion["status"] in TERMINAL and not page["output_offset"]:
+                    page = self.kept_output(completion, cursor)
                 return {
                     **completion,
-                    **self.output(identity, args.get("cursor", 0)),
+                    **page,
                     **({"completion": completion} if completion.get("status") in TERMINAL else {}),
                 }
             if method == "terminal_control":
@@ -1859,14 +1936,32 @@ class PersistentManager:
                     "SELECT id FROM jobs WHERE request_id=?", (original_id,)
                 ).fetchone()
                 return self.get(prior["id"]) if prior else {"error": "unknown_request"}
+            if method == "manager_identity":
+                return {"manager": self.identity}
             return {"error": "unknown_method"}
         except (WorkspaceError, ValueError, KeyError, TypeError) as exc:
-            return {
+            refused = {
                 "error": str(exc)
                 if isinstance(exc, (WorkspaceError, ValueError))
                 else "invalid_arguments",
                 "retryable": False,
             }
+            return self.admission(request, refused)
+
+    def admission(self, request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        """Say with a refused command that no run was taken under its request: the code alone does not."""
+        if (
+            request.get("method") not in {"terminal_exec", "terminal_exec_private"}
+            or not result.get("error")
+            or result.get("run_id")
+        ):
+            return result
+        original = request.get("request_id")
+        taken = (
+            isinstance(original, str)
+            and self.db.execute("SELECT 1 FROM jobs WHERE request_id=?", (original,)).fetchone()
+        )
+        return result if taken else {**result, "admitted": False}
 
     async def worker(self) -> None:  # noqa: C901, PLR0912
         while True:

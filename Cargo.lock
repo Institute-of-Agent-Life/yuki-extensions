@@ -1794,14 +1794,6 @@ dependencies = [
 
 [[package]]
 name = "yuki-plugin-sdk"
-version = "1.0.0-alpha.17"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "yuki-plugin-sdk"
 version = "1.0.0-alpha.21"
 dependencies = [
  "serde",
@@ -1840,7 +1832,7 @@ dependencies = [
  "base64",
  "serde_json",
  "sha2",
- "yuki-plugin-sdk 1.0.0-alpha.17",
+ "yuki-plugin-sdk 1.0.0-alpha.21",
 ]
 
 [[package]]

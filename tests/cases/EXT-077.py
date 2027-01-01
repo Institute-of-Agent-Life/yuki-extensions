@@ -6,7 +6,7 @@ import sys
 
 def run(root, output):
     sys.path.insert(0, str(root / "ci/v4"))
-    from environment_consumer import UNIT, exercise
+    from environment_consumer import BRIDGE, UNIT, exercise
     from case_kit import held_slot
 
     inputs = {
@@ -20,10 +20,13 @@ def run(root, output):
         if hashlib.sha256((root / UNIT / path).read_bytes()).hexdigest() != expected:
             raise ValueError("unreviewed environment fixture: " + path)
     cli = "tests/test_runtime_selection.py"
+    bridge = "tests/test_host_bridge.py::test_"
+    screens = [bridge + "screen_picture_is_published_in_parts", bridge + "large_status_names_what_it_left_out",
+               bridge + "missing_display_or_browser_is_said_and_a_lost_input_is_unknown"]
     suites = [path for path in inputs if path.startswith("tests/unit/")]
     name, result = exercise(root, "EXT-077", "sandbox-tier-matrix.json",
-                            [*suites, cli, "-k", "not test_s32_a_rotated_snapshot_is_a_valid_client_view"],
-                            [*inputs, cli], ["S32 Client API view", "live OCI, proxy and gVisor",
+                            [*suites, cli, *screens, "-k", "not test_s32_a_rotated_snapshot_is_a_valid_client_view"],
+                            [*inputs, cli, *BRIDGE], ["S32 Client API view", "live OCI, proxy and gVisor",
                                              "headed and headless browser", "PDF and installed tools"])
     result["engine"] = "fixture Docker and rsync"
     for artifact, keys in [("snapshot-restore-effects", ("snapshot", "restore", "rebuild")),
