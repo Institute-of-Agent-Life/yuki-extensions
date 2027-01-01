@@ -45,7 +45,7 @@ def busy(binary, directory):
     """One slow file and two slow sends hold up neither each other nor a message."""
     directory.mkdir()
     slow, uploading, release = threading.Event(), threading.Barrier(3), threading.Event()
-    updates, fetched = [], []
+    updates = []
 
     class API(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -61,11 +61,11 @@ def busy(binary, directory):
                 pass
 
         def do_GET(self):
-            fetched.append(self.path.rpartition("/")[2])
-            if fetched[-1] == "slow":
+            name = self.path.rpartition("/")[2]
+            if name == "slow":
                 slow.set()
                 release.wait(20)
-            self.answer(b"file " + fetched[-1].encode())
+            self.answer(b"file " + name.encode())
 
         def do_POST(self):
             method = self.path.removeprefix("/bot101:fixture/")
