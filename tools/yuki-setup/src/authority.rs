@@ -113,8 +113,36 @@ pub(crate) fn run() -> Result<(),Error> {
 mod tests {
     use super::*;
     #[test]
+    fn display_aliases_preserve_authority_and_binding() {
+        let request=|command:&str,operator:bool,original:Option<u64>| check(Query {
+            command:command.into(),actor:"alice".into(),target:"alice".into(),
+            entry:"qq".into(),work:"work".into(),revision:1,generation:1,
+            operator,private:false,original,config:None,scope:None,value:None,
+            payload_hash:"a".repeat(64),
+        });
+        for (alias,key,changes) in [
+            ("/ai on","/ai admin group <current|Space ID> enable",true),
+            ("/ai off","/ai admin group <current|Space ID> disable",true),
+            ("/ai admin operation <id>","/ai admin operation show",false),
+        ] {
+            let result=request(alias,true,Some(1)).unwrap();
+            assert_eq!(result,request(key,true,Some(1)).unwrap());
+            assert_eq!(result["changes"],changes);
+            assert_eq!(request(alias,false,Some(1)).unwrap_err().to_string(),"wrong authority");
+            if changes {
+                assert_eq!(request(alias,true,None).unwrap_err().to_string(),"original message required");
+            } else {
+                assert!(request(alias,true,None).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn every_registered_key_and_alias_has_exact_scope_and_apply_mode() {
         let catalog:Value=serde_json::from_str(CATALOG).unwrap();
+        for (alias,key) in catalog["aliases"].as_object().unwrap() {
+            assert!(catalog["commands"][key.as_str().unwrap()].is_object(),"{alias}");
+        }
         let settings=catalog["config"].as_object().unwrap();
         assert_eq!(settings.len(),148);
         assert_eq!(catalog["operations"].as_array().unwrap().len(),45);
